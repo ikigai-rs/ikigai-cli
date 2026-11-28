@@ -41,6 +41,12 @@ per-connection `Session` from it:
   session, or a mount forwarding an agent's attenuated grant, stays narrowed across
   the hop. A root caller clamps to the session, exactly as an uncarried call did.
   Every v7+ server has answered `IssueAs` this way since wire v2.
+- A client built `with_principal_shed(true)` (a mount's `--shed-principal`, ledger #4554;
+  off by default) sends `shed_principal(carried)` instead: the carried grants without the
+  principal scope, so the frame names no caller. ONLY for a server whose session is SCOPED:
+  its clamp keeps the session's principal and drops a carried one, so the answer is the same.
+  Under a ROOT session the clamp returns the carried capability principal included, so the
+  carried name is the attribution, and shed it is gone: the request names nobody.
 - **`file_segment`** transparently roots the connection's `urn:file:` namespace at
   `<segment>/…`, so each tenant addresses files as if its segment were the root and
   never sees another's.

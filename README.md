@@ -609,6 +609,28 @@ version) still stop the daemon with exit 2, as before. The one-shot `-c`, the RE
 still refuse to start on an unreachable peer too. A served host's mount flags go after the word
 `serve`; `ikigai --mount … serve <s>` is refused as an unknown argument.
 
+**Shedding the caller's principal toward a peer** (`--shed-principal`, ledger #4554; off by
+default). A capability carried across a mount names the upstream caller's principal
+(`urn:cap:principal:…`), so the peer reads who the caller is. After a QUIC mount flag
+(`--mount`, `--override` or `--prefer` with a `quic://` or `peer:` target), or as a token on its
+`mount` line (`mount = "override urn:x:=quic://host:4433 ~/certs/x --shed-principal"`, before or
+after the certificate directory), `--shed-principal` sends the carried capability attenuated to
+its own grants without the principal scope; every other grant and exclusion still crosses.
+**Use it only for a peer that applies a SCOPED ceiling** (`serve --cap …`, or an enrolled
+client grant): there the clamp drops a carried principal and keeps the ceiling's own, so the
+name was disclosure only, and what the peer answers is unchanged. **At a peer whose ceiling is
+ROOT**, the clamp returns the carried capability principal included, so the name IS the
+attribution: with it shed, every request through the mount reaches that peer naming nobody, and
+a write is unattributed. This host cannot read the peer's ceiling, which is why the choice is
+the operator's, per mount. An IPC mount (a Unix socket) that asks is refused, because an IPC
+peer applies no ceiling and resolves under the capability as sent. The refusal says so in
+words: "--shed-principal applies only to a QUIC mount, and `<socket>` is a Unix socket (IPC).
+An IPC peer does not clamp the carried capability to a ceiling; it resolves under that
+capability as sent, so shedding the principal would make every request through this mount
+anonymous instead of only withholding the caller's name." A `mount` line written before this option parses as it always did; a
+different token there beginning `--` (a misspelling) is refused by name rather than read as a
+certificate directory.
+
 An alias mount at a whole first segment (`--mount urn:quakes:=…`) strips it: the peer
 receives `urn:quakes:regions` as `urn:regions`. An alias mount DEEPER than one segment
 (`--mount urn:quakes:near:=…`, ledger #2735) forwards the name UNCHANGED: the peer receives
