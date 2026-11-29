@@ -74,9 +74,9 @@ impl Endpoint for DecisionLog {
             // Append one decision.
             Verb::Sink => {
                 if !inv.capability.allows(CAP_DECISIONS_WRITE) {
-                    return Err(Error::Denied(format!(
-                        "recording a decision requires `{CAP_DECISIONS_WRITE}`"
-                    )));
+                    return Err(Error::Denied(
+                        format!("recording a decision requires `{CAP_DECISIONS_WRITE}`").into(),
+                    ));
                 }
                 let arg = |name: &str| crate::decide::param(inv, name);
                 let action = arg("action")?;
@@ -104,14 +104,23 @@ impl Endpoint for DecisionLog {
             // Read the log, or answer a query.
             Verb::Source => {
                 if !inv.capability.allows(CAP_DECISIONS_READ) {
-                    return Err(Error::Denied(format!(
-                        "reading decisions requires `{CAP_DECISIONS_READ}`"
-                    )));
+                    return Err(Error::Denied(
+                        format!("reading decisions requires `{CAP_DECISIONS_READ}`").into(),
+                    ));
                 }
                 let lines = read_lines(&self.path);
 
                 // `blocked=<email>` — the membership check the booking handler makes.
-                if let Ok(email) = inv.inline_str("blocked") {
+                let action = inv.optional_str("action")?.map(str::trim);
+                if let Some(value) = action {
+                    if !["approve", "decline", "block"].contains(&value) {
+                        return Err(Error::InvalidArgument {
+                            name: "action".to_string(),
+                            detail: "expected approve, decline, or block".to_string(),
+                        });
+                    }
+                }
+                if let Some(email) = inv.optional_str("blocked")? {
                     let yes = is_blocked_at(&self.path, email);
                     return Ok(Representation::new(
                         ReprType::new("text/plain"),
@@ -120,11 +129,7 @@ impl Endpoint for DecisionLog {
                 }
 
                 // `action=block` — the blocklist, one address per line.
-                if inv
-                    .inline_str("action")
-                    .map(|a| a.trim() == "block")
-                    .unwrap_or(false)
-                {
+                if action == Some("block") {
                     let body = blocked_emails(&lines).join("\n");
                     return Ok(Representation::new(
                         ReprType::new("text/plain").with_param("charset", "utf-8"),
@@ -258,6 +263,7 @@ mod tests {
     use ikigai_core::{ArgRef, Capability, EndpointSpace, Exact, Iri, Kernel, Request};
     use std::sync::Arc;
 
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn kernel(name: &str) -> Kernel {
         let dir =
             std::env::temp_dir().join(format!("ikigai-decisions-{}-{name}", std::process::id()));

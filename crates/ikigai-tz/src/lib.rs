@@ -1,6 +1,7 @@
-//! `ikigai-tz` — timezone conversion as a parameterized transreptor, plus a zoned clock.
+//! `ikigai-tz` — timezone conversion as a parameterized transreptor, a zoned clock, and
+//! recurrence expansion.
 //!
-//! Two endpoints, backed by the IANA time-zone database (`chrono-tz`), so conversions
+//! Three endpoints, backed by the IANA time-zone database (`chrono-tz`), so conversions
 //! are **DST- and offset-correct for a real date** — not a fixed integer offset:
 //!
 //! - [`urn:tz:convert`](convert) — re-represent an instant in another zone. Pass a
@@ -11,8 +12,10 @@
 //! - [`urn:tz:now`](now) — the current instant as RFC 3339 in `zone=<IANA>` (default:
 //!   the host's local zone). A full *zoned* clock (date + time + offset), the companion
 //!   to `urn:time:now`'s bare `HH:MM`.
+//! - [`urn:tz:expand`](expand()) — the occurrences of an RFC 5545 recurrence rule (RRULE, with
+//!   EXDATE) in a zone over a window, DST-correct, on the `rrule` crate. See [`mod@expand`].
 //!
-//! `convert` is a pure function of its inputs (the tz database is static), so it is
+//! `convert` and `expand` are pure function of its inputs (the tz database is static), so it is
 //! cacheable. `now` reads time **through the invocation** ([`read_now`]) — never the OS
 //! clock behind the caller's back — so a temporal corridor (`Scope::with_named_at`, the
 //! engine's `as-of=`) pins it like any other resolution: cacheable until the next minute
@@ -21,6 +24,9 @@
 //!
 //! [`space`] names itself `urn:iki:space:tz` ([`SPACE_ID`]).
 #![forbid(unsafe_code)]
+
+pub mod expand;
+pub use expand::expand;
 
 use chrono::offset::LocalResult;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -38,15 +44,16 @@ const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 /// The name [`space`] claims: `urn:iki:space:tz`.
 pub const SPACE_ID: &str = "urn:iki:space:tz";
 
-/// Mount the module: `urn:tz:convert` + `urn:tz:now`, named [`SPACE_ID`].
+/// Mount the module: `urn:tz:convert`, `urn:tz:expand` and `urn:tz:now`, named [`SPACE_ID`].
 ///
 /// Configuration-free (no parameters, nothing read while building it), so every call holds
-/// the same two doors and the name is a true claim. `urn:tz:now`'s default zone is the host's
+/// the same three doors and the name is a true claim. `urn:tz:now`'s default zone is the host's
 /// local zone, read when it ANSWERS, not here. A host that binds another door onto this space
 /// drops the name (core 0.1.89), so an extended copy never answers to `urn:iki:space:tz`.
 pub fn space() -> EndpointSpace {
     EndpointSpace::new()
         .bind(Exact::new("urn:tz:convert"), convert())
+        .bind(Exact::new("urn:tz:expand"), expand())
         .bind(Exact::new("urn:tz:now"), now())
         .named(space_iri("tz"))
 }
@@ -150,7 +157,7 @@ pub fn read_now(inv: &Invocation<'_>) -> Result<(DateTime<Utc>, NowSource)> {
     let Some(time) = inv.now() else {
         return Ok((Utc::now(), NowSource::Ambient));
     };
-    let source = if inv.scope().clock().is_some() {
+    let source = if inv.clock_pinned() {
         NowSource::Pinned
     } else {
         NowSource::Live
@@ -247,11 +254,11 @@ pub fn convert() -> FnEndpoint {
 pub fn now() -> FnEndpoint {
     FnEndpoint::new("tz-now", |inv: &Invocation<'_>| {
         let (now, source) = read_now(inv)?;
-        let body = match inv.inline_str("zone") {
-            Ok(z) => now
+        let body = match inv.optional_str("zone")? {
+            Some(z) => now
                 .with_timezone(&parse_zone(z.trim(), "zone")?)
                 .to_rfc3339(),
-            Err(_) => now.with_timezone(&Local).to_rfc3339(),
+            None => now.with_timezone(&Local).to_rfc3339(),
         };
         Ok(fresh(text(body), now, source))
     })
@@ -288,8 +295,55 @@ mod tests {
     };
     use std::sync::Arc;
 
+    #[test]
+    fn now_defaults_only_when_zone_is_absent() {
+        let at = DateTime::parse_from_rfc3339("2026-07-21T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let cap = Capability::root();
+        let bindings = ikigai_core::Bindings::new();
+        let endpoint = now();
+        let base = Request::new(Verb::Source, Iri::parse("urn:tz:now").unwrap());
+        let issue = |request: &Request| {
+            let clock = Arc::new(FixedClock::at(at.timestamp_millis() as u64));
+            let inv = Invocation::detached(request, &bindings, &cap).with_clock(clock);
+            block_on(endpoint.invoke(&inv))
+        };
+        assert_eq!(
+            issue(&base).unwrap().bytes,
+            at.with_timezone(&Local).to_rfc3339().into_bytes()
+        );
+        assert_eq!(
+            issue(
+                &base
+                    .clone()
+                    .with_arg("zone", ArgRef::Inline(b"UTC".to_vec()))
+            )
+            .unwrap()
+            .bytes,
+            at.to_rfc3339().into_bytes()
+        );
+        for (arg, reason) in [
+            (ArgRef::Inline(vec![0xff]), "not valid UTF-8"),
+            (
+                ArgRef::Reference(Iri::parse("urn:test:zone").unwrap()),
+                "expected an inline value",
+            ),
+            (ArgRef::Inline(b"not-a-zone".to_vec()), "not-a-zone"),
+        ] {
+            let result = issue(&base.clone().with_arg("zone", arg));
+            assert!(
+                matches!(&result, Err(Error::InvalidArgument { name, detail })
+                    if name == "zone" && detail.contains(reason)),
+                "{result:?}"
+            );
+        }
+    }
+
     /// Convert `input` with the given args through a real kernel; return the body text.
     fn convert_ok(input: &str, args: &[(&str, &str)]) -> String {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space()));
         let mut req = Request::new(Verb::Source, Iri::parse("urn:tz:convert").unwrap())
             .with_arg("in", ArgRef::Inline(input.as_bytes().to_vec()));
@@ -301,6 +355,8 @@ mod tests {
     }
 
     fn convert_err(input: &str, args: &[(&str, &str)]) -> bool {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space()));
         let mut req = Request::new(Verb::Source, Iri::parse("urn:tz:convert").unwrap())
             .with_arg("in", ArgRef::Inline(input.as_bytes().to_vec()));
@@ -382,6 +438,8 @@ mod tests {
     /// invalid argument naming it, as core's `inline_str` says, never "missing".
     #[test]
     fn a_present_but_unreadable_zone_is_invalid_not_missing() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space()));
         let request = Request::new(Verb::Source, Iri::parse("urn:tz:convert").unwrap())
             .with_arg("in", ArgRef::Inline(b"2026-07-21T12:00:00Z".to_vec()))
@@ -400,6 +458,8 @@ mod tests {
     /// caller can tell its own omission from a failure of the endpoint.
     #[test]
     fn a_missing_datetime_is_a_typed_missing_in() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space()));
         let request = Request::new(Verb::Source, Iri::parse("urn:tz:convert").unwrap())
             .with_arg("to", ArgRef::Inline(b"UTC".to_vec()));
@@ -412,6 +472,8 @@ mod tests {
     /// The piped form still works: `content` stands in for `in` when `in` is absent.
     #[test]
     fn a_piped_datetime_still_converts() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space()));
         let request = Request::new(Verb::Source, Iri::parse("urn:tz:convert").unwrap())
             .with_arg("content", ArgRef::Inline(b"2026-07-21T12:00:00Z".to_vec()))
@@ -424,6 +486,8 @@ mod tests {
     /// through to `content` and come back as "missing".
     #[test]
     fn a_present_but_unreadable_datetime_is_invalid_not_missing() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space()));
         let request = Request::new(Verb::Source, Iri::parse("urn:tz:convert").unwrap())
             .with_arg("in", ArgRef::Inline(vec![0xff, 0xfe]))
@@ -474,6 +538,8 @@ mod tests {
 
     #[test]
     fn a_live_clock_reads_the_kernels_time_and_caches_to_the_minute() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space())).with_clock(Arc::new(FixedClock::at(LIVE)));
         let rep = block_on(kernel.issue(now_in_utc(), &open())).unwrap();
         assert_eq!(rep.bytes, b"2026-09-27T12:34:56+00:00");
@@ -485,6 +551,8 @@ mod tests {
     /// computes, and the answer — a pure function of the corridor's name — is `Never`.
     #[test]
     fn a_temporal_corridor_pins_the_answer_and_makes_it_immutable() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space())).with_clock(Arc::new(FixedClock::at(LIVE)));
         let rep = block_on(kernel.issue_in(now_in_utc(), &open(), pinned_at(PINNED))).unwrap();
         assert_eq!(rep.bytes, b"2026-09-25T18:00:00+00:00");
@@ -501,6 +569,8 @@ mod tests {
     /// what calling `Utc::now()` directly made impossible.)
     #[test]
     fn a_corridor_that_binds_nothing_still_pins_the_roots_door() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(space())).with_clock(Arc::new(FixedClock::at(LIVE)));
         let empty_corridor = Scope::empty().with_named_at(
             Iri::parse("urn:ctx:time:2026-09-25T18:00:00Z").unwrap(),
@@ -516,6 +586,8 @@ mod tests {
     #[test]
     fn a_kernel_without_a_clock_falls_back_to_the_os_clock() {
         let before = Utc::now();
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let rep = block_on(Kernel::new(Arc::new(space())).issue(now_in_utc(), &open())).unwrap();
         let read = DateTime::parse_from_rfc3339(std::str::from_utf8(&rep.bytes).unwrap())
             .unwrap()

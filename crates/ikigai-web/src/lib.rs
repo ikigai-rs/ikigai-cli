@@ -1964,8 +1964,9 @@ async fn respond(
     }
 
     // PROVENANCE on a write: who sent it, and when — read off the CONNECTION, never the
-    // payload. A public form endpoint records these alongside the submitted fields, so a
-    // stored submission carries an origin its submitter did not get to choose.
+    // payload, so an endpoint is told an origin its submitter did not get to choose. The
+    // public form intake stores `received` beside the submitted fields; it does NOT store
+    // `client`, because nothing tracks individuals (ledger #3490).
     //
     // Writes only, and not for want of tidiness: an argument is part of a request's content
     // address, which is the kernel's cache key. A per-request timestamp on a read would give
@@ -3105,7 +3106,7 @@ pub fn error_status(e: &ikigai_core::Error) -> u16 {
         Error::MissingArgument(_) | Error::InvalidArgument { .. } => 400,
         Error::Conflict(_) => 409,
         Error::Timeout(_) => 504,
-        Error::Unavailable(_) => 503,
+        Error::Unavailable(_) | Error::GaveUp { .. } => 503,
         Error::RetryAfter { .. } => 429,
         Error::OverBudget { .. } => 422,
         Error::Refused(_) => 502,
@@ -4283,6 +4284,7 @@ mod tests {
     // A kernel exercising the verbs: a Source-only resource, a cap-denied one, a
     // Sink that echoes its piped `content`, a Source that echoes a query arg, and a
     // Delete. Verbs are declared so the Allow list and the 405 gate are exercised.
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn test_kernel() -> Arc<Kernel> {
         let hello = FnEndpoint::new("hello", |_inv: &Invocation<'_>| {
             Ok(Representation::new(
@@ -4352,6 +4354,14 @@ mod tests {
             Err(Error::Refused("api.example.com answered 401".into()))
         })
         .with_description(Description::new("refused").verb(Verb::Source));
+        let gave_up = FnEndpoint::new("gaveup", |_inv: &Invocation<'_>| {
+            Err(Error::GaveUp {
+                attempts: 9,
+                elapsed: std::time::Duration::from_secs(120),
+                detail: "down".into(),
+            })
+        })
+        .with_description(Description::new("gaveup").verb(Verb::Source));
         let slow = FnEndpoint::new("slow", |_inv: &Invocation<'_>| {
             Err(Error::Timeout("the origin did not answer in 30 s".into()))
         })
@@ -4596,7 +4606,7 @@ mod tests {
                 inv.capability.principal().unwrap_or("-")
             );
             if inv.request.verb == Verb::Delete {
-                return Err(Error::Denied(seen));
+                return Err(Error::Denied(seen.into()));
             }
             Ok(Representation::new(
                 ReprType::new("text/plain"),
@@ -4775,6 +4785,7 @@ mod tests {
             .bind(Exact::new("urn:test:limited"), limited)
             .bind(Exact::new("urn:test:budget"), budget)
             .bind(Exact::new("urn:test:refused"), refused)
+            .bind(Exact::new("urn:test:gaveup"), gave_up)
             .bind(Exact::new("urn:test:slow"), slow)
             .bind(Exact::new("urn:test:readonly"), readonly)
             .bind(Exact::new("urn:test:noclock"), noclock)
@@ -5178,6 +5189,8 @@ mod tests {
             ))
         })
         .with_description(Description::new("counted").verb(Verb::Sink));
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Arc::new(Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:test:counted"), counted),
         )));
@@ -5692,10 +5705,28 @@ mod tests {
     /// decide them: RetryAfter 429 with `Retry-After` in seconds rounded up, OverBudget 422,
     /// Refused 502, Timeout 504 (was 503), Unsupported 405 with `Allow` when it names a verb
     /// and 501 when it names a facility.
+    #[test]
+    fn gave_up_is_service_unavailable_without_a_retry_delay() {
+        let error = Error::GaveUp {
+            attempts: 9,
+            elapsed: std::time::Duration::from_secs(120),
+            detail: "down".into(),
+        };
+        assert_eq!(error_status(&error), 503);
+        assert_eq!(retry_after_seconds(&error), None);
+    }
+
     #[tokio::test]
     async fn the_failure_classes_answer_the_decided_statuses() {
         let addr = start().await;
         let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+        let gave_up = roundtrip(addr, &get("/test/gaveup")).await;
+        assert!(
+            gave_up.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{gave_up}"
+        );
+        assert!(!gave_up.contains("Retry-After"), "{gave_up}");
+        assert!(gave_up.ends_with("down"), "{gave_up}");
         let limited = roundtrip(addr, &get("/test/limited")).await;
         assert!(
             limited.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
@@ -6965,6 +6996,8 @@ mod tests {
         .with_description(
             Description::new("mnt").action(ActionSpec::new(Verb::Source).summary("read it")),
         );
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Arc::new(Kernel::new(Arc::new(Mounted(Arc::new(endpoint)))));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -8067,6 +8100,7 @@ mod tests {
             counted_kernel().0
         }
 
+        #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
         fn counted_kernel() -> (Arc<Kernel>, Arc<std::sync::atomic::AtomicUsize>) {
             let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec!["one".to_string()]));

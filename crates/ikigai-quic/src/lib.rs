@@ -15,13 +15,22 @@
 //!
 //! quinn is async; the sync [`Resolver`] hides a `tokio` runtime, just as the
 //! embedded kernel hides its executor.
+//!
+//! A door a host means to stop or restart serves through [`serve_draining_on`] with a
+//! [`Drain`]: triggering it lets the calls in progress finish and their replies land, turns new
+//! ones away so the client sends them again, and holds new handshakes for the next process.
 
+use std::future::pending;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
+use futures::future::{select, Either};
 use ikigai_core::{
-    Capability, Clock, Error, Iri, Kernel, Representation, Request, SpaceEntry, SystemClock, Tracer,
+    Body, Capability, Clock, Error, Iri, Kernel, Representation, Request, SpaceEntry, SystemClock,
+    Tracer, PRINCIPAL_SCOPE_PREFIX,
 };
 use ikigai_resolve::{scoped_entries, CacheStatus, Resolver, RunContext, SpanCollector};
 use ikigai_wire::{
@@ -40,10 +49,10 @@ pub use stream::{QuicStreamed, MAX_UPLOAD};
 // The caller's body for a streamed call ([`QuicResolver::issue_streamed`]).
 pub use ikigai_wire::Upload;
 
-/// The ALPN protocol ids, newest first — since v10, `ikigai/10` down to `ikigai/7`
+/// The ALPN protocol ids, newest first — since v11, `ikigai/11` down to `ikigai/7`
 /// ([`ikigai_wire::alpns`]). The TLS handshake IS the version gate on this transport,
 /// and there is no hello frame on it: the NEGOTIATED id is the connection's version.
-/// Both sides list 10 first, so a v10 pair speaks 10 and an older peer (which offers or
+/// Both sides list 11 first, so a v11 pair speaks 11 and an older peer (which offers or
 /// accepts only its own ids) still finds its own. A peer outside the range fails the
 /// handshake at connect (mDNS TXT advertises the version pre-connect, which is where
 /// the human-readable hint lives).
@@ -266,14 +275,22 @@ pub type TrustList = Arc<dyn Fn() -> io::Result<Vec<String>> + Send + Sync>;
 const UNAUTHORIZED: u32 = 1;
 
 /// The QUIC application close code for a connection closed because it reached the door's
-/// connection-age bound ([`serve_bounded`]). Not an error: the client's next call redials,
-/// and the new connection is minted afresh, which is the point.
+/// connection-age bound ([`serve_bounded`]) or by a [`Drain`]. Not an error: the client's next
+/// call redials, and the new connection is minted afresh, which is the point.
+///
+/// As a STREAM reset it means something narrower, which the client relies on: the door turned
+/// this call away without reading it, so it cannot have run. `serve_connection_aged` is its
+/// only sender, on a stream the door never read.
 const AGED: u32 = 3;
 
 /// How long a connection that reached its age bound mid-call waits for the peer to
 /// acknowledge that call's reply before the door closes it. A reply the door has finished
 /// writing is not yet DELIVERED, and closing at once would throw it away.
 const REPLY_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How much of a [`Drain`]'s cap is kept for the close: a connection still working when the cap
+/// is this close closes, so its peer is told and the door still returns inside the cap.
+const CLOSE_FLUSH: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// How long a CALL may be silent: the default per-call deadline ([`connect_with`] starts
 /// [`QuicResolver::with_call_timeout`] at the `idle` it is given), and a SERVER's idle timeout.
@@ -362,6 +379,129 @@ pub const CANCELED: u32 = 0x1335;
 /// call deadline.
 pub const MAX_CALLS_PER_CONNECTION: usize = 16;
 
+/// Stops a door without losing the calls it is answering: pass it to [`serve_draining_on`] and
+/// call [`trigger`](Self::trigger) once when the door should stop. Cloned freely, and usable
+/// from any thread, inside or outside a runtime.
+///
+/// ★ **Why a door drains.** A process that stops ends every call in flight, so a write in
+/// progress fails with a transport error and its client cannot tell whether it applied. A drain
+/// sends every live connection down the path a connection past its age bound takes
+/// ([`serve_bounded`]):
+///
+/// - a call in progress finishes and its reply is delivered (each waited for up to five
+///   seconds), then the connection closes;
+/// - a call opened after the trigger is turned away unread, its stream reset under code 3, so
+///   [`QuicResolver`] sends it again on a new connection, a Sink or Delete included: it did
+///   not run;
+/// - a handshake that arrives is IGNORED, never refused. A refused client fails at once, while
+///   an ignored one retransmits and connects to the next process on the port.
+///
+/// The door stops accepting work the moment the drain is triggered, and the serve function
+/// returns [`Served::Drained`] once its connections have closed or `cap` has passed. A call
+/// still running at the cap has its connection closed under it, and its thread is left to the
+/// process's exit: a host drains in order to exit.
+///
+/// ⚠ Two limits. A reply fully written just before the trigger is not waited for, as with
+/// [`serve_bounded`]: if its packets are lost and the connection closes before they are
+/// retransmitted, that call fails as a lost reply. And the client's redial is bounded by its
+/// connect timeout (five seconds), so a next process slower than that surfaces as a transient
+/// error; a Sink or Delete turned away by then has not run.
+#[derive(Clone, Debug, Default)]
+pub struct Drain {
+    /// When the door closes what is left and when it returns; `None` until triggered.
+    trigger: Arc<tokio::sync::watch::Sender<Option<Trigger>>>,
+    /// The connections closed at the cap with calls still running.
+    cut_off: Arc<AtomicUsize>,
+}
+
+/// The two instants a triggered [`Drain`] set.
+#[derive(Clone, Copy, Debug)]
+struct Trigger {
+    close_at: tokio::time::Instant,
+    return_at: tokio::time::Instant,
+}
+
+impl Drain {
+    /// A drain that has not been triggered: a door serving under it behaves as a door without
+    /// one.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start the drain, giving the door at most `cap` to finish. Only the first trigger counts,
+    /// so a second signal cannot move the deadline.
+    pub fn trigger(&self, cap: std::time::Duration) {
+        // tokio's clock, as in `serve_connection_aged`.
+        let now = tokio::time::Instant::now();
+        let trigger = Trigger {
+            close_at: now + cap.saturating_sub(CLOSE_FLUSH),
+            return_at: now + cap,
+        };
+        self.trigger.send_if_modified(|current| {
+            let first = current.is_none();
+            if first {
+                *current = Some(trigger);
+            }
+            first
+        });
+    }
+
+    fn is_triggered(&self) -> bool {
+        self.trigger.borrow().is_some()
+    }
+
+    /// Wait for the trigger.
+    async fn triggered(&self) -> Trigger {
+        let mut trigger = self.trigger.subscribe();
+        // A statement of its own: the `Ref` it yields must not be held across an await.
+        let fired = trigger
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|t| *t);
+        match fired {
+            Some(fired) => fired,
+            // `self` holds the sender, and the value is only ever set.
+            None => pending().await,
+        }
+    }
+
+    fn cut_off(&self) -> usize {
+        self.cut_off.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// [`Drain::triggered`], never ready for a door with no drain.
+async fn triggered(drain: Option<&Drain>) -> Trigger {
+    match drain {
+        Some(drain) => drain.triggered().await,
+        None => pending().await,
+    }
+}
+
+/// Why a door's serve function returned without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Served {
+    /// The endpoint stopped on its own; nobody asked for it. What the functions that return
+    /// `io::Result<()>` report as `Ok(())`.
+    Stopped,
+    /// A [`Drain`] was triggered and the door has finished. `cut_off` counts the connections
+    /// closed at the cap with calls still running: 0 is a clean drain.
+    Drained { cut_off: usize },
+}
+
+/// Which client certificates a door admits, for [`serve_draining_on`]: the three the serve
+/// functions take.
+pub enum Admission<'a> {
+    /// Exactly these certificates, for the door's whole life, as [`serve_shared_on`] pins them.
+    Pinned(&'a [String]),
+    /// The certificates a [`TrustList`] names at each handshake, as [`serve_trusting_on`].
+    Live(TrustList),
+    /// A [`TrustList`] plus a lobby for any other certificate, as [`serve_lobby_on`].
+    Lobby { trust: TrustList, lobby: Minter },
+}
+
 pub fn serve(
     kernel: Kernel,
     addr: SocketAddr,
@@ -413,8 +553,8 @@ pub fn serve_with(
 /// finish and their replies are delivered (each waited for up to five seconds) before the
 /// door closes with code 3; a connection that is idle when it passes is closed then. A call
 /// the client opens while those finish is turned away at once (its stream reset under code
-/// 3), so the resolver redials rather than wait behind them; a read is replayed on the new
-/// connection, a Sink or Delete is not (it did not run). The resolver from
+/// 3, unread), so the resolver redials rather than wait behind them, and sends it again on
+/// the new connection, a Sink or Delete included: it did not run. The resolver from
 /// [`connect_with`] heals onto a new connection at its next call, minted afresh — refused,
 /// if the client was revoked. ⚠ One race remains: a call the client opens in the instant
 /// the door closes fails as a lost reply, and a Sink or Delete is then NOT replayed (the
@@ -508,8 +648,11 @@ pub fn serve_shared_on(
     idle: std::time::Duration,
     max_age: Option<std::time::Duration>,
 ) -> io::Result<()> {
-    let config = server_config(identity, trusted_client_cert_pems, idle)?;
-    serve_config_on(kernel, socket, identity, config, minter, max_age)
+    let admission = Admission::Pinned(trusted_client_cert_pems);
+    serve_admitting(
+        kernel, socket, identity, admission, minter, idle, max_age, None,
+    )
+    .map(drop)
 }
 
 /// [`serve_shared_on`] with a [`TrustList`] read at every handshake instead of a fixed set
@@ -526,11 +669,11 @@ pub fn serve_trusting_on(
     idle: std::time::Duration,
     max_age: Option<std::time::Duration>,
 ) -> io::Result<()> {
-    for pem in trust()? {
-        load_cert(&pem)?;
-    }
-    let config = server_config_pinning(identity, Pins::Live(trust), idle, alpn_protocols())?;
-    serve_config_on(kernel, socket, identity, config, minter, max_age)
+    let admission = Admission::Live(trust);
+    serve_admitting(
+        kernel, socket, identity, admission, minter, idle, max_age, None,
+    )
+    .map(drop)
 }
 
 /// [`serve_trusting_on`] for a door with a LOBBY (ledger #2009): it also admits a client
@@ -566,18 +709,75 @@ pub fn serve_lobby_on(
     idle: std::time::Duration,
     max_age: Option<std::time::Duration>,
 ) -> io::Result<()> {
-    for pem in trust()? {
-        load_cert(&pem)?;
-    }
-    let config = server_config_pinning(identity, Pins::AnyInWindow, idle, alpn_protocols())?;
-    serve_config_on(
+    let admission = Admission::Lobby { trust, lobby };
+    serve_admitting(
+        kernel, socket, identity, admission, minter, idle, max_age, None,
+    )
+    .map(drop)
+}
+
+/// A door a host can stop without losing its calls: [`serve_shared_on`],
+/// [`serve_trusting_on`] or [`serve_lobby_on`] (whichever `admission` names), until `drain`
+/// is triggered. See [`Drain`] for what triggering it does.
+///
+/// Returns once the door has drained, as [`Served::Drained`], which is how the caller tells a
+/// drain from a door that failed (`Err`) or stopped on its own ([`Served::Stopped`]). Until
+/// then it behaves as the function `admission` names.
+#[allow(clippy::too_many_arguments)] // one door's whole configuration, in the order its siblings take it
+pub fn serve_draining_on(
+    kernel: Arc<Kernel>,
+    socket: std::net::UdpSocket,
+    identity: &Identity,
+    admission: Admission<'_>,
+    minter: Minter,
+    idle: std::time::Duration,
+    max_age: Option<std::time::Duration>,
+    drain: &Drain,
+) -> io::Result<Served> {
+    serve_admitting(
         kernel,
         socket,
         identity,
-        config,
-        lobby_router(trust, minter, lobby),
+        admission,
+        minter,
+        idle,
         max_age,
+        Some(drain),
     )
+}
+
+/// Every door that names its [`Admission`]: build the config it needs, then serve.
+#[allow(clippy::too_many_arguments)] // as `serve_draining_on`, plus whether it can drain
+fn serve_admitting(
+    kernel: Arc<Kernel>,
+    socket: std::net::UdpSocket,
+    identity: &Identity,
+    admission: Admission<'_>,
+    minter: Minter,
+    idle: std::time::Duration,
+    max_age: Option<std::time::Duration>,
+    drain: Option<&Drain>,
+) -> io::Result<Served> {
+    let (config, minter) = match admission {
+        Admission::Pinned(pems) => (server_config(identity, pems, idle)?, minter),
+        Admission::Live(trust) => {
+            for pem in trust()? {
+                load_cert(&pem)?;
+            }
+            let pins = Pins::Live(trust);
+            let config = server_config_pinning(identity, pins, idle, alpn_protocols())?;
+            (config, minter)
+        }
+        Admission::Lobby { trust, lobby } => {
+            for pem in trust()? {
+                load_cert(&pem)?;
+            }
+            let pins = Pins::AnyInWindow;
+            let config = server_config_pinning(identity, pins, idle, alpn_protocols())?;
+            (config, lobby_router(trust, minter, lobby))
+        }
+    };
+    serve_config_on(kernel, socket, identity, config, minter, max_age, drain)
 }
 
 /// The [`Minter`] a lobby door runs: the trusted path for a listed certificate, the lobby for
@@ -607,14 +807,22 @@ fn serve_config_on(
     config: quinn::ServerConfig,
     minter: Minter,
     max_age: Option<std::time::Duration>,
-) -> io::Result<()> {
+    drain: Option<&Drain>,
+) -> io::Result<Served> {
     let endpoint_config = endpoint_config(identity);
     let runtime = Runtime::new()?;
-    runtime.block_on(async move {
+    let served: io::Result<Served> = runtime.block_on(async move {
         let endpoint = endpoint_on(config, socket, endpoint_config)?;
-        while let Some(incoming) = endpoint.accept().await {
+        // The trigger is polled first, so a stream of handshakes cannot hold a drain off.
+        let trigger = loop {
+            let incoming = match select(pin!(triggered(drain)), pin!(endpoint.accept())).await {
+                Either::Left((trigger, _)) => break trigger,
+                Either::Right((Some(incoming), _)) => incoming,
+                Either::Right((None, _)) => return Ok(Served::Stopped),
+            };
             let kernel = Arc::clone(&kernel);
             let minter = Arc::clone(&minter);
+            let drain = drain.cloned();
             tokio::spawn(async move {
                 if let Ok(connection) = incoming.await {
                     // mTLS verified the peer is one of the enrolled clients; mint that
@@ -624,7 +832,7 @@ fn serve_config_on(
                     // on its next connection rather than at the end of some TTL.
                     match minter(&PeerIdentity::of(&connection)) {
                         Some(session) => {
-                            serve_connection_aged(kernel, connection, session, max_age).await
+                            serve_connection_aged(kernel, connection, session, max_age, drain).await
                         }
                         // Authenticated but not authorized: close rather than serve. The
                         // alternative — falling back to a shared ceiling — is how a
@@ -636,9 +844,28 @@ fn serve_config_on(
                     }
                 }
             });
-        }
-        Ok(())
-    })
+        };
+        // Every connection is on its way to closing (`serve_connection_aged`), each by the
+        // cap. New handshakes wait for the next process: an `Incoming` dropped here would be
+        // refused, and so would `Endpoint::close`, which is why it is never called.
+        tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    incoming.ignore();
+                }
+            }
+        });
+        let _ = tokio::time::timeout_at(trigger.return_at, endpoint.wait_idle()).await;
+        let cut_off = drain.map_or(0, Drain::cut_off);
+        Ok(Served::Drained { cut_off })
+    });
+    if matches!(served, Ok(Served::Drained { .. })) {
+        // ★ Dropping a runtime waits for every task, and a call that never finishes is one
+        // (`block_in_place`) the wait would never end for, so the cap would mean nothing.
+        runtime.shutdown_background();
+    }
+    served
 }
 
 /// The server endpoint over a bound socket, under `endpoint_config` (see
@@ -768,7 +995,7 @@ fn peer_cert_id(connection: &quinn::Connection) -> String {
 /// [`serve_connection_aged`].)
 #[cfg(test)]
 async fn serve_connection(kernel: &Arc<Kernel>, connection: quinn::Connection, session: Session) {
-    serve_connection_aged(Arc::clone(kernel), connection, session, None).await;
+    serve_connection_aged(Arc::clone(kernel), connection, session, None, None).await;
 }
 
 /// [`serve_connection`], closing the connection once it is `max_age` old — see
@@ -783,6 +1010,7 @@ async fn serve_connection_aged(
     connection: quinn::Connection,
     session: Session,
     max_age: Option<std::time::Duration>,
+    drain: Option<Drain>,
 ) {
     let Some(version) = negotiated_version(&connection) else {
         connection.close(
@@ -794,18 +1022,18 @@ async fn serve_connection_aged(
     let session = Arc::new(session);
     // tokio's clock, not `std::time::Instant` (banned workspace-wide for wasm's sake): this
     // crate is native-only, and the deadline is compared only with tokio's own timers.
-    let deadline = max_age.map(|age| tokio::time::Instant::now() + age);
+    let closing = Closing {
+        age: max_age.map(|age| tokio::time::Instant::now() + age),
+        drain,
+    };
     // One permit per call in progress. A call holds its permit until its reply is written
-    // (and, past the age bound, delivered), so taking EVERY permit is how the age bound
-    // waits for the calls in progress to finish.
+    // (and, past the age bound or into a drain, delivered), so taking EVERY permit is how the
+    // door waits for the calls in progress to finish.
     let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_CALLS_PER_CONNECTION));
     loop {
-        let next = match deadline {
-            Some(at) => match tokio::time::timeout_at(at, connection.accept_bi()).await {
-                Ok(next) => next,
-                Err(_elapsed) => break,
-            },
-            None => connection.accept_bi().await,
+        let next = match select(pin!(closing.reached()), pin!(connection.accept_bi())).await {
+            Either::Left(_) => break,
+            Either::Right((next, _)) => next,
         };
         let Ok((send, recv)) = next else {
             return;
@@ -814,8 +1042,9 @@ async fn serve_connection_aged(
             Ok(permit) => {
                 let kernel = Arc::clone(&kernel);
                 let session = Arc::clone(&session);
+                let closing = closing.clone();
                 tokio::spawn(async move {
-                    answer(&kernel, &session, send, recv, version, deadline).await;
+                    answer(&kernel, &session, send, recv, version, &closing).await;
                     drop(permit);
                 });
             }
@@ -824,11 +1053,11 @@ async fn serve_connection_aged(
             }
         }
     }
-    // The bound passed: run nothing more, let the calls in progress finish and their replies
-    // land (idle, this returns at once), then close. Meanwhile a call opened on this connection
-    // is turned away at once, both halves reset under code 3, rather than left unaccepted
-    // behind a long call (a long poll) past its own deadline: its client heals onto a new
-    // connection, where a read is replayed and a Sink or Delete fails as a transient (not run).
+    // The bound passed or a drain began: run nothing more, let the calls in progress finish and
+    // their replies land (idle, this returns at once), then close. Meanwhile a call opened on
+    // this connection is turned away at once and UNREAD, both halves reset under code 3, rather
+    // than left unaccepted behind a long call (a long poll) past its own deadline: nothing
+    // below can reach the kernel, which is what lets its client send it again.
     let turn_away = tokio::spawn({
         let connection = connection.clone();
         async move {
@@ -839,12 +1068,55 @@ async fn serve_connection_aged(
         }
     });
     let all = u32::try_from(MAX_CALLS_PER_CONNECTION).unwrap_or(u32::MAX);
-    let _ = in_flight.acquire_many(all).await;
-    connection.close(
-        AGED.into(),
-        b"this door bounds connection age; reconnect to continue",
-    );
+    let _ = select(pin!(in_flight.acquire_many(all)), pin!(closing.capped())).await;
+    connection.close(AGED.into(), closing.reason());
     turn_away.abort();
+}
+
+/// What ends a connection's taking of new calls: its age bound, a [`Drain`], or neither.
+#[derive(Clone)]
+struct Closing {
+    age: Option<tokio::time::Instant>,
+    drain: Option<Drain>,
+}
+
+impl Closing {
+    /// Ready once the bound has passed or the drain was triggered; never otherwise.
+    async fn reached(&self) {
+        let age = async {
+            match self.age {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => pending().await,
+            }
+        };
+        select(pin!(age), pin!(triggered(self.drain.as_ref()))).await;
+    }
+
+    fn passed(&self) -> bool {
+        let aged = self.age.is_some_and(|at| tokio::time::Instant::now() >= at);
+        aged || self.drain.as_ref().is_some_and(Drain::is_triggered)
+    }
+
+    /// Ready when a drain's cap leaves only the time to close, counting this connection as cut
+    /// off; never for a connection that is not draining.
+    async fn capped(&self) {
+        let Some(drain) = &self.drain else {
+            return pending().await;
+        };
+        tokio::time::sleep_until(drain.triggered().await.close_at).await;
+        drain
+            .cut_off
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The reason the connection's close carries, which can reach a person in a transient error.
+    fn reason(&self) -> &'static [u8] {
+        if self.drain.as_ref().is_some_and(Drain::is_triggered) {
+            b"this door is shutting down; reconnect to continue"
+        } else {
+            b"this door bounds connection age; reconnect to continue"
+        }
+    }
 }
 
 /// Answer ONE call: read it (at most [`MAX_MESSAGE`]), resolve it under the connection's
@@ -857,7 +1129,7 @@ async fn answer(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     version: u32,
-    deadline: Option<tokio::time::Instant>,
+    closing: &Closing,
 ) {
     let Some(bytes) = read_call(&mut recv, version).await else {
         return;
@@ -866,9 +1138,9 @@ async fn answer(
         Opened::Plain(bytes) => bytes,
         Opened::Frames => {
             let answered = stream::answer_streamed(kernel, session, send, recv, version).await;
-            // As below: past the age bound, let the answer land before the door closes.
+            // As below: past the bound, let the answer land before the door closes.
             if let Some(send) = answered {
-                if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                if closing.passed() {
                     let _ = tokio::time::timeout(REPLY_GRACE, send.stopped()).await;
                 }
             }
@@ -887,9 +1159,9 @@ async fn answer(
         let _ = send.write_all(&out).await;
         let _ = send.finish();
     }
-    // The age bound passed while this call ran: the door closes once every call in progress
-    // is done, so let this reply land first.
-    if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+    // The bound passed or a drain began while this call ran: the door closes once every call in
+    // progress is done, so let this reply land first.
+    if closing.passed() {
         let _ = tokio::time::timeout(REPLY_GRACE, send.stopped()).await;
     }
 }
@@ -1189,7 +1461,31 @@ pub fn connect_with(
         tracer: Mutex::new(None),
         describe_timeout: Some(DEFAULT_DESCRIBE_TIMEOUT),
         call_timeout: Some(idle),
+        shed_principal: false,
     })
+}
+
+/// What a mount that SHEDS the principal sends instead of `carried` (ledger #4554): the
+/// carried capability attenuated to its own grants without the principal scope
+/// (`urn:cap:principal:…`), so the frame names no caller. Root carries no principal and is
+/// sent as root; every other grant and every exclusion survives the attenuation unchanged.
+///
+/// ★ Only for a remote whose ceiling is SCOPED. There `Capability::clamp` drops the carried
+/// principal and keeps the ceiling's, so the name was disclosure only and the clamped
+/// capability is the same either way. Under a ROOT ceiling the clamp returns the carried
+/// capability principal included: the name IS the attribution, and shedding it makes the
+/// request anonymous (ledger #879). The sender cannot read the remote's ceiling, so this is
+/// the operator's choice, per mount, and off by default.
+pub fn shed_principal(carried: &Capability) -> Capability {
+    match carried.scopes() {
+        None => carried.clone(),
+        Some(scopes) => carried.attenuate(
+            scopes
+                .iter()
+                .filter(|scope| !scope.starts_with(PRINCIPAL_SCOPE_PREFIX))
+                .cloned(),
+        ),
+    }
 }
 
 /// Drive `future` to completion on `runtime` and hand its value back to this
@@ -1220,9 +1516,11 @@ pub fn connect_with(
 /// - **`tokio::task::block_in_place`** is multi-thread-only, so it would make correctness
 ///   depend on how the CALLER built its runtime — coupling that comes back.
 ///
-/// Blocking a caller's worker thread is a real cost and is unavoidable: the trait is sync.
-/// It cannot deadlock, because the work makes progress on a different runtime's threads
-/// than the one being blocked — including when the caller is a current-thread runtime.
+/// Blocking a caller's worker thread is a real cost, and unavoidable for a SYNC caller. An
+/// async caller does not pay it: the trait's async methods go through [`drive_async`], which
+/// parks the caller's task instead (ledger #303). The blocking wait cannot deadlock, because
+/// the work makes progress on a different runtime's threads than the one being blocked —
+/// including when the caller is a current-thread runtime.
 ///
 /// A panic inside the spawned task drops the sender, so it arrives here as a closed channel
 /// and becomes a typed [`Unavailable`](Error::Unavailable) naming the cause, rather than
@@ -1243,6 +1541,36 @@ fn drive<T: Send + 'static>(
         .map_err(|_| io::Error::other("the resolver's task panicked before replying"))
 }
 
+/// [`drive`] for an **async** caller (ledger #303): `future` runs on the resolver's own
+/// `runtime` and the caller's task PARKS on its join handle, so the thread under it is free
+/// for other work for the whole round trip.
+///
+/// Why this shape and not awaiting the round trip in place: quinn's I/O is driven by the
+/// runtime that created the endpoint, and the caller may be on any executor (another tokio
+/// runtime, a current-thread one, `futures::executor::block_on`). The round trip stays on the
+/// runtime that owns the endpoint, as it does through [`drive`]; only the wait moves, and a
+/// tokio join handle is woken from whichever executor polls it.
+///
+/// Dropping the returned future (an HTTP client that hung up, a deadline above this one)
+/// ABORTS the task, so the call's stream is canceled on the wire as it is when the call
+/// deadline drops it; nothing is left running for an answer nobody is waiting for.
+async fn drive_async<T: Send + 'static>(
+    runtime: &Runtime,
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) -> io::Result<T> {
+    /// Aborts the task when the waiter goes away.
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(runtime.spawn(future));
+    (&mut task.0)
+        .await
+        .map_err(|_| io::Error::other("the resolver's task panicked before replying"))
+}
+
 /// A [`Resolver`] backed by a kernel server over QUIC.
 pub struct QuicResolver {
     /// The resolver's own tokio runtime. `Option` ONLY so [`Drop`] can move it out and
@@ -1260,6 +1588,9 @@ pub struct QuicResolver {
     /// The deadline every OTHER call runs under, start to finish (see
     /// [`with_call_timeout`](Self::with_call_timeout)); `None` leaves it unbounded.
     call_timeout: Option<std::time::Duration>,
+    /// Send every carried capability without its principal ([`shed_principal`]); see
+    /// [`with_principal_shed`](Self::with_principal_shed). Off unless a mount asks.
+    shed_principal: bool,
 }
 
 /// Everything a round trip touches, shared with the spawned task.
@@ -1299,7 +1630,9 @@ impl Wire {
     /// lost. Then only a `replayable` call (a read) is sent again; a Sink or Delete
     /// surfaces the transient for its CALLER to decide, because running it twice is not
     /// the transport's choice to make (ledger #733, finding Q2). The connection still
-    /// heals: the next call's stream fails to open on the dead one and reconnects.
+    /// heals: the next call's stream fails to open on the dead one and reconnects. A stream
+    /// the door reset under [`AGED`] is the one reply-side failure that proves the call did
+    /// not run, so it counts as never sent, and a Sink or Delete is sent again too.
     async fn round_trip(&self, request: Vec<u8>, replayable: bool) -> io::Result<Reply> {
         use std::sync::atomic::Ordering;
         if self.stale.swap(false, Ordering::SeqCst) {
@@ -1344,11 +1677,15 @@ impl Wire {
             .finish()
             .map_err(|e| Attempt::Unsent(connection_error(self.addr, &connection, e)))?;
         stream.sent = true;
-        let bytes = stream
-            .recv
-            .read_to_end(MAX_MESSAGE)
-            .await
-            .map_err(|e| Attempt::Sent(connection_error(self.addr, &connection, e)))?;
+        let bytes = stream.recv.read_to_end(MAX_MESSAGE).await.map_err(|e| {
+            let turned_away = turned_away(&e);
+            let error = connection_error(self.addr, &connection, e);
+            if turned_away {
+                Attempt::Unsent(error)
+            } else {
+                Attempt::Sent(error)
+            }
+        })?;
         stream.answered = true;
         decode(&bytes).map_err(Attempt::Sent)
     }
@@ -1379,9 +1716,21 @@ impl Wire {
     }
 }
 
+/// Whether a failed reply read means the door turned the call away unread: its stream was
+/// RESET under [`AGED`]. A connection closed under the same code proves nothing about a call
+/// on it, so it does not count, and neither does any other reset.
+fn turned_away(error: &quinn::ReadToEndError) -> bool {
+    matches!(
+        error,
+        quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))
+            if *code == quinn::VarInt::from_u32(AGED)
+    )
+}
+
 /// How an [`attempt`](Wire::attempt) failed, as far as replaying it is concerned.
 enum Attempt {
-    /// The request never reached the peer whole, so it cannot have run.
+    /// The request never reached the kernel: it never reached the peer whole, or the door
+    /// turned it away unread. It cannot have run.
     Unsent(io::Error),
     /// The request was handed over; the peer may have run it and the reply been lost.
     Sent(io::Error),
@@ -1536,6 +1885,39 @@ impl QuicResolver {
         self.call_timeout
     }
 
+    /// Shed the carried principal on every call (builder, ledger #4554): a resolution sends
+    /// [`shed_principal`] of the caller's capability, so the remote never reads who the
+    /// upstream caller is. Off by default ([`connect_with`]), which sends the carried
+    /// capability as it always has.
+    ///
+    /// ⚠ For a remote that applies a SCOPED ceiling only. There the clamp keeps the
+    /// ceiling's principal and drops the carried one, so the answer is unchanged. A remote
+    /// under a ROOT ceiling attributes the request to the carried principal, and with it
+    /// shed the request is anonymous there (no principal at all, ledger #879).
+    pub fn with_principal_shed(mut self, shed: bool) -> Self {
+        self.shed_principal = shed;
+        self
+    }
+
+    /// Whether this resolver sheds the carried principal
+    /// ([`with_principal_shed`](Self::with_principal_shed)).
+    pub fn sheds_principal(&self) -> bool {
+        self.shed_principal
+    }
+
+    /// The capability a call actually carries: `capability`, or its [`shed_principal`]
+    /// when this resolver sheds.
+    pub(crate) fn carried<'c>(
+        &self,
+        capability: &'c Capability,
+    ) -> std::borrow::Cow<'c, Capability> {
+        if self.shed_principal {
+            std::borrow::Cow::Owned(shed_principal(capability))
+        } else {
+            std::borrow::Cow::Borrowed(capability)
+        }
+    }
+
     /// [`Resolver::issue_as`], under `deadline` for THIS call instead of the resolver's
     /// standing one ([`with_call_timeout`](Self::with_call_timeout), or the describe deadline
     /// for a `Meta` request). What a host with its own idea of how long one call may take
@@ -1572,6 +1954,26 @@ impl QuicResolver {
         call: Call,
         explicit: Option<std::time::Duration>,
     ) -> io::Result<Reply> {
+        drive(self.runtime(), self.exchange(call, explicit)?)?
+    }
+
+    /// [`round_trip_within`](Self::round_trip_within) for an async caller: the caller's task
+    /// parks for the round trip instead of blocking its thread ([`drive_async`]).
+    async fn round_trip_within_async(
+        &self,
+        call: Call,
+        explicit: Option<std::time::Duration>,
+    ) -> io::Result<Reply> {
+        drive_async(self.runtime(), self.exchange(call, explicit)?).await?
+    }
+
+    /// The round trip of `call`, under its deadline, as a `'static` future for the
+    /// resolver's runtime to run: what [`drive`] and [`drive_async`] both hand over.
+    fn exchange(
+        &self,
+        call: Call,
+        explicit: Option<std::time::Duration>,
+    ) -> io::Result<impl std::future::Future<Output = io::Result<Reply>> + Send + 'static> {
         let request = encode(&call)?;
         let wire = Arc::clone(&self.wire);
         // A self-description runs under the short describe deadline, a resolution under the
@@ -1587,7 +1989,7 @@ impl QuicResolver {
         // Named in a deadline's error: a host relaying it to its own caller must say WHICH
         // peer was silent, or the message reads as being about the host (ledger #1288).
         let addr = wire.addr;
-        drive(self.runtime(), async move {
+        Ok(async move {
             match deadline {
                 None => wire.round_trip(request, replayable).await,
                 // ★ This bounds the WHOLE exchange — the reconnect-and-retry inside
@@ -1622,7 +2024,7 @@ impl QuicResolver {
                     }
                 }
             }
-        })?
+        })
     }
 
     /// [`Resolver::issue_as`] under `explicit` if given, else the standing deadline.
@@ -1633,6 +2035,35 @@ impl QuicResolver {
         explicit: Option<std::time::Duration>,
         run: &RunContext,
     ) -> Result<(Representation, CacheStatus), Error> {
+        let (call, tracer) = self.issue_call(request, capability, run);
+        let reply = self.round_trip_within(call, explicit).map_err(quic_error)?;
+        settle_issue(reply, tracer.as_ref())
+    }
+
+    /// [`issue_as_under`](Self::issue_as_under) for an async caller (ledger #303): the same
+    /// call and the same answer, with the caller's task parked for the round trip.
+    async fn issue_as_under_async(
+        &self,
+        request: Request,
+        capability: &Capability,
+        explicit: Option<std::time::Duration>,
+        run: &RunContext,
+    ) -> Result<(Representation, CacheStatus), Error> {
+        let (call, tracer) = self.issue_call(request, capability, run);
+        let reply = self
+            .round_trip_within_async(call, explicit)
+            .await
+            .map_err(quic_error)?;
+        settle_issue(reply, tracer.as_ref())
+    }
+
+    /// The call a resolution sends, and the tracer (if any) its returned spans go to.
+    fn issue_call(
+        &self,
+        request: Request,
+        capability: &Capability,
+        run: &RunContext,
+    ) -> (Call, Option<Arc<dyn Tracer>>) {
         let tracer = self.tracer().clone();
         let trace = tracer.as_ref().map(|_| TraceContext {
             trace_id: 1,
@@ -1643,31 +2074,9 @@ impl QuicResolver {
         // `IssueAs`/`IssueTraced` it has always served. (A redial mid-call that lands on a
         // server of another version is the one case this read-before-encode misses; the
         // next call reads the new version.)
-        let call =
-            Call::issue_in_run(request, capability, trace, run).for_peer(self.wire.version());
-        match self.round_trip_within(call, explicit).map_err(quic_error)? {
-            Reply::Resolved(representation, status) => Ok((representation, status)),
-            Reply::ResolvedTraced(representation, status, events) => {
-                if let Some(tracer) = &tracer {
-                    for event in events {
-                        tracer.record(event);
-                    }
-                }
-                Ok((representation, status))
-            }
-            // The server already rendered its error to a string; don't re-prefix an
-            // already-"endpoint error: …" message into a doubled one across the wire.
-            Reply::ErrorTyped(wire_error) => Err(wire_error.into()),
-            Reply::Error(message) => Err(Error::Endpoint(
-                message
-                    .strip_prefix("endpoint error: ")
-                    .map(str::to_string)
-                    .unwrap_or(message),
-            )),
-            other => Err(Error::Endpoint(format!(
-                "unexpected reply to IssueAs: {other:?}"
-            ))),
-        }
+        let carried = self.carried(capability);
+        let call = Call::issue_in_run(request, &carried, trace, run).for_peer(self.wire.version());
+        (call, tracer)
     }
 
     /// The tracer lock, taken through the poison — same reasoning as
@@ -1676,6 +2085,36 @@ impl QuicResolver {
         self.tracer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// A resolution's reply as its answer, forwarding a traced reply's spans to `tracer`.
+fn settle_issue(
+    reply: Reply,
+    tracer: Option<&Arc<dyn Tracer>>,
+) -> Result<(Representation, CacheStatus), Error> {
+    match reply {
+        Reply::Resolved(representation, status) => Ok((representation, status)),
+        Reply::ResolvedTraced(representation, status, events) => {
+            if let Some(tracer) = tracer {
+                for event in events {
+                    tracer.record(event);
+                }
+            }
+            Ok((representation, status))
+        }
+        // The server already rendered its error to a string; don't re-prefix an
+        // already-"endpoint error: …" message into a doubled one across the wire.
+        Reply::ErrorTyped(wire_error) => Err(wire_error.into()),
+        Reply::Error(message) => Err(Error::Endpoint(
+            message
+                .strip_prefix("endpoint error: ")
+                .map(str::to_string)
+                .unwrap_or(message),
+        )),
+        other => Err(Error::Endpoint(format!(
+            "unexpected reply to IssueAs: {other:?}"
+        ))),
     }
 }
 
@@ -1717,7 +2156,7 @@ fn quic_error(e: io::Error) -> Error {
     // `Unavailable` means "nothing is listening", `Timeout` means "it is listening and
     // silent", and only the second says a degraded catalog is hiding real resources.
     if e.kind() == io::ErrorKind::PermissionDenied {
-        return Error::Denied(e.to_string());
+        return Error::Denied(e.to_string().into());
     }
     if e.kind() == io::ErrorKind::TimedOut {
         return Error::Timeout(format!("quic transport: {e}"));
@@ -1725,6 +2164,7 @@ fn quic_error(e: io::Error) -> Error {
     Error::Unavailable(format!("quic transport: {e}"))
 }
 
+#[async_trait::async_trait]
 impl Resolver for QuicResolver {
     fn issue(&self, request: Request) -> Result<(Representation, CacheStatus), Error> {
         match self.round_trip(Call::Issue(request)).map_err(quic_error)? {
@@ -1775,6 +2215,35 @@ impl Resolver for QuicResolver {
         run: &RunContext,
     ) -> Result<(Representation, CacheStatus), Error> {
         self.issue_as_under(request, capability, None, run)
+    }
+
+    /// [`issue_as`](Resolver::issue_as) for an async caller, with the caller's task PARKED
+    /// for the round trip (ledger #303). The trait's default runs the synchronous method,
+    /// which blocks the calling thread until the peer answers: on a door's tokio worker that
+    /// is one worker held for every in-flight call, for as long as the peer works.
+    async fn issue_as_async(
+        &self,
+        request: Request,
+        capability: &Capability,
+    ) -> Result<(Representation, CacheStatus), Error> {
+        self.issue_as_under_async(request, capability, None, &RunContext::default())
+            .await
+    }
+
+    /// What a mount forwards through (`ForwardingEndpoint::invoke_body`, which the kernel
+    /// calls for every resolution), so this is the override that frees an inbound door's
+    /// worker for a mounted call (ledger #303). The answer is collected, as the trait's
+    /// default collects it: [`issue_streamed`](QuicResolver::issue_streamed) is the streamed
+    /// exchange.
+    async fn issue_body_as_in_run(
+        &self,
+        request: Request,
+        capability: &Capability,
+        run: &RunContext,
+    ) -> Result<(Representation<Body>, CacheStatus), Error> {
+        self.issue_as_under_async(request, capability, None, run)
+            .await
+            .map(|(representation, status)| (representation.into_body(), status))
     }
 
     fn set_tracer(&self, tracer: Arc<dyn Tracer>) {
@@ -2327,6 +2796,7 @@ mod tests {
         assert_eq!(source("[2001:db8::1]:50003"), "2001:db8::1");
     }
 
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn kernel() -> Kernel {
         Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:test:upper"), builtins::to_upper()),
@@ -2336,6 +2806,7 @@ mod tests {
     /// A kernel whose `urn:demo:cal` projects on the session capability — full DETAIL at
     /// root, the minimized `freebusy` otherwise — so a test can see which authority a
     /// connection actually resolved under.
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn gated_kernel() -> Kernel {
         let cal = FnEndpoint::new("cal", |inv: &Invocation<'_>| {
             let body = if inv.capability.allows("urn:cap:demo:detail") {
@@ -2481,6 +2952,8 @@ mod tests {
             Arc::new(EndpointSpace::new()) as Arc<dyn Space>,
             Arc::new(RemoteSpace::new(Arc::new(client))) as Arc<dyn Space>,
         ]);
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let local_kernel = Kernel::new(Arc::new(local));
         let cal = Request::new(Verb::Source, Iri::parse("urn:demo:cal").unwrap());
         let (representation, _) =
@@ -2556,6 +3029,8 @@ mod tests {
                 )
             })
         };
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let peer = Arc::new(Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:test:cell"), cell),
         )));
@@ -2588,6 +3063,8 @@ mod tests {
             });
         });
         let client = connect(server_addr, &client_id, &server_id.cert_pem).unwrap();
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let mounting = Kernel::new(Arc::new(Fallback::new(vec![
             Arc::new(EndpointSpace::new()) as Arc<dyn Space>,
             Arc::new(MountedRemote::overriding(
@@ -2622,6 +3099,7 @@ mod tests {
     /// `urn:file:{path}` echoes the (localized) path it received, gated by a prefix ACL
     /// over the session's `urn:cap:fs:read:<segment>` scopes — as ikigai-fs does for real
     /// (the live fs is exercised by the CLI end-to-end).
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn files_kernel() -> Kernel {
         let files = FnEndpoint::new("file", |inv: &Invocation<'_>| {
             let path = inv.bindings.get("path").unwrap_or_default().to_string();
@@ -2638,9 +3116,9 @@ mod tests {
                     path.into_bytes(),
                 ))
             } else {
-                Err(Error::Denied(format!(
-                    "capability does not grant read on `{path}`"
-                )))
+                Err(Error::Denied(
+                    format!("capability does not grant read on `{path}`").into(),
+                ))
             }
         });
         Kernel::new(Arc::new(
@@ -2747,6 +3225,8 @@ mod tests {
                 b"eventually".to_vec(),
             ))
         });
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Arc::new(Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:demo:slow"), slow),
         )));
@@ -2947,6 +3427,7 @@ mod tests {
     /// none), whether the capability it ran under still holds the scope a host could have
     /// used to TAG the connection with its identity (`tagged`/`untagged`, the channel gonk
     /// used before ledger #879), and which projection that capability reached.
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn whoami_kernel() -> Kernel {
         let whoami = FnEndpoint::new("whoami", |inv: &Invocation<'_>| {
             let who = inv.inline_str(PRINCIPAL_ARG).unwrap_or("-").to_string();
@@ -2983,6 +3464,12 @@ mod tests {
     /// answer each request in `calls` with what the endpoint saw. `traced` installs a
     /// tracer first, so a capability-carrying call goes out as `Call::IssueTraced`.
     fn whoami_over(minter: Minter, calls: Vec<WhoamiCall>) -> Vec<String> {
+        whoami_over_shedding(minter, false, calls)
+    }
+
+    /// [`whoami_over`] through a client that sheds the carried principal when `shed` is set
+    /// ([`QuicResolver::with_principal_shed`], ledger #4554).
+    fn whoami_over_shedding(minter: Minter, shed: bool, calls: Vec<WhoamiCall>) -> Vec<String> {
         use ikigai_resolve::Resolver;
         let server_id = generate();
         let client_id = generate();
@@ -3016,7 +3503,9 @@ mod tests {
                 }
             });
         });
-        let client = connect(server_addr, &client_id, &server_id.cert_pem).unwrap();
+        let client = connect(server_addr, &client_id, &server_id.cert_pem)
+            .unwrap()
+            .with_principal_shed(shed);
         let answers = calls
             .into_iter()
             .map(|call| {
@@ -3157,6 +3646,138 @@ mod tests {
         );
     }
 
+    /// The capability an upstream caller carries across a mount: a grant, an exclusion and
+    /// the caller's own principal.
+    fn alice_carried() -> Capability {
+        Capability::scoped([
+            "urn:cap:demo:other".to_string(),
+            "urn:cap:demo:-/secret".to_string(),
+            "urn:cap:principal:urn:example:alice".to_string(),
+        ])
+    }
+
+    /// ledger #4554: with shedding on, the serialized `IssueAs` frame names no principal,
+    /// on every call shape a resolution can go as, while every grant and exclusion still
+    /// crosses. Off (the default), the frame names the carried principal, as it always has.
+    #[test]
+    fn a_shedding_mount_sends_a_frame_that_names_no_principal() {
+        let carried = alice_carried();
+        let shed = shed_principal(&carried);
+        assert_eq!(shed.principal(), None);
+        assert_eq!(
+            shed,
+            carried.attenuate(["urn:cap:demo:other", "urn:cap:demo:-/secret"]),
+            "the grants and the exclusion survive"
+        );
+        assert_eq!(shed_principal(&Capability::root()), Capability::root());
+        let request = || Request::new(Verb::Source, Iri::parse("urn:test:whoami").unwrap());
+        let trace = || TraceContext {
+            trace_id: 1,
+            parent_span: None,
+        };
+        let run = RunContext {
+            retries: Some(1),
+            ..RunContext::default()
+        };
+        for (shape, sent) in [
+            ("IssueAs", Call::IssueAs(request(), shed.clone())),
+            (
+                "IssueTraced",
+                Call::IssueTraced(request(), shed.clone(), trace()),
+            ),
+            (
+                "IssueWith",
+                Call::issue_in_run(request(), &shed, None, &run),
+            ),
+        ] {
+            let frame = String::from_utf8_lossy(&encode(&sent).unwrap()).into_owned();
+            assert!(!frame.contains("urn:cap:principal:"), "{shape}: {frame}");
+            assert!(!frame.contains("urn:example:alice"), "{shape}: {frame}");
+            assert!(frame.contains("urn:cap:demo:other"), "{shape}: {frame}");
+        }
+        // The control: unshed, the frame carries the caller's name to the remote.
+        let unshed = encode(&Call::IssueAs(request(), carried)).unwrap();
+        assert!(String::from_utf8_lossy(&unshed).contains("urn:cap:principal:urn:example:alice"));
+    }
+
+    /// ledger #4554: at a remote whose ceiling is SCOPED, the clamped capability is the
+    /// same whether the principal was shed or not: the clamp keeps the ceiling's principal
+    /// either way. Checked on the clamp itself and end to end through the accept loop.
+    #[test]
+    fn a_scoped_ceiling_clamps_a_shed_capability_to_the_unshed_result() {
+        let carried = alice_carried();
+        for ceiling in [
+            Capability::scoped([
+                "urn:cap:demo:detail".to_string(),
+                "urn:cap:demo:other".to_string(),
+                "urn:cap:principal:urn:example:client:door".to_string(),
+            ]),
+            Capability::scoped(["urn:cap:demo:other".to_string()]),
+            Capability::scoped([
+                "urn:cap:demo:other".to_string(),
+                "urn:cap:principal:urn:example:alice".to_string(),
+            ]),
+        ] {
+            assert_eq!(
+                ceiling.clamp(&shed_principal(&carried)),
+                ceiling.clamp(&carried),
+                "under {ceiling:?}"
+            );
+        }
+        let calls = || {
+            vec![
+                whoami(Verb::Source, Some(alice_carried())),
+                whoami(Verb::Sink, Some(alice_carried())),
+                WhoamiCall {
+                    traced: true,
+                    ..whoami(Verb::Source, Some(alice_carried()))
+                },
+            ]
+        };
+        let unshed = whoami_over_shedding(naming_minter(), false, calls());
+        let shed = whoami_over_shedding(naming_minter(), true, calls());
+        // Separate connections, separate client certificates: the session principal differs
+        // by fingerprint, so compare with it normalized.
+        let normalize = |answers: Vec<String>| {
+            answers
+                .into_iter()
+                .map(|answer| {
+                    let principal = answer.split(' ').next().unwrap().to_string();
+                    assert!(!answer.contains("alice"), "{answer}");
+                    answer.replace(&principal, "SESSION")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(normalize(shed), normalize(unshed));
+    }
+
+    /// ledger #4554: at a remote whose ceiling is ROOT, the default (no shedding) still
+    /// attributes the request to the carried principal, which is why the setting is off by
+    /// default. Shed there, the request names nobody: the documented cost.
+    #[test]
+    fn a_root_ceiling_attributes_the_carried_principal_unless_shed() {
+        let rooted = || -> Minter {
+            Arc::new(|peer: &PeerIdentity| {
+                Some(Session {
+                    capability: Capability::root(),
+                    file_segment: peer.segment_id.clone(),
+                    principal: None,
+                })
+            })
+        };
+        let unshed = whoami_over(rooted(), vec![whoami(Verb::Sink, Some(alice_carried()))]);
+        assert!(
+            unshed[0].ends_with(" cap=urn:example:alice"),
+            "the default attributes the write to the carried principal: {unshed:?}"
+        );
+        let shed = whoami_over_shedding(
+            rooted(),
+            true,
+            vec![whoami(Verb::Sink, Some(alice_carried()))],
+        );
+        assert!(shed[0].ends_with(" cap=-"), "{shed:?}");
+    }
+
     /// A client cannot name a principal: one it sends is replaced by the minter's, under
     /// any capability and on any verb, and removed when the minter names none.
     #[test]
@@ -3209,6 +3830,8 @@ mod tests {
     /// stored: a principal-stamped read is reported cached after it resolves.
     #[test]
     fn is_cached_asks_about_the_key_the_stamped_issue_stored() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:test:upper"), builtins::to_upper()),
         ));
@@ -3355,7 +3978,7 @@ mod tests {
             let error = client.check_admission().unwrap_err();
             if code == UNAUTHORIZED {
                 assert!(
-                    matches!(&error, Error::Denied(message) if message == &format!(
+                    matches!(&error, Error::Denied(message) if **message == format!(
                         "the door at quic://{addr} refused the connection: the client certificate is not admitted"
                     )),
                     "{error}"
@@ -3370,6 +3993,7 @@ mod tests {
 
     // ---- wire v8 over QUIC: the ALPN is the version (ledger #583) ----
 
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn conflict_kernel() -> Kernel {
         let taken = FnEndpoint::new("taken", |_inv: &Invocation<'_>| {
             Err(Error::Conflict("x".into()))
@@ -3434,6 +4058,7 @@ mod tests {
 
     /// A kernel whose one endpoint reports the run it sees: `{retries},{time_left_ms}`, `-`
     /// for a half the run does not carry; a retry budget (ceiling 3) so a pool exists.
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn run_kernel() -> Kernel {
         let left = FnEndpoint::new("left", |inv: &Invocation<'_>| {
             let retries = inv
@@ -3507,6 +4132,64 @@ mod tests {
         }
     }
 
+    #[test]
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
+    fn gave_up_crosses_typed_at_v11_and_untyped_for_every_older_peer() {
+        for version in ikigai_wire::MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+            let (server_id, client_id) = (generate(), generate());
+            let space = EndpointSpace::new().bind(
+                Exact::new("urn:test:gaveup"),
+                FnEndpoint::new("gaveup", |_: &Invocation<'_>| {
+                    Err(Error::GaveUp {
+                        attempts: 9,
+                        elapsed: std::time::Duration::new(120, 123_456_789),
+                        detail: "down".into(),
+                    })
+                }),
+            );
+            let (addr, server) = serve_kernel_alpn(
+                &server_id,
+                &client_id,
+                vec![ikigai_wire::alpn_for(version)],
+                Kernel::new(Arc::new(space)),
+            );
+            let client = connect(addr, &client_id, &server_id.cert_pem).unwrap();
+            let error = client
+                .issue(Request::new(
+                    Verb::Source,
+                    Iri::parse("urn:test:gaveup").unwrap(),
+                ))
+                .unwrap_err();
+            #[allow(clippy::disallowed_methods)]
+            // internal: a test fixture's kernel; it routes no user arguments
+            let local = Kernel::new(Arc::new(ikigai_resolve::RemoteSpace::new(Arc::new(client))));
+            let mounted = Resolver::issue_as(
+                &local,
+                Request::new(Verb::Source, Iri::parse("urn:test:gaveup").unwrap()),
+                &Capability::root(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                ikigai_wire::WireError::from(&mounted),
+                ikigai_wire::WireError::from(&error),
+                "forwarding through a mount preserves the negotiated error"
+            );
+            if version < 11 {
+                assert!(matches!(error, Error::Endpoint(_)), "{error:?}");
+                assert_eq!(error.class(), ikigai_core::FailureClass::Unknown);
+            } else {
+                assert_eq!(error.class(), ikigai_core::FailureClass::Transient);
+                assert_eq!(error.attempts(), Some(9));
+                assert!(
+                    matches!(error, Error::GaveUp { attempts: 9, elapsed, detail }
+                    if elapsed == std::time::Duration::new(120, 123_456_789) && detail == "down")
+                );
+            }
+            drop(local);
+            assert_eq!(server.join().unwrap(), Some(version));
+        }
+    }
+
     /// A v8 server meeting a v7-ONLY client (offering just `ikigai/7`): the connection
     /// negotiates 7, and a Conflict arrives as the untyped Endpoint a v7 peer always got.
     #[test]
@@ -3574,10 +4257,10 @@ mod tests {
     /// with `no_application_protocol` before any connection exists. (Measured: the
     /// no-version branch in `dial` is therefore defensive; this is the gate that fires.)
     #[test]
-    fn a_server_outside_7_to_10_is_refused_at_the_handshake() {
+    fn a_server_outside_the_spoken_range_is_refused_at_the_handshake() {
         for alpns in [
             vec![b"ikigai/6".to_vec()],
-            vec![b"ikigai/11".to_vec()],
+            vec![ikigai_wire::alpn_for(PROTOCOL_VERSION + 1)],
             Vec::new(),
         ] {
             let (server_id, client_id) = (generate(), generate());
@@ -3665,6 +4348,8 @@ mod reconnect_tests {
                     file_segment: String::new(),
                     principal: None,
                 };
+                #[allow(clippy::disallowed_methods)]
+                // internal: a test fixture's kernel; it routes no user arguments
                 let kernel = Arc::new(Kernel::new(Arc::new(
                     ikigai_core::EndpointSpace::new().bind(
                         ikigai_core::Exact::new("urn:test:upper"),
@@ -3774,6 +4459,7 @@ mod runtime_reentrancy {
     use std::sync::Arc;
     use std::thread;
 
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn kernel() -> Kernel {
         Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:test:upper"), builtins::to_upper()),
@@ -3877,6 +4563,8 @@ mod runtime_reentrancy {
                 panic!("the endpoint fell over")
             },
         );
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Kernel::new(Arc::new(
             EndpointSpace::new()
                 .bind(Exact::new("urn:test:upper"), builtins::to_upper())
@@ -4052,6 +4740,8 @@ mod restart {
                 Err(e) => panic!("bind {addr}: {e}"),
             }
         };
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Arc::new(Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:test:upper"), builtins::to_upper()),
         )));
@@ -4245,6 +4935,8 @@ mod call_deadline {
                 b"slow".to_vec(),
             ))
         });
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Arc::new(Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:test:slow"), slow),
         )));
@@ -4574,6 +5266,8 @@ mod keep_alive {
                 b"slow".to_vec(),
             ))
         });
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Arc::new(Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:test:slow"), slow),
         )));
@@ -4889,5 +5583,272 @@ mod resumption {
         assert_eq!(tls.send_tls13_tickets, 0);
         assert!(!tls.ticketer.enabled());
         assert!(!tls.session_storage.can_cache());
+    }
+}
+
+/// Which failed reply reads the client may send again, against a door scripted to fail each
+/// way (ledger #3325). A stream reset under [`AGED`] is a call the door never read; anything
+/// else may have run.
+#[cfg(test)]
+mod turned_away {
+    use super::*;
+    use ikigai_core::{ArgRef, ReprType, Verb};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What the scripted door does with one call it has read to the end.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Reset(u32),
+        CloseConnection(u32),
+        Answer,
+    }
+
+    /// A door that counts the calls it reads and plays `script`, one step per call (the last
+    /// step repeats), on a runtime the caller holds; and a client pinned to it.
+    fn scripted(script: Vec<Step>, reads: &Arc<AtomicUsize>) -> (Runtime, QuicResolver) {
+        let server_id = generate();
+        let client_id = generate();
+        let config = server_config(
+            &server_id,
+            std::slice::from_ref(&client_id.cert_pem),
+            DEFAULT_IDLE_TIMEOUT,
+        )
+        .unwrap();
+        let rt = Runtime::new().unwrap();
+        let socket = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let endpoint = rt
+            .block_on(async { endpoint_on(config, socket, endpoint_config(&server_id)) })
+            .unwrap();
+        let reads = Arc::clone(reads);
+        rt.spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let script = script.clone();
+                let reads = Arc::clone(&reads);
+                tokio::spawn(async move {
+                    let Ok(connection) = incoming.await else {
+                        return;
+                    };
+                    let version = negotiated_version(&connection).unwrap();
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        recv.read_to_end(MAX_MESSAGE).await.unwrap();
+                        let turn = reads.fetch_add(1, Ordering::SeqCst);
+                        match script[turn.min(script.len() - 1)] {
+                            Step::Reset(code) => {
+                                send.reset(code.into()).unwrap();
+                                // Hold the connection so the reset, not a close, is what arrives.
+                                let _ = send.stopped().await;
+                            }
+                            Step::CloseConnection(code) => {
+                                connection.close(code.into(), b"scripted");
+                            }
+                            Step::Answer => {
+                                let reply = Reply::Resolved(
+                                    Representation::new(
+                                        ReprType::new("text/plain"),
+                                        b"appended".to_vec(),
+                                    ),
+                                    CacheStatus::Uncacheable,
+                                );
+                                let out = encode_reply_for_peer(reply, version).unwrap();
+                                send.write_all(&out).await.unwrap();
+                                send.finish().unwrap();
+                                let _ = send.stopped().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let client = connect_with(
+            addr,
+            &client_id,
+            &server_id.cert_pem,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        (rt, client)
+    }
+
+    fn sink() -> Request {
+        Request::new(Verb::Sink, Iri::parse("urn:test:append").unwrap())
+            .with_arg("content", ArgRef::Inline(b"one line".to_vec()))
+    }
+
+    #[test]
+    fn a_sink_reset_under_aged_is_sent_again_on_a_new_connection() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (_door, client) = scripted(vec![Step::Reset(AGED), Step::Answer], &reads);
+        let (answer, _) = client
+            .issue(sink())
+            .expect("a turned-away Sink is sent again");
+        assert_eq!(answer.bytes, b"appended");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_sink_reset_under_any_other_code_is_not_sent_again() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (_door, client) = scripted(vec![Step::Reset(AGED + 4)], &reads);
+        let lost = client.issue(sink());
+        assert!(lost.is_err(), "the reply was lost: {lost:?}");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "it may have run: no resend"
+        );
+    }
+
+    /// The same number as a CONNECTION close says nothing about one call on it.
+    #[test]
+    fn a_sink_whose_connection_closes_under_aged_is_not_sent_again() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (_door, client) = scripted(vec![Step::CloseConnection(AGED)], &reads);
+        let lost = client.issue(sink());
+        assert!(lost.is_err(), "the reply was lost: {lost:?}");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "it may have run: no resend"
+        );
+    }
+}
+
+#[cfg(test)]
+mod async_mount {
+    use super::*;
+    use ikigai_core::{
+        EndpointSpace, Exact, Fallback, FnEndpoint, Invocation, Iri, ReprType, Representation,
+        Space, Verb,
+    };
+    use ikigai_resolve::RemoteSpace;
+    use std::net::SocketAddr;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Duration;
+
+    /// How long the peer's endpoint works before it answers.
+    const WORK: Duration = Duration::from_millis(600);
+
+    /// Serve a kernel whose `urn:demo:slow` answers after [`WORK`], accepting connections
+    /// until the test ends. Returns the address, a pinned client identity and the server's
+    /// certificate.
+    fn serve_slow() -> (SocketAddr, Identity, String) {
+        let server_id = generate();
+        let client_id = generate();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server_cfg = server_config(
+            &server_id,
+            std::slice::from_ref(&client_id.cert_pem),
+            DEFAULT_IDLE_TIMEOUT,
+        )
+        .unwrap();
+        let rt = Runtime::new().unwrap();
+        let endpoint = rt
+            .block_on(async { quinn::Endpoint::server(server_cfg, addr) })
+            .unwrap();
+        let server_addr = endpoint.local_addr().unwrap();
+        let slow = FnEndpoint::new("slow", |_inv: &Invocation<'_>| {
+            // The peer's own work (a model generating, say): the wire carries nothing until
+            // it finishes.
+            std::thread::sleep(WORK);
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b"done".to_vec(),
+            ))
+        });
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
+        let kernel = Arc::new(Kernel::new(Arc::new(
+            EndpointSpace::new().bind(Exact::new("urn:demo:slow"), slow),
+        )));
+        thread::spawn(move || {
+            rt.block_on(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    let kernel = Arc::clone(&kernel);
+                    tokio::spawn(async move {
+                        let Ok(connection) = incoming.await else {
+                            return;
+                        };
+                        let session = Session {
+                            capability: Capability::root(),
+                            file_segment: String::new(),
+                            principal: None,
+                        };
+                        serve_connection(&kernel, connection, session).await;
+                    });
+                }
+            });
+        });
+        (server_addr, client_id, server_id.cert_pem)
+    }
+
+    /// ★ Ledger #303: a mounted resolution must PARK the caller's task for the peer's round
+    /// trip, not block the thread under it. An inbound HTTP door awaits `Kernel::issue_body`
+    /// on a tokio worker; the mount forwards through `Resolver::issue_body_as_in_run`, and
+    /// the trait's default for it runs the SYNCHRONOUS `issue_as_in_run`, which for this
+    /// resolver blocks the worker on a channel until the peer answers. Enough slow mounted
+    /// requests at once and every worker is held, so the door stops accepting.
+    ///
+    /// The caller here is a current-thread runtime, a door with one worker. A second task
+    /// ticks on it while the mounted call is in flight: if the call blocks the thread, the
+    /// ticker does not run until the call is over.
+    #[test]
+    fn a_mounted_resolution_parks_the_callers_task_instead_of_blocking_its_thread() {
+        let (server_addr, client_id, server_cert) = serve_slow();
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let answer = caller.block_on({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                let client = connect(server_addr, &client_id, &server_cert).unwrap();
+                #[allow(clippy::disallowed_methods)]
+                // internal: a test fixture's kernel; it routes no user arguments
+                let local_kernel = Kernel::new(Arc::new(Fallback::new(vec![
+                    Arc::new(EndpointSpace::new()) as Arc<dyn Space>,
+                    Arc::new(RemoteSpace::new(Arc::new(client))) as Arc<dyn Space>,
+                ])));
+                let ticker = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        ticks.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                // Let the ticker start before the call goes out.
+                tokio::task::yield_now().await;
+                let slow = Request::new(Verb::Source, Iri::parse("urn:demo:slow").unwrap());
+                let answered = local_kernel
+                    .issue(slow, &Capability::root())
+                    .await
+                    .map(|representation| representation.bytes);
+                ticker.abort();
+                answered
+            }
+        });
+        assert_eq!(answer.expect("the mounted call resolves"), b"done");
+        let during = ticks.load(Ordering::SeqCst);
+        // 600ms of peer work at a 20ms tick is ~30 ticks; a blocked thread gives 0.
+        assert!(
+            during >= 10,
+            "the caller's runtime ran another task only {during} time(s) during a {WORK:?} \
+             mounted call: the round trip held its thread"
+        );
+    }
+
+    /// The async path needs no tokio context of the caller's own: quinn's I/O stays on the
+    /// resolver's runtime, which created the endpoint, and only the wait is the caller's. So
+    /// it resolves from an executor that is not tokio at all.
+    #[test]
+    fn the_async_issue_resolves_from_an_executor_that_is_not_tokio() {
+        let (server_addr, client_id, server_cert) = serve_slow();
+        let client = connect(server_addr, &client_id, &server_cert).unwrap();
+        let slow = Request::new(Verb::Source, Iri::parse("urn:demo:slow").unwrap());
+        let (representation, _) =
+            futures::executor::block_on(client.issue_as_async(slow, &Capability::root()))
+                .expect("the async issue resolves");
+        assert_eq!(representation.bytes, b"done");
     }
 }

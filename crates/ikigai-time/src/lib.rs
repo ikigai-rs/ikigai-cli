@@ -15,7 +15,8 @@
 //!
 //! The job registry surfaces through three resources the host mounts:
 //! - `source urn:time:schedule target=<iri> every=<dur>` (or `after=<dur>` for a
-//!   one-shot, `method=<verb>` to pick the verb) — registers a job, returns its id;
+//!   one-shot, `method=<verb>` to pick the verb, `timeout=<dur>` to override the
+//!   one-minute awake-time deadline) — registers a job, returns its id;
 //! - `source urn:time:cancel id=<n>` — stops a job (or `id=all` for every
 //!   non-persistent job, or `target=<iri>` for every job firing that resource);
 //! - `source urn:time:jobs` — the live job list (id, target, interval, runs, last
@@ -133,6 +134,18 @@ impl Schedule {
     }
 }
 
+/// Default per-attempt deadline: one minute of awake time. Native hosts without
+/// sleep evidence use their monotonic clock; a browser uses elapsed wall time.
+pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(60);
+
+// This function cannot be compiled into the browser face. Native monotonic time
+// bounds waits when the host cannot supply paired sleep readings, and test cleanup.
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::disallowed_methods)]
+fn native_monotonic_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 /// Parse a schedule string. Today a bare duration — `500ms`, `1s`, `10s`, `1m`, `2h`
 /// (a unitless number is seconds). Future: a cron expression dispatches to a
 /// `Schedule::Cron` variant here.
@@ -172,13 +185,32 @@ fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     Ok(d)
 }
 
-fn parse_verb(s: &str) -> Verb {
+fn optional_duration<T>(
+    inv: &Invocation<'_>,
+    name: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<Option<T>, Error> {
+    inv.optional_str(name)?
+        .map(|value| {
+            parse(value).map_err(|detail| Error::InvalidArgument {
+                name: name.to_string(),
+                detail,
+            })
+        })
+        .transpose()
+}
+
+fn parse_verb(s: &str) -> Result<Verb, Error> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "sink" => Verb::Sink,
-        "exists" => Verb::Exists,
-        "delete" => Verb::Delete,
-        "meta" => Verb::Meta,
-        _ => Verb::Source,
+        "source" => Ok(Verb::Source),
+        "sink" => Ok(Verb::Sink),
+        "exists" => Ok(Verb::Exists),
+        "delete" => Ok(Verb::Delete),
+        "meta" => Ok(Verb::Meta),
+        _ => Err(Error::InvalidArgument {
+            name: "method".to_string(),
+            detail: "expected source, sink, exists, delete, or meta".to_string(),
+        }),
     }
 }
 
@@ -271,6 +303,7 @@ struct JobRecord {
     target: String,
     verb: Verb,
     schedule: Schedule,
+    timeout: Duration,
     recurring: bool,
     /// A persistent job is skipped by [`cancel_all`](JobRegistry::cancel_all) — a
     /// blanket "cancel all" leaves it running. For host-registered background timers
@@ -305,6 +338,10 @@ struct JobRecord {
     /// Consecutive completed fires that failed; any success resets it.
     failures_in_a_row: u64,
     handle: TimerHandle,
+    /// A timed-out synchronous call cannot be killed safely. Keep at most one
+    /// outstanding call per job; subsequent attempts fail until it returns.
+    #[cfg(not(target_family = "wasm"))]
+    resolving: Arc<AtomicBool>,
 }
 
 /// Cumulative time this machine has spent **asleep** (suspended), measured from a fixed
@@ -462,7 +499,8 @@ impl JobRegistry {
     }
 
     /// Register a job that fires under `capability` (clamped to the registry's ceiling) and
-    /// start its timer. Returns the new job id, or an error if no resolver is installed yet.
+    /// start its timer. Uses [`DEFAULT_JOB_TIMEOUT`]; see [`Self::schedule_with_timeout`]
+    /// for deadline behavior. Returns an error if no resolver is installed yet.
     ///
     /// `capability` is a **required** argument rather than a defaulted one on purpose, for the
     /// reason [`new`](Self::new) requires a `Clock`: every default moves the hazard rather
@@ -481,13 +519,43 @@ impl JobRegistry {
         recurring: bool,
         capability: Capability,
     ) -> std::result::Result<u64, String> {
-        self.schedule_inner(target, verb, schedule, recurring, false, capability)
+        self.schedule_with_timeout(
+            target,
+            verb,
+            schedule,
+            recurring,
+            capability,
+            DEFAULT_JOB_TIMEOUT,
+        )
+    }
+
+    /// Register a job with an explicit positive per-attempt awake-time limit.
+    ///
+    /// Native hosts stop waiting even if the synchronous resolver blocks. The
+    /// outstanding call cannot be killed safely: its result is discarded, and later
+    /// attempts fail without starting more calls until it returns. Browser hosts
+    /// cannot preempt synchronous JavaScript and check the deadline on return only.
+    /// For persistent jobs, use [`Self::schedule_persistent_with_timeout`].
+    pub fn schedule_with_timeout(
+        &self,
+        target: String,
+        verb: Verb,
+        schedule: Schedule,
+        recurring: bool,
+        capability: Capability,
+        timeout: Duration,
+    ) -> std::result::Result<u64, String> {
+        self.schedule_inner(
+            target, verb, schedule, recurring, false, capability, timeout,
+        )
     }
 
     /// Like [`schedule`](Self::schedule), but the job is **persistent** —
     /// [`cancel_all`](Self::cancel_all) skips it. For host-registered background timers
     /// (the nav clock) that a demo's "cancel all" button shouldn't stop. Cancel it
     /// explicitly with [`cancel`](Self::cancel) or [`cancel_target`](Self::cancel_target).
+    /// Uses [`DEFAULT_JOB_TIMEOUT`]; override it with
+    /// [`Self::schedule_persistent_with_timeout`].
     /// `capability` is required for the reason [`schedule`](Self::schedule) gives.
     pub fn schedule_persistent(
         &self,
@@ -497,9 +565,32 @@ impl JobRegistry {
         recurring: bool,
         capability: Capability,
     ) -> std::result::Result<u64, String> {
-        self.schedule_inner(target, verb, schedule, recurring, true, capability)
+        self.schedule_persistent_with_timeout(
+            target,
+            verb,
+            schedule,
+            recurring,
+            capability,
+            DEFAULT_JOB_TIMEOUT,
+        )
     }
 
+    /// Like [`Self::schedule_with_timeout`], but persistent: [`Self::cancel_all`]
+    /// skips the job. The timeout must be positive and applies to each attempt,
+    /// with the same awake-time and native/browser behavior as that method.
+    pub fn schedule_persistent_with_timeout(
+        &self,
+        target: String,
+        verb: Verb,
+        schedule: Schedule,
+        recurring: bool,
+        capability: Capability,
+        timeout: Duration,
+    ) -> std::result::Result<u64, String> {
+        self.schedule_inner(target, verb, schedule, recurring, true, capability, timeout)
+    }
+
+    #[allow(clippy::too_many_arguments)] // Public scheduling variants share one registration path.
     fn schedule_inner(
         &self,
         target: String,
@@ -508,7 +599,11 @@ impl JobRegistry {
         recurring: bool,
         persistent: bool,
         capability: Capability,
+        timeout: Duration,
     ) -> std::result::Result<u64, String> {
+        if timeout.is_zero() {
+            return Err("job timeout must be greater than zero".into());
+        }
         // Stamp before locking, as `fire` does: the clock is host-injected code.
         let scheduled_at = self.clock.now();
         // Reserve an id and grab the backend handle under a *short* lock, then release
@@ -545,6 +640,7 @@ impl JobRegistry {
                 target,
                 verb,
                 schedule,
+                timeout,
                 recurring,
                 persistent,
                 capability,
@@ -556,6 +652,8 @@ impl JobRegistry {
                 last_success: None,
                 failures_in_a_row: 0,
                 handle,
+                #[cfg(not(target_family = "wasm"))]
+                resolving: Arc::new(AtomicBool::new(false)),
             },
         );
         Ok(id)
@@ -689,7 +787,7 @@ impl JobRegistry {
     /// authority and does not fire at all.
     fn fire(&self, id: u64) {
         // Copy what the tick needs out under a short lock; resolve without holding it.
-        let (resolver, target, verb, capability) = {
+        let (resolver, target, verb, capability, timeout) = {
             let inner = self.inner.lock().expect("time registry lock");
             let (Some(resolver), Some(job)) = (&inner.resolver, inner.jobs.get(&id)) else {
                 return;
@@ -699,13 +797,16 @@ impl JobRegistry {
                 job.target.clone(),
                 job.verb,
                 fire_capability(&inner.ceiling, &job.capability),
+                job.timeout,
             )
         };
         let (outcome, succeeded) = match Iri::parse(&target) {
-            Ok(iri) => match resolver.issue_as(Request::new(verb, iri), &capability) {
-                Ok((rep, _status)) => (one_line(&String::from_utf8_lossy(&rep.bytes)), true),
-                Err(e) => (format!("error: {}", one_line(&e.to_string())), false),
-            },
+            Ok(iri) => {
+                match self.issue_job(id, resolver, Request::new(verb, iri), capability, timeout) {
+                    Ok((rep, _status)) => (one_line(&String::from_utf8_lossy(&rep.bytes)), true),
+                    Err(e) => (format!("error: {}", one_line(&e.to_string())), false),
+                }
+            }
             Err(e) => (format!("error: bad target: {e}"), false),
         };
         // Stamp BEFORE locking. The clocks are host-injected code; reading one inside the
@@ -725,6 +826,133 @@ impl JobRegistry {
                 job.failures_in_a_row += 1;
             }
         }
+    }
+
+    /// A synchronous resolver is not cancellable. Isolate it on one worker per job,
+    /// stop waiting at the deadline, and discard any late result. Never start another
+    /// worker while that call is still outstanding (including after a timeout).
+    #[cfg(not(target_family = "wasm"))]
+    fn issue_job(
+        &self,
+        id: u64,
+        resolver: Arc<dyn Resolver>,
+        request: Request,
+        capability: Capability,
+        timeout: Duration,
+    ) -> Result<(Representation, ikigai_resolve::CacheStatus), Error> {
+        let resolving = {
+            let inner = self.inner.lock().expect("time registry lock");
+            let Some(job) = inner.jobs.get(&id) else {
+                return Err(Error::Endpoint("job cancelled".into()));
+            };
+            Arc::clone(&job.resolving)
+        };
+        if resolving.swap(true, Ordering::SeqCst) {
+            return Err(Error::Timeout(
+                "previous job attempt is still running".into(),
+            ));
+        }
+        // Capture both clocks before dispatch, so time spent inside issue_as counts.
+        let started = self.clock.now();
+        let asleep = self.sleep.as_ref().and_then(|s| s.asleep());
+        let monotonic_start = native_monotonic_now();
+        let elapsed = || {
+            if asleep.is_some() && self.sleep.as_ref().and_then(|s| s.asleep()).is_some() {
+                self.awake_since(started, asleep)
+            } else {
+                // Native monotonic clocks exclude suspend on Darwin and Linux. In
+                // particular, lack of sleep evidence must not turn this into a wall
+                // deadline that expires as soon as the machine wakes.
+                monotonic_start.elapsed()
+            }
+        };
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        let busy = Arc::clone(&resolving);
+        let spawned = std::thread::Builder::new()
+            .name(format!("time-job-{id}"))
+            .spawn(move || {
+                // Release the slot even if injected resolver code panics.
+                struct Release(Arc<AtomicBool>);
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let release = Release(busy);
+                let result = resolver.issue_as(request, &capability);
+                drop(release);
+                let _ = send.send(result);
+            });
+        if let Err(error) = spawned {
+            resolving.store(false, Ordering::SeqCst);
+            return Err(Error::Endpoint(format!("could not start job: {error}")));
+        }
+        loop {
+            let used = elapsed();
+            if used >= timeout {
+                return Err(Error::Timeout(format!(
+                    "job exceeded {} of awake time",
+                    fmt_duration(timeout)
+                )));
+            }
+            // Poll the injected clocks: a single wall-time recv_timeout would expire
+            // immediately after suspend. Short waits also honor small overrides.
+            match recv.recv_timeout((timeout - used).min(Duration::from_millis(50))) {
+                Ok(result) => {
+                    if elapsed() >= timeout {
+                        return Err(Error::Timeout(format!(
+                            "job exceeded {} of awake time",
+                            fmt_duration(timeout)
+                        )));
+                    }
+                    return result;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Endpoint(
+                        "job resolver exited without a result".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // A browser cannot preempt synchronous JavaScript or start native threads. Retain
+    // its synchronous dispatch, but reject a result that used up the awake deadline.
+    #[cfg(target_family = "wasm")]
+    fn issue_job(
+        &self,
+        _id: u64,
+        resolver: Arc<dyn Resolver>,
+        request: Request,
+        capability: Capability,
+        timeout: Duration,
+    ) -> Result<(Representation, ikigai_resolve::CacheStatus), Error> {
+        let started = self.clock.now();
+        let asleep = self.sleep.as_ref().and_then(|s| s.asleep());
+        let result = resolver.issue_as(request, &capability);
+        if self.awake_since(started, asleep) >= timeout {
+            Err(Error::Timeout(format!(
+                "job exceeded {} of awake time",
+                fmt_duration(timeout)
+            )))
+        } else {
+            result
+        }
+    }
+
+    fn awake_since(&self, started: Time, asleep: Option<Duration>) -> Duration {
+        let elapsed = Duration::from_millis(
+            self.clock
+                .now()
+                .as_millis()
+                .saturating_sub(started.as_millis()),
+        );
+        let discount = match (asleep, self.sleep.as_ref().and_then(|s| s.asleep())) {
+            (Some(then), Some(now)) => now.saturating_sub(then),
+            _ => Duration::ZERO,
+        };
+        elapsed.saturating_sub(discount)
     }
 
     /// A machine-readable snapshot of every job's liveness, for a health report.
@@ -994,7 +1222,7 @@ fn turtle(body: String) -> Representation {
 /// Whether `urn:time:jobs` was asked for its Turtle face: `as=text/turtle`, or the default
 /// text face when `as` is absent or `text/plain`. Anything else is refused, not guessed.
 fn wants_turtle(inv: &Invocation<'_>) -> Result<bool, Error> {
-    let Ok(face) = inv.inline_str("as") else {
+    let Some(face) = inv.optional_str("as")? else {
         return Ok(false);
     };
     match face.split(';').next().unwrap_or("").trim() {
@@ -1019,12 +1247,12 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
         .bind(
             Exact::new("urn:time:schedule"),
             FnEndpoint::new("time-schedule", move |inv: &Invocation<'_>| {
-                let target = inv.inline_str("target").map_err(|_| {
-                    Error::Endpoint("urn:time:schedule needs target=<iri>".to_string())
-                })?;
-                let (dur_str, recurring) = if let Ok(every) = inv.inline_str("every") {
+                let target = inv.inline_str("target")?;
+                let every = optional_duration(inv, "every", parse_schedule)?;
+                let after = optional_duration(inv, "after", parse_schedule)?;
+                let (schedule, recurring) = if let Some(every) = every {
                     (every, true)
-                } else if let Ok(after) = inv.inline_str("after") {
+                } else if let Some(after) = after {
                     (after, false)
                 } else {
                     return Err(Error::Endpoint(
@@ -1032,25 +1260,30 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                             .to_string(),
                     ));
                 };
-                let schedule = parse_schedule(dur_str).map_err(Error::Endpoint)?;
-                let verb = inv
-                    .inline_str("method")
+                let timeout = optional_duration(inv, "timeout", parse_duration)?
+                    .unwrap_or(DEFAULT_JOB_TIMEOUT);
+                let verb = inv.optional_str("method")?
                     .map(parse_verb)
+                    .transpose()?
                     .unwrap_or(Verb::Source);
                 // Validate the IRI before registering, so a bad target fails the call
                 // rather than every silent tick.
                 Iri::parse(target)
-                    .map_err(|e| Error::Endpoint(format!("bad target '{target}': {e}")))?;
+                    .map_err(|e| Error::InvalidArgument {
+                        name: "target".to_string(),
+                        detail: format!("expected a resource IRI: {e}"),
+                    })?;
                 let interval = schedule.interval();
                 // The job fires under THIS invocation's capability — the caller's own, as the
                 // kernel handed it here — clamped to the registry's ceiling at every tick.
                 let id = schedule_reg
-                    .schedule(
+                    .schedule_with_timeout(
                         target.to_string(),
                         verb,
                         schedule,
                         recurring,
                         inv.capability.clone(),
+                        timeout,
                     )
                     .map_err(Error::Endpoint)?;
                 let when = if recurring { "every" } else { "after" };
@@ -1066,7 +1299,8 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                     .summary(
                         "Register a job that fires a resource-request on a timer, under the \
                          caller's own capability. every=<dur> recurs; after=<dur> is one-shot; \
-                         method=<verb> picks the verb.",
+                         method=<verb> picks the verb. timeout=<dur> bounds each attempt \
+                         in awake time (default 1m on native hosts).",
                     )
                     .verb(Verb::Source)
                     .requires(CAP_SCHEDULE)
@@ -1082,6 +1316,12 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                     .input(
                         ArgSpec::new("after")
                             .summary("one-shot delay, e.g. 5s")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("timeout")
+                            .summary("per-attempt awake-time limit, e.g. 30s; default 1m; native hosts can time out blocked calls")
                             .class(XSD_STRING)
                             .optional(),
                     )
@@ -1114,8 +1354,13 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                 };
                 // `target=<iri>` cancels every job firing that resource — precise, and
                 // leaves other timers (e.g. the nav clock on urn:time:now) alone.
-                if let Ok(target) = inv.inline_str("target") {
+                let id_str = inv.optional_str("id")?;
+                if let Some(target) = inv.optional_str("target")? {
                     let target = target.trim();
+                    Iri::parse(target).map_err(|e| Error::InvalidArgument {
+                        name: "target".to_string(),
+                        detail: format!("expected a resource IRI: {e}"),
+                    })?;
                     let (n, kept) = cancel_reg.cancel_matching_as(caller, |job| job.target == target);
                     return Ok(text(format!(
                         "cancelled {n} job{} for {target}{}\n",
@@ -1123,7 +1368,7 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                         withheld(kept)
                     )));
                 }
-                let id_str = inv.inline_str("id").map_err(|_| {
+                let id_str = id_str.ok_or_else(|| {
                     Error::Endpoint(
                         "urn:time:cancel needs id=<n>, id=all, or target=<iri>".to_string(),
                     )
@@ -1141,19 +1386,23 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                     )));
                 }
                 let id: u64 = id_str.parse().map_err(|_| {
-                    Error::Endpoint(format!(
-                        "invalid job id '{id_str}' (expected a number, 'all', or target=<iri>)"
-                    ))
+                    Error::InvalidArgument {
+                        name: "id".to_string(),
+                        detail: "expected a job number or 'all'".to_string(),
+                    }
                 })?;
                 match cancel_reg.cancel_as(id, caller) {
                     CancelOutcome::Cancelled => Ok(text(format!("cancelled job #{id}\n"))),
                     CancelOutcome::NotFound => Ok(text(format!("no job #{id}\n"))),
                     // Typed, so a caller can tell "not yours" from "not there" without
                     // parsing prose — and so a trace records it as the refusal it is.
-                    CancelOutcome::Withheld => Err(Error::Denied(format!(
-                        "job #{id} was scheduled under authority you do not hold; \
-                         cancelling it needs a capability that covers it"
-                    ))),
+                    CancelOutcome::Withheld => Err(Error::Denied(
+                        format!(
+                            "job #{id} was scheduled under authority you do not hold; \
+                             cancelling it needs a capability that covers it"
+                        )
+                        .into(),
+                    )),
                 }
             })
             .with_description(
@@ -1498,6 +1747,192 @@ mod tests {
         }
     }
 
+    struct BlockedResolver {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Resolver for BlockedResolver {
+        fn issue(&self, _: Request) -> Result<(Representation, CacheStatus), Error> {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok((text("late success".into()), CacheStatus::Uncacheable))
+        }
+        fn is_cached(&self, _: &Request, _: &Capability) -> bool {
+            false
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            None
+        }
+    }
+
+    /// A blocked peer must produce a failed attempt without waiting for that peer.
+    #[test]
+    fn hung_job_records_timeout_before_resolver_returns() {
+        check_blocked_job(None, false);
+    }
+
+    #[test]
+    fn job_deadline_discounts_sleep_and_honors_override() {
+        check_blocked_job(Some(Duration::from_secs(2)), true);
+    }
+
+    #[test]
+    fn persistent_job_honors_longer_timeout() {
+        let millis = Arc::new(AtomicU64::new(1_000));
+        let reg = JobRegistry::new(
+            Arc::new(ManualBackend::default()),
+            Arc::new(FixedClock(millis.clone())),
+        )
+        .with_sleep_clock(Arc::new(ManualSleep(Arc::new(AtomicU64::new(0)))));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        reg.set_resolver(Arc::new(BlockedResolver {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        }));
+        let id = reg
+            .schedule_persistent_with_timeout(
+                "urn:test:backup".into(),
+                Verb::Source,
+                Schedule::Every(Duration::from_secs(1)),
+                true,
+                Capability::root(),
+                Duration::from_secs(150),
+            )
+            .unwrap();
+        let worker_reg = reg.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            worker_reg.fire(id);
+            done_tx.send(()).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        millis.store(
+            1_000 + DEFAULT_JOB_TIMEOUT.as_millis() as u64,
+            Ordering::SeqCst,
+        );
+        let survived_default = done_rx.recv_timeout(Duration::from_millis(150)).is_err();
+        let runs_at_default = reg.health()[0].runs;
+        millis.store(152_000, Ordering::SeqCst);
+        let timed_out = !survived_default || done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let health = reg.health();
+        // Release the resolver even when the regression assertions will fail.
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(
+            survived_default,
+            "persistent job failed at the default timeout"
+        );
+        assert_eq!(runs_at_default, 0);
+        assert!(timed_out, "persistent job exceeded its own timeout");
+        assert_eq!(health[0].runs, 1);
+        assert_eq!(health[0].failures_in_a_row, 1);
+        assert!(health[0].last_output.contains("timeout"));
+        assert_eq!(reg.cancel_all(), 0);
+        assert!(reg.cancel(id));
+    }
+
+    fn check_blocked_job(timeout: Option<Duration>, nap: bool) {
+        let millis = Arc::new(AtomicU64::new(1_000));
+        let slept = Arc::new(AtomicU64::new(0));
+        let reg = JobRegistry::new(
+            Arc::new(ManualBackend::default()),
+            Arc::new(FixedClock(millis.clone())),
+        )
+        .with_sleep_clock(Arc::new(ManualSleep(slept.clone())));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        reg.set_resolver(Arc::new(BlockedResolver {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        }));
+        let id = reg
+            .schedule_with_timeout(
+                "urn:test:blocked".into(),
+                Verb::Source,
+                Schedule::Every(Duration::from_secs(1)),
+                true,
+                Capability::root(),
+                timeout.unwrap_or(DEFAULT_JOB_TIMEOUT),
+            )
+            .unwrap();
+        let worker_reg = reg.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            worker_reg.fire(id);
+            done_tx.send(()).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if nap {
+            // Publish the sleep evidence first to avoid an inconsistent test reading.
+            slept.store(3_600, Ordering::SeqCst);
+            millis.store(3_601_000, Ordering::SeqCst);
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                "an hour asleep must not consume the awake deadline"
+            );
+            assert_eq!(reg.health()[0].runs, 0);
+        }
+        let elapsed = timeout.unwrap_or(DEFAULT_JOB_TIMEOUT).as_millis() as u64;
+        millis.store(
+            1_000 + if nap { 3_600_000 } else { 0 } + elapsed,
+            Ordering::SeqCst,
+        );
+        let returned = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let health = reg.health();
+        if returned {
+            reg.fire(id);
+            reg.fire(id);
+            assert_eq!(reg.health()[0].failures_in_a_row, 3);
+            assert!(
+                entered_rx.try_recv().is_err(),
+                "no duplicate outstanding calls"
+            );
+            // An unrelated job still completes while this one is blocked.
+            reg.set_resolver(Arc::new(StubResolver {
+                issued: Arc::new(AtomicU64::new(0)),
+            }));
+            let sibling = reg
+                .schedule(
+                    "urn:test:sibling".into(),
+                    Verb::Source,
+                    Schedule::Every(Duration::from_secs(1)),
+                    true,
+                    Capability::root(),
+                )
+                .unwrap();
+            reg.fire(sibling);
+            assert_eq!(reg.health()[1].runs, 1);
+        }
+        // Always release and join, even on the unfixed implementation.
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(
+            returned,
+            "hung fire did not return after 120 seconds of awake time"
+        );
+        assert_eq!(health[0].runs, 1);
+        assert_eq!(health[0].failures_in_a_row, 1);
+        assert!(health[0].last_output.contains("timeout"));
+        assert_eq!(health[0].since_last_success, None);
+        let resolving = reg.inner.lock().unwrap().jobs[&id].resolving.clone();
+        let until = native_monotonic_now() + Duration::from_secs(5);
+        while resolving.load(Ordering::SeqCst) {
+            assert!(native_monotonic_now() < until, "resolver did not finish");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            reg.health()[0].failures_in_a_row,
+            3,
+            "late success is discarded"
+        );
+        reg.fire(id);
+        let recovered = reg.health();
+        assert_eq!(recovered[0].runs, 4);
+        assert_eq!(recovered[0].failures_in_a_row, 0);
+        assert_eq!(recovered[0].since_last_success, Some(Duration::ZERO));
+    }
+
     #[test]
     fn since_last_is_measured_on_the_injected_clock() {
         let millis = Arc::new(AtomicU64::new(1_000_000));
@@ -1704,6 +2139,8 @@ mod tests {
         entered: Arc<AtomicU64>,
     ) -> Arc<ikigai_core::Kernel> {
         let space = space(registry.clone()).bind(Exact::new("urn:x"), gated_target(entered));
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
         let kernel = Arc::new(ikigai_core::Kernel::new(Arc::new(space)));
         registry.set_resolver(Arc::clone(&kernel) as Arc<dyn Resolver>);
         kernel
@@ -1722,6 +2159,196 @@ mod tests {
         }
         Resolver::issue_as(kernel, request, capability)
             .map(|(rep, _)| String::from_utf8_lossy(&rep.bytes).into_owned())
+    }
+
+    fn assert_invalid_option(
+        kernel: &ikigai_core::Kernel,
+        base: &Request,
+        name: &str,
+        malformed: &str,
+    ) {
+        use ikigai_core::{ArgRef, ContentId};
+        for (arg, reason) in [
+            (ArgRef::Inline(vec![0xff]), "not valid UTF-8"),
+            (
+                ArgRef::Content(ContentId::of(b"body")),
+                "expected an inline value",
+            ),
+            (ArgRef::Inline(malformed.as_bytes().to_vec()), ""),
+        ] {
+            let result = Resolver::issue_as(
+                kernel,
+                base.clone().with_arg(name, arg),
+                &Capability::root(),
+            );
+            assert!(
+                matches!(&result, Err(Error::InvalidArgument { name: actual, detail })
+                    if actual == name && !detail.is_empty() && detail.contains(reason)),
+                "{name}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_schedule_options_do_not_register_a_job() {
+        use ikigai_core::ArgRef;
+        let reg = JobRegistry::new(Arc::new(ManualBackend::default()), Arc::new(SystemClock));
+        let kernel = kernel_with_time(&reg, Arc::new(AtomicU64::new(0)));
+        let base = Request::new(Verb::Source, Iri::parse("urn:time:schedule").unwrap())
+            .with_arg("target", ArgRef::Inline(b"urn:x".to_vec()))
+            .with_arg("after", ArgRef::Inline(b"1s".to_vec()));
+        for (name, malformed) in [
+            ("every", "bad delay"),
+            ("after", "bad delay"),
+            ("timeout", "0s"),
+            ("method", "bad verb"),
+        ] {
+            assert_invalid_option(&kernel, &base, name, malformed);
+        }
+        assert!(reg.render(&Capability::root()).contains("(none scheduled)"));
+        let default = Resolver::issue_as(&*kernel, base, &Capability::root())
+            .unwrap()
+            .0;
+        assert!(String::from_utf8_lossy(&default.bytes).contains("source urn:x after"));
+        let explicit = call(
+            &kernel,
+            "urn:time:schedule",
+            &[
+                ("target", "urn:x"),
+                ("every", "1s"),
+                ("timeout", "2s"),
+                ("method", "sink"),
+            ],
+            &Capability::root(),
+        )
+        .unwrap();
+        assert!(explicit.contains("sink urn:x every"), "{explicit}");
+    }
+
+    #[test]
+    fn unreadable_cancel_target_does_not_fall_back_to_cancel_all() {
+        use ikigai_core::ArgRef;
+        let reg = JobRegistry::new(Arc::new(ManualBackend::default()), Arc::new(SystemClock));
+        let kernel = kernel_with_time(&reg, Arc::new(AtomicU64::new(0)));
+        let root = Capability::root();
+        let schedule = || {
+            call(
+                &kernel,
+                "urn:time:schedule",
+                &[("target", "urn:x"), ("after", "1s")],
+                &root,
+            )
+            .unwrap()
+        };
+        schedule();
+        let base = Request::new(Verb::Source, Iri::parse("urn:time:cancel").unwrap())
+            .with_arg("id", ArgRef::Inline(b"all".to_vec()));
+        assert_invalid_option(&kernel, &base, "target", "not an IRI");
+        assert!(reg.render(&root).contains("urn:x"));
+        assert!(
+            call(&kernel, "urn:time:cancel", &[("target", "urn:x")], &root)
+                .unwrap()
+                .contains("cancelled 1")
+        );
+        schedule();
+        let answer = Resolver::issue_as(&*kernel, base, &root).unwrap().0;
+        assert!(String::from_utf8_lossy(&answer.bytes).contains("cancelled 1"));
+    }
+
+    #[test]
+    fn the_jobs_face_defaults_only_when_absent() {
+        let reg = JobRegistry::new(Arc::new(ManualBackend::default()), Arc::new(SystemClock));
+        let kernel = kernel_with_time(&reg, Arc::new(AtomicU64::new(0)));
+        let root = Capability::root();
+        let base = Request::new(Verb::Source, Iri::parse("urn:time:jobs").unwrap());
+        assert_eq!(jobs_face(&kernel, &[], &root).0, "text/plain;charset=utf-8");
+        assert_eq!(
+            jobs_face(&kernel, &[("as", "text/turtle")], &root).0,
+            "text/turtle;charset=utf-8"
+        );
+        assert_invalid_option(&kernel, &base, "as", "image/jpeg");
+    }
+
+    #[test]
+    fn schedule_control_accepts_only_positive_timeout_overrides() {
+        let reg = JobRegistry::new(Arc::new(ManualBackend::default()), Arc::new(SystemClock));
+        let kernel = kernel_with_time(&reg, Arc::new(AtomicU64::new(0)));
+        for invalid in ["0s", "no", "18446744073709551615h"] {
+            assert!(call(
+                &kernel,
+                "urn:time:schedule",
+                &[("target", "urn:x"), ("every", "1s"), ("timeout", invalid)],
+                &Capability::root()
+            )
+            .is_err());
+        }
+        assert!(reg.health().is_empty());
+        call(
+            &kernel,
+            "urn:time:schedule",
+            &[("target", "urn:x"), ("every", "1s"), ("timeout", "250ms")],
+            &Capability::root(),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.inner.lock().unwrap().jobs[&1].timeout,
+            Duration::from_millis(250)
+        );
+        call(
+            &kernel,
+            "urn:time:schedule",
+            &[("target", "urn:x"), ("after", "1s")],
+            &Capability::root(),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.inner.lock().unwrap().jobs[&2].timeout,
+            DEFAULT_JOB_TIMEOUT
+        );
+        assert!(reg
+            .schedule_with_timeout(
+                "urn:x".into(),
+                Verb::Source,
+                Schedule::Every(Duration::from_secs(1)),
+                true,
+                Capability::root(),
+                Duration::ZERO
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn persistent_job_rejects_zero_timeout() {
+        let backend = Arc::new(ManualBackend::default());
+        let reg = JobRegistry::new(backend, Arc::new(SystemClock));
+        reg.set_resolver(Arc::new(StubResolver {
+            issued: Arc::new(AtomicU64::new(0)),
+        }));
+        assert_eq!(
+            reg.schedule_persistent_with_timeout(
+                "urn:x".into(),
+                Verb::Source,
+                Schedule::Every(Duration::from_secs(1)),
+                true,
+                Capability::root(),
+                Duration::ZERO,
+            ),
+            Err("job timeout must be greater than zero".into())
+        );
+        assert!(reg.health().is_empty());
+        let id = reg
+            .schedule_persistent(
+                "urn:x".into(),
+                Verb::Source,
+                Schedule::Every(Duration::from_secs(1)),
+                true,
+                Capability::root(),
+            )
+            .unwrap();
+        assert_eq!(
+            reg.inner.lock().unwrap().jobs[&id].timeout,
+            DEFAULT_JOB_TIMEOUT
+        );
     }
 
     /// A caller that may schedule and read jobs but holds NO authority over `urn:x`.

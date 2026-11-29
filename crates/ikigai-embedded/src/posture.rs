@@ -503,22 +503,22 @@ pub(crate) fn host_posture() -> FnEndpoint {
     FnEndpoint::new("host-posture", |inv: &Invocation<'_>| {
         // Declared = enforced: the ActionSpec below requires exactly this.
         if !inv.capability.allows(CAP_HOST_POSTURE) {
-            return Err(ikigai_core::Error::Denied(format!(
-                "reading this host's posture requires `{CAP_HOST_POSTURE}` — it reports \
+            return Err(ikigai_core::Error::Denied(
+                format!(
+                    "reading this host's posture requires `{CAP_HOST_POSTURE}` — it reports \
                  filesystem and socket paths, which describe the machine"
-            )));
+                )
+                .into(),
+            ));
         }
-        let turtle = inv
-            .inline_str("as")
-            .map(|v| v.contains("turtle"))
-            .unwrap_or(false);
+        let face = crate::optional_face(inv, "text/plain", "text/turtle")?;
         let recorded = posture();
-        let (body, repr) = if turtle {
-            (posture_turtle(recorded.as_ref()), "text/turtle")
+        let body = if face == "text/turtle" {
+            posture_turtle(recorded.as_ref())
         } else {
-            (posture_text(recorded.as_ref()), "text/plain")
+            posture_text(recorded.as_ref())
         };
-        Ok(Representation::new(ReprType::new(repr), body.into_bytes()))
+        Ok(Representation::new(ReprType::new(face), body.into_bytes()))
     })
     .with_description(
         Description::new("host-posture")
@@ -796,6 +796,7 @@ mod tests {
 
     /// A kernel binding only this endpoint, for the two tests that need to go through the
     /// kernel's capability gate rather than call the renderer.
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn posture_kernel() -> ikigai_core::Kernel {
         ikigai_core::Kernel::new(std::sync::Arc::new(
             crate::EndpointSpace::new().bind(crate::Exact::new("urn:host:posture"), host_posture()),

@@ -146,6 +146,8 @@ const OWN: &[(&str, &str)] = &[
     ("time-jobs", "ikigai-time"),
     ("time-schedule", "ikigai-time"),
     ("tz-convert", "ikigai-tz"),
+    // ledger #4517: `urn:tz:expand`, RFC 5545 recurrence on the rrule crate.
+    ("tz-expand", "ikigai-tz"),
     ("tz-now", "ikigai-tz"),
     ("view-derive", "ikigai-view"),
     ("view-derive-tick", "ikigai-view"),
@@ -168,6 +170,12 @@ const INHERITED: &[(&str, &str)] = &[
     ("ui-theme-chooser", "ikigai-ui"),
     // ikigai-ui 0.5: a page family's header chooser, a Source of HTML like the rest above.
     ("ui-chooser", "ikigai-ui"),
+    // ikigai-ui 0.5.1: two more bundled shell artifacts, the opt-in base stylesheet and the
+    // scene renderer the shell template links. The host serves every shell artifact and the
+    // tokens, palettes and choosers; the rest of the space (screens, lenses, forms,
+    // compilers) is narrowed out (`src/ui.rs`, `served`).
+    ("ui-base-css", "ikigai-ui"),
+    ("ui-scene-renderer-js", "ikigai-ui"),
     ("bookmarks", "ikigai-cms"),
     ("compose", "ikigai-fn"),
     ("diagram-arrangement", "ikigai-diagram"),
@@ -178,10 +186,14 @@ const INHERITED: &[(&str, &str)] = &[
     ("conditional", "ikigai-fn"),
     // ikigai-fn 0.7: `urn:iki:fn:each`.
     ("each", "ikigai-fn"),
+    // ikigai-fn 0.12 (the core 0.4.0 cascade, ledger #4088): `urn:iki:fn:digest`.
+    ("digest", "ikigai-fn"),
     ("echo", "ikigai-fn"),
     ("greet", "ikigai-fn"),
     // ikigai-fn 0.7.2: `urn:iki:fn:html-to-text` (ledger #2528).
     ("html-to-text", "ikigai-fn"),
+    // ikigai-fn 0.11: `urn:iki:fn:markdown`, reached by this host with the core 0.4.0 cascade (ledger #4088).
+    ("markdown", "ikigai-fn"),
     ("reverseList", "ikigai-fn"),
     ("split", "ikigai-fn"),
     ("toUpper", "ikigai-fn"),
@@ -193,6 +205,9 @@ const INHERITED: &[(&str, &str)] = &[
     ("contacts", "ikigai-personal"),
     ("eval", "ikigai-lisp"),
     ("file", "ikigai-fs"),
+    // The host gives the org jail a distinct id; its contract and both invocation
+    // paths are still delegated to the published file endpoint.
+    ("orgfile", "ikigai-fs"),
     ("http-delete", "ikigai-http"),
     ("http-get", "ikigai-http"),
     ("http-head", "ikigai-http"),
@@ -214,8 +229,11 @@ const INHERITED: &[(&str, &str)] = &[
     ("jsonld-prune", "ikigai-jsonld"),
     ("llm-ask", "ikigai-llm"),
     ("llm-config", "ikigai-llm"),
+    // ikigai-llm 0.21 (the core 0.4.0 cascade, ledger #4088): the embedding endpoints.
+    ("llm-embed", "ikigai-llm"),
     ("llm-models", "ikigai-llm"),
     ("llm-ollama-ask", "ikigai-llm"),
+    ("llm-ollama-embed", "ikigai-llm"),
     ("llm-ollama-installed", "ikigai-llm"),
     ("llm-ollama-model", "ikigai-llm"),
     ("llm-ollama-up", "ikigai-llm"),
@@ -549,6 +567,14 @@ fn base() -> Suite {
                 .arg("from", "UTC")
                 .arg("to", "America/New_York"),
         )
+        .fixture(
+            Fixture::new("tz-expand", Verb::Source)
+                .arg("rule", "FREQ=WEEKLY;BYDAY=TU,TH;COUNT=10")
+                .arg("start", "2026-10-20 18:00")
+                .arg("zone", "America/New_York")
+                .arg("from", "2026-10-01 00:00")
+                .arg("until", "2026-12-01 00:00"),
+        )
         // ---- declared -------------------------------------------------------------
         // Constant documents compiled into the binary: `urn:data:page` / `:control` /
         // `:about` and the catalog stylesheet are `include_str!`-shaped resources with no
@@ -565,6 +591,9 @@ fn base() -> Suite {
         // cacheable". (`urn:tz:now` below is the sibling that is NOT this, and the two
         // declarations sitting next to each other is the point.)
         .pure("tz-convert")
+        // The same: a rule, a start, a zone and a window in, occurrences out, on the bundled
+        // tzdata and the rrule crate's arithmetic.
+        .pure("tz-expand")
         // ⚠ A STATED DEVIATION, not a claim of purity. `urn:time:now` and `urn:tz:now` read
         // the kernel's CLOCK, so by the wave's rule 3 they are not pure functions of their
         // inputs. They are `cacheable_until(next minute)` — `Expiry::At` — and since
@@ -1355,6 +1384,8 @@ fn the_jobs_graph_uses_exactly_thirteen_undefined_terms() {
         })
         .with_description(Description::new("x").verb(Verb::Source)),
     );
+    #[allow(clippy::disallowed_methods)]
+    // internal: a test fixture's kernel; it routes no user arguments
     let kernel = Arc::new(Kernel::new(Arc::new(space)));
     registry.set_resolver(Arc::clone(&kernel) as Arc<dyn Resolver>);
     let every = Schedule::Every(Duration::from_secs(1));

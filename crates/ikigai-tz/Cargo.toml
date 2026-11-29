@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-tz"
-description = "Timezone conversion module: urn:tz:convert (IANA/DST-correct) + urn:tz:now (zoned clock)."
+description = "Timezone module: urn:tz:convert (IANA/DST-correct), urn:tz:now (zoned clock) and urn:tz:expand (RFC 5545 recurrence)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,9 @@ ikigai-core = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # The IANA time-zone database (bundled) — DST- and offset-correct conversions.
 chrono-tz = "0.10"
+# RFC 5545 recurrence rules (`urn:tz:expand`): the vetted implementation, never a private one.
+# No default features; on the same chrono 0.4 / chrono-tz 0.10 as above.
+rrule = "0.14"
 
 [dev-dependencies]
 futures = { workspace = true }
@@ -32,4 +35,4 @@ futures = { workspace = true }
 # 0.12.0 (ledger #2605, of the #2559 wave): BODIES and BODY-INPUTS run by default; `tests/conformance.rs` hands the suite
 # the same `Arc` of `space()` the kernel is built from (`Suite::body_space`); no argument is declared
 # `reads_body`. ⚠ `^0.12.0` is also a ceiling below 0.13.0.
-ikigai-conformance = "0.14.0" # 0.14.0 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.14.0"` is `<0.15.0`. Beneath it: 0.13.0.
+ikigai-conformance = "0.15.0" # 0.15.0 = core 0.4.0 cascade (ledger #4088): the only release on ikigai-core 0.4.x. `"0.15.0"` is `<0.16.0`. Beneath it: 0.14.0 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.14.0"` is `<0.15.0`. Beneath it: 0.13.0.

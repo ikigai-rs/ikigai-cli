@@ -49,9 +49,13 @@ running in **another process** over IPC — same REPL, same commands:
 ```bash
 ikigai serve                    # run a kernel server on the default per-user socket
 ikigai --connect                # attach the REPL to it
-ikigai serve /tmp/k.sock        # …or an explicit socket path, on both sides
-ikigai --connect /tmp/k.sock -c 'source urn:iki:fn:toUpper hi'
+ikigai serve ~/k.sock           # …or an explicit socket path, on both sides
+ikigai --connect ~/k.sock -c 'source urn:iki:fn:toUpper hi'
 ```
+
+An explicit path must be in a directory of your own that nobody else can write, under
+directories owned by you or root: the server refuses `/tmp/k.sock`, since `/tmp` itself is
+shared with every account, and says which directory is wrong and how to fix it.
 
 The cache indicator then reflects the *server's* cache, so two clients sharing a
 server see each other's `cached` results. The socket lives in a `0700` per-user
@@ -64,9 +68,17 @@ Across a **network**, the same `serve` / `--connect` work over QUIC (built with
 
 ```bash
 ikigai cert generate                       # writes server/client certs to your config dir
-ikigai serve quic://0.0.0.0:4433           # run a QUIC kernel server
+ikigai serve quic://0.0.0.0:4433           # run a QUIC kernel server (needs clients.json)
 ikigai --connect quic://host:4433          # attach the REPL over QUIC
 ```
+
+**A QUIC door needs an enrollment.** It starts only when `<config home>/clients.json` (or the
+file `--clients` names) enrolls client certificates: each fingerprint maps to a grant in
+`grants.json`, and a certificate with no entry is refused. `ikigai cert add-client` prints the
+fingerprint to enroll. Without the file the door stops at start and names it. To serve every
+trusted certificate without one, start the door with `--allow-unenrolled`: each certificate is
+then served under the one `--cap` ceiling, or, with no `--cap`, in its own writable workspace,
+and the door prints a warning saying so. (Before this release that posture was the default.)
 
 A `quic://host:port` target selects QUIC; a plain path stays a Unix socket. Each
 side presents its own self-signed cert and pins the exact peer cert — no CA. On
@@ -317,6 +329,66 @@ The scheme is configurable — set `keybindings` from inside the REPL with
 (falling back to `~/.config/ikigai/config.toml` — the one shared config home, the
 same file the host reads `mail.*`, `mount` and `scheduler` from).
 
+`config.toml` holds flat `key = value` lines, one setting per line; `mount` and the other
+repeating keys take one line each. A value is a `"basic"` or `'literal'` TOML string, or a
+bare number or word, and a `#` after it starts a comment. A `[table]` header (other than the
+`[secret]` section's, below), a line with no
+`=`, an unclosed string, or anything after a string's closing quote stops startup with an
+`ikigai:` line naming the file and the line number, whichever program's key the line holds.
+
+The config home is shared with other programs, so the host checks keys only in its own
+families: a bare key (`files`, `store`, `mount`, `scheduler`, `keybindings`, ...), a key under
+`browse`, `bayes`, `cache`, `call`, `describe`, `http`, `ipc`, `layers`, `lisp`, `mail`,
+`passkey`, `quic` or `show`, and anything after one of the host's own instance names. An
+unknown key there (`mounts` for `mount`, `http.timeut`) stops startup the same way. The host's
+instance names are the one it runs under (`--name`) and the mode defaults `repl`, `serve`,
+`daemon` and `mcp`; any other first segment (`gonk.`, `web.`) is another program's namespace,
+and its keys are that program's to read and check. An instance named after another program
+(`--name gonk`) reads that program's keys as its own, so pick a name of its own.
+
+### Secret stores (`[secret]`)
+
+`urn:secret:*` reads and writes the stores named by an optional `[secret]` section, the one
+TOML table `config.toml` may hold (ikigai-secret 0.5.2's design, `docs/storage-backends.md` in
+`ikigai-rs/ikigai-secret`). It runs from its first `[secret]`, `[secret.…]` or
+`[[secret.route]]` header to the END of the file, so the flat settings go above it; any other
+table header still stops startup. A store's `path` is absolute or begins with `~/`.
+
+```toml
+files = "~/work"                 # flat settings first
+
+[secret]
+default = "main"                 # the store every name no route matches goes to
+
+[secret.store.main]
+kind = "file"                    # keychain and secure-enclave on a Mac; file anywhere
+path = "~/.ikigai/secrets"
+
+[secret.store.team]
+kind = "file"
+path = "~/team/secrets"
+write = false                    # refuse writes to names routed here
+
+[[secret.route]]                 # read in order; the first match wins, and there is no fallthrough
+match = "zoom.*"
+store = "team"
+```
+
+With no section the host builds exactly the store it always has (the Keychain on a Mac, the file
+store at `IKIGAI_SECRETS` or `~/.ikigai/secrets` elsewhere) and every name is a secret's, as
+before. With a section, the LLM and meeting key readers read through the same routes, and four
+inspection resources are bound ahead of `urn:secret:{name}`: `urn:secret:store`,
+`urn:secret:store:name:{store}` and `urn:secret:route` under `urn:cap:secret:inspect`, and
+`urn:secret:route:secret:{name}` (where one name lives) under that name's read scope. They
+reserve the names `store`, `route` and every name beginning `store:name:` or `route:secret:`,
+which the host says in one `ikigai: secrets:` line on stderr at start (a `-c` batch and
+`--quiet` stay quiet). A malformed section stops every mode with exit 2 and ikigai-secret's
+sentence, one line per problem, and nothing in it is applied. The section is read at start; an
+edit takes effect on restart. Adding one never moves a secret: a name newly routed elsewhere is
+not found there until it is copied. The REPL's `config key=value` appends a setting it does not find to the
+end of the file, inside the section; the next start refuses it on its line, and moving the line
+above the first `[secret]` header fixes it.
+
 `--config-home <dir>` names the config home outright, in every mode (REPL, `-c`, `serve`,
 `mcp`, `--daemon`, `--connect`, `cert`), so a scratch run needs no environment variable:
 `ikigai --config-home ./scratch -c config`. `<dir>` IS the config home (it holds
@@ -324,6 +396,12 @@ same file the host reads `mail.*`, `mount` and `scheduler` from).
 directory. **The flag wins**: when both it and `XDG_CONFIG_HOME` are set, the environment is
 not read for the config home. It moves the config home only; the data home (`~/.ikigai`)
 stays put.
+
+An empty or relative `XDG_CONFIG_HOME` or `XDG_RUNTIME_DIR` counts as unset, as the XDG
+spec says, and `HOME` and `TMPDIR` are held to the same rule. A host with no usable config
+home stops with a message naming the variables and `--config-home`, and one with no usable
+home for its default workspace stops with a message naming `--files`; neither path is ever
+taken from the working directory.
 
 ```toml
 keybindings = "emacs"   # "emacs" (default) · "vi" · "native"
@@ -374,6 +452,11 @@ view, and `<config home>/ui/` supplies read-only, watched overrides. See
 
 ## Hosting layers on the QUIC door
 
+Contact forms can declare multiple intakes in `<config home>/intakes.json`, each with its own
+endpoint, fields, destination space, redirect, fixed fields and blocklist. The first row keeps
+`urn:contact:submit` as an alias. The booking intake can ask the same keyed block set
+through `<config home>/booking.json`. See [configured contact intakes](docs/intakes.md).
+
 When the config home has a **`layers/` directory**, `ikigai serve quic://…` hosts
 [ikigai-layers](https://crates.io/crates/ikigai-layers): independent shared spaces
 (`urn:layer:{layer}`), each a channel (append-only messages) or a tuplespace (work taken
@@ -411,7 +494,9 @@ ikigai serve quic://0.0.0.0:4434 --name layers
 - **State location** (entries, tuples, receipts, feeds), first match wins:
   `--layers-state <dir>` on `serve`; `layers.state = "<dir>"` in `config.toml`
   (instance-scoped as `<name>.layers.state`; relative to the config home, a leading `~` to `$HOME`);
-  else `~/.ikigai/layers/<name>` under the data home. No environment variable names it. One
+  else `~/.ikigai/layers/<name>` under the data home, where `<name>` (`--name`) must be one
+  plain file name (no separator, `..` or drive prefix) or the door refuses to start. No
+  environment variable names it. One
   door per state directory: the host holds `<state>/host.lock` while it lives, and a second
   door over the same directory is refused with the holder's pid.
 - **Encryption at rest** (ikigai-cli 0.1.67+, ikigai-layers 0.3.0): every file the
@@ -511,8 +596,40 @@ stops the start. On `ikigai serve`, `--pending` after one of them (`ikigai serve
 urn:x:=/tmp/x.sock --pending`) defers that mount's dial to first use instead: the host starts
 without the peer, a read answers `Unavailable` until the peer does, and no restart is needed.
 The startup banner's line for such a mount says `[pending: …]`. A `list` that found the peer
-absent does not look again for 30 seconds. A served host's mount flags go after the word
+absent does not look again for 30 seconds. `ikigai --daemon` needs no flag for this (ledger
+#3847): it still dials each `--mount` and `--override` (flag or `mount` line) at start, and one
+that does not answer (the dial times out, or no socket is listening) is kept rather than fatal.
+The daemon prints one warning line naming the target and starts; calls through that mount fail
+until the peer answers, and each one dials it again, so a peer that comes back is used with no
+restart. Only an unreachable peer is tolerated: a `quic://` address that does not parse, a
+certificate that cannot be read (`--cert-dir` naming the wrong directory), a `peer:<name>` this
+machine holds no certificate for, a transport the build lacks, and a peer that answers and
+refuses this client (not admitted, a certificate that does not match the pin, another wire
+version) still stop the daemon with exit 2, as before. The one-shot `-c`, the REPL and `mcp`
+still refuse to start on an unreachable peer too. A served host's mount flags go after the word
 `serve`; `ikigai --mount … serve <s>` is refused as an unknown argument.
+
+**Shedding the caller's principal toward a peer** (`--shed-principal`, ledger #4554; off by
+default). A capability carried across a mount names the upstream caller's principal
+(`urn:cap:principal:…`), so the peer reads who the caller is. After a QUIC mount flag
+(`--mount`, `--override` or `--prefer` with a `quic://` or `peer:` target), or as a token on its
+`mount` line (`mount = "override urn:x:=quic://host:4433 ~/certs/x --shed-principal"`, before or
+after the certificate directory), `--shed-principal` sends the carried capability attenuated to
+its own grants without the principal scope; every other grant and exclusion still crosses.
+**Use it only for a peer that applies a SCOPED ceiling** (`serve --cap …`, or an enrolled
+client grant): there the clamp drops a carried principal and keeps the ceiling's own, so the
+name was disclosure only, and what the peer answers is unchanged. **At a peer whose ceiling is
+ROOT**, the clamp returns the carried capability principal included, so the name IS the
+attribution: with it shed, every request through the mount reaches that peer naming nobody, and
+a write is unattributed. This host cannot read the peer's ceiling, which is why the choice is
+the operator's, per mount. An IPC mount (a Unix socket) that asks is refused, because an IPC
+peer applies no ceiling and resolves under the capability as sent. The refusal says so in
+words: "--shed-principal applies only to a QUIC mount, and `<socket>` is a Unix socket (IPC).
+An IPC peer does not clamp the carried capability to a ceiling; it resolves under that
+capability as sent, so shedding the principal would make every request through this mount
+anonymous instead of only withholding the caller's name." A `mount` line written before this option parses as it always did; a
+different token there beginning `--` (a misspelling) is refused by name rather than read as a
+certificate directory.
 
 An alias mount at a whole first segment (`--mount urn:quakes:=…`) strips it: the peer
 receives `urn:quakes:regions` as `urn:regions`. An alias mount DEEPER than one segment
@@ -722,8 +839,8 @@ that shows a confirm page and a POST that only drops a tuple into `urn:space:con
 | link | minted by (edge daemon) | the click drops | the apply reactor |
 |---|---|---|---|
 | `/contact-block?email=…&id=…` | `urn:contactblock:link email= enquiry=` | `((block-email …) (enquiry …) (exp …))` | writes the block, trains `spam` |
-| `/contact-label?id=…&label=ham` | `urn:contactlabel:link label=ham enquiry=` | `((label "ham") (enquiry …) (exp …))` | trains `ham` |
-| `/contact-label?id=…&label=spam` | `urn:contactlabel:link label=spam enquiry=` | `((label "spam") (enquiry …) (exp …))` | trains `spam` |
+| `/contact-label?id=…&label=ham&class=…` | `urn:contactlabel:link label=ham class= enquiry=` | `((label "ham") (enquiry …) (exp …) (class …))` | trains `ham` |
+| `/contact-label?id=…&label=spam&class=…` | `urn:contactlabel:link label=spam class= enquiry=` | `((label "spam") (enquiry …) (exp …) (class …))` | trains `spam` |
 
 - **A link names its enquiry, never carries it.** `id` is the enquiry tuple's id in the contact
   space (its content address, `ikigai_intray::tuple_id`); the minter is handed the tuple exactly as
@@ -737,6 +854,12 @@ that shows a confirm page and a POST that only drops a tuple into `urn:space:con
   spam" link edited to say `spam` is refused; every bad link answers the same "That link didn't
   work" page. A block link minted before this change (it signed the bare `<email>|<exp>`) still
   blocks for its week, and trains nothing.
+- **A label link carries the filter's class, signed.** `class` (optional; one of `spam`, `unsure`,
+  `ham`, `unscored`) is the class the filter gave the enquiry when it was emailed. The label link
+  signs `contact-label|<label>|<enquiry>|<class>|<exp>` (the class empty when not given), so a link
+  cannot be re-pointed at another class, and the click's drop carries it as `class`. A label link
+  minted before this signed `contact-label|<label>|<enquiry>|<exp>`: it still records for its week,
+  with no class.
 - **The public door gains nothing that touches the model.** `urn:contact-label` verifies a link
   and drops a tuple, under the same ceiling as `urn:contact-block` (`urn:cap:space:out`).
   Training is the apply reactor's, under its own authority file.
@@ -751,7 +874,8 @@ so one segment cannot reach a deeper resource; `{+var}` opts into carrying them 
 `Accept` becomes the `as=` face, query parameters become named
 arguments, and every request resolves under the `--cap` ceiling. Besides the public
 intakes (`urn:contact:submit`, `urn:booking:submit` — validated forms that drop a
-tuple into a space), the emailed decision links and the passkey ceremony (whose two
+tuple into a space; the tuple stores the declared fields and the time received, never the
+submitter's IP address), the emailed decision links and the passkey ceremony (whose two
 endpoints declare `urn:cap:passkey:challenge` and `urn:cap:passkey:register` since the
 release after 0.1.63, so a ceiling that serves the ceremony lists both), it carries
 **`urn:iki:foaf`**: one FOAF document (`src=`), every face by negotiation — the RDF/XML as
@@ -1179,7 +1303,7 @@ The modules and pieces the host composes, each published on crates.io from this 
 | `ikigai-passkey` | a minimal single-user WebAuthn (ES256) assertion verifier, the second factor on the edge's decision links |
 | `ikigai-scheduler` | the kernel's work scheduler: `single` or a threadpool (`pool`, `pool:N`) that parks rather than blocks on awaits |
 | `ikigai-time` | the time transport: originates resource requests on a timer, one-shot or recurring, under the scheduling capability |
-| `ikigai-tz` | `urn:tz:convert` (IANA/DST-correct) and `urn:tz:now` (a zoned clock) |
+| `ikigai-tz` | `urn:tz:convert` (IANA/DST-correct), `urn:tz:now` (a zoned clock) and `urn:tz:expand` (RFC 5545 RRULE/EXDATE occurrences in a zone over a window, DST-correct) |
 | `ikigai-view` | the org⊕calendar consolidated-view derivation, reconciled entirely through the kernel |
 
 `ikigai-time` is released on its own version line; the rest move in lockstep with the
@@ -1210,3 +1334,50 @@ introduced. The grants file's existing account protection checks still apply.
 Socket hosts can reuse the account-to-admission policy through
 `ikigai_embedded::socket` with the `ipc` feature enabled. `grants_path()` now
 returns `Result<Option<PathBuf>, String>` so hosts can report retired configuration.
+
+### Client enrollment configuration
+
+`IKIGAI_CLIENTS` is no longer supported. A set variable, including an empty one, stops
+host startup with a migration message; unset it and pass `--clients <file>` instead. The
+flag applies to `ikigai serve quic://…`, `ikigai layers-token` and `ikigai cert add-client`,
+and any other mode refuses it. Without it, the enrollment is read from
+`<config home>/clients.json`, which may be absent. A file named by `--clients` must exist:
+a missing one stops the door, and if it goes away while the door serves, every client is
+refused until it is back.
+
+`ikigai_embedded::clients::clients_path()` now returns
+`Result<Option<PathBuf>, String>`, and `clients::set_clients_path` sets the explicit path.
+
+## Several tools on one machine: a served host with mounts, under one retry policy
+
+The recommended shape for several tools on one machine is ONE local served host that mounts
+the hub (`ikigai serve <socket> --mount urn:hub:=quic://hub:4433`), with every tool connecting
+to that host. Its link to the hub then rides out an outage the same way for every tool, under
+one circuit breaker. Configure it in `config.toml` (every key optional; no key means no policy,
+today's behavior):
+
+```toml
+connect.retry.limit_minutes = 2            # overall time limit for one call (default 1)
+connect.retry.initial_backoff_ms = 100     # first backoff, doubling (default 100)
+connect.retry.max_backoff_ms = 10000       # largest backoff (default 10000)
+connect.retry.jitter = true                # full jitter (default true)
+connect.retry.breaker_threshold = 5        # consecutive failures that open a circuit (default: no breaker)
+connect.retry.breaker_cooloff_seconds = 30 # how long a circuit stays open (default 30)
+```
+
+The policy covers `--mount` and `--override` mounts (one shared breaker for all of them) and
+`--connect quic://…` (through a cache-less issuer, so reads stay as fresh as without it; the
+first dial and admission check ride the same policy, so a client started while its hub is down
+waits for it within the limit, while a refusal such as `Denied` still fails at once). A
+`--prefer` mount is left as it was: it already falls back to the local binding. Only what is
+safe is resent: reads, calls the transport proved never ran, and Sinks whose contract declares a
+resend safe (with the declared key present). A final failure is the typed `GaveUp`, which names
+the attempts and the elapsed time.
+
+Under `--connect` and through a remote `--mount`, a call's contract read (the `Meta` the REPL
+routes named, piped and positional arguments by) is retried under the same policy when the hub
+cannot be reached (ledger #4084, and ledger #4161 for a mount), so a call made while the hub is down is routed by its contract once the hub is
+back, and never as text. A hub that stays down answers the transport's error, as the typed
+`GaveUp`, in the contract note and in the call's own `error:` line. That contract read and the
+call each get the policy's whole limit, so a hub that stays down is reported after up to twice
+`connect.retry.limit_minutes`.
