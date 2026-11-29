@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::{select, Either};
 use ikigai_core::{
     Body, Capability, Clock, Error, Iri, Kernel, Representation, Request, SpaceEntry, SystemClock,
-    Tracer,
+    Tracer, PRINCIPAL_SCOPE_PREFIX,
 };
 use ikigai_resolve::{scoped_entries, CacheStatus, Resolver, RunContext, SpanCollector};
 use ikigai_wire::{
@@ -1461,7 +1461,31 @@ pub fn connect_with(
         tracer: Mutex::new(None),
         describe_timeout: Some(DEFAULT_DESCRIBE_TIMEOUT),
         call_timeout: Some(idle),
+        shed_principal: false,
     })
+}
+
+/// What a mount that SHEDS the principal sends instead of `carried` (ledger #4554): the
+/// carried capability attenuated to its own grants without the principal scope
+/// (`urn:cap:principal:…`), so the frame names no caller. Root carries no principal and is
+/// sent as root; every other grant and every exclusion survives the attenuation unchanged.
+///
+/// ★ Only for a remote whose ceiling is SCOPED. There `Capability::clamp` drops the carried
+/// principal and keeps the ceiling's, so the name was disclosure only and the clamped
+/// capability is the same either way. Under a ROOT ceiling the clamp returns the carried
+/// capability principal included: the name IS the attribution, and shedding it makes the
+/// request anonymous (ledger #879). The sender cannot read the remote's ceiling, so this is
+/// the operator's choice, per mount, and off by default.
+pub fn shed_principal(carried: &Capability) -> Capability {
+    match carried.scopes() {
+        None => carried.clone(),
+        Some(scopes) => carried.attenuate(
+            scopes
+                .iter()
+                .filter(|scope| !scope.starts_with(PRINCIPAL_SCOPE_PREFIX))
+                .cloned(),
+        ),
+    }
 }
 
 /// Drive `future` to completion on `runtime` and hand its value back to this
@@ -1564,6 +1588,9 @@ pub struct QuicResolver {
     /// The deadline every OTHER call runs under, start to finish (see
     /// [`with_call_timeout`](Self::with_call_timeout)); `None` leaves it unbounded.
     call_timeout: Option<std::time::Duration>,
+    /// Send every carried capability without its principal ([`shed_principal`]); see
+    /// [`with_principal_shed`](Self::with_principal_shed). Off unless a mount asks.
+    shed_principal: bool,
 }
 
 /// Everything a round trip touches, shared with the spawned task.
@@ -1858,6 +1885,39 @@ impl QuicResolver {
         self.call_timeout
     }
 
+    /// Shed the carried principal on every call (builder, ledger #4554): a resolution sends
+    /// [`shed_principal`] of the caller's capability, so the remote never reads who the
+    /// upstream caller is. Off by default ([`connect_with`]), which sends the carried
+    /// capability as it always has.
+    ///
+    /// ⚠ For a remote that applies a SCOPED ceiling only. There the clamp keeps the
+    /// ceiling's principal and drops the carried one, so the answer is unchanged. A remote
+    /// under a ROOT ceiling attributes the request to the carried principal, and with it
+    /// shed the request is anonymous there (no principal at all, ledger #879).
+    pub fn with_principal_shed(mut self, shed: bool) -> Self {
+        self.shed_principal = shed;
+        self
+    }
+
+    /// Whether this resolver sheds the carried principal
+    /// ([`with_principal_shed`](Self::with_principal_shed)).
+    pub fn sheds_principal(&self) -> bool {
+        self.shed_principal
+    }
+
+    /// The capability a call actually carries: `capability`, or its [`shed_principal`]
+    /// when this resolver sheds.
+    pub(crate) fn carried<'c>(
+        &self,
+        capability: &'c Capability,
+    ) -> std::borrow::Cow<'c, Capability> {
+        if self.shed_principal {
+            std::borrow::Cow::Owned(shed_principal(capability))
+        } else {
+            std::borrow::Cow::Borrowed(capability)
+        }
+    }
+
     /// [`Resolver::issue_as`], under `deadline` for THIS call instead of the resolver's
     /// standing one ([`with_call_timeout`](Self::with_call_timeout), or the describe deadline
     /// for a `Meta` request). What a host with its own idea of how long one call may take
@@ -2014,8 +2074,8 @@ impl QuicResolver {
         // `IssueAs`/`IssueTraced` it has always served. (A redial mid-call that lands on a
         // server of another version is the one case this read-before-encode misses; the
         // next call reads the new version.)
-        let call =
-            Call::issue_in_run(request, capability, trace, run).for_peer(self.wire.version());
+        let carried = self.carried(capability);
+        let call = Call::issue_in_run(request, &carried, trace, run).for_peer(self.wire.version());
         (call, tracer)
     }
 
@@ -3404,6 +3464,12 @@ mod tests {
     /// answer each request in `calls` with what the endpoint saw. `traced` installs a
     /// tracer first, so a capability-carrying call goes out as `Call::IssueTraced`.
     fn whoami_over(minter: Minter, calls: Vec<WhoamiCall>) -> Vec<String> {
+        whoami_over_shedding(minter, false, calls)
+    }
+
+    /// [`whoami_over`] through a client that sheds the carried principal when `shed` is set
+    /// ([`QuicResolver::with_principal_shed`], ledger #4554).
+    fn whoami_over_shedding(minter: Minter, shed: bool, calls: Vec<WhoamiCall>) -> Vec<String> {
         use ikigai_resolve::Resolver;
         let server_id = generate();
         let client_id = generate();
@@ -3437,7 +3503,9 @@ mod tests {
                 }
             });
         });
-        let client = connect(server_addr, &client_id, &server_id.cert_pem).unwrap();
+        let client = connect(server_addr, &client_id, &server_id.cert_pem)
+            .unwrap()
+            .with_principal_shed(shed);
         let answers = calls
             .into_iter()
             .map(|call| {
@@ -3576,6 +3644,138 @@ mod tests {
             named[0].contains(" cap=urn:example:client:") && !named[0].contains("mallory"),
             "{named:?}"
         );
+    }
+
+    /// The capability an upstream caller carries across a mount: a grant, an exclusion and
+    /// the caller's own principal.
+    fn alice_carried() -> Capability {
+        Capability::scoped([
+            "urn:cap:demo:other".to_string(),
+            "urn:cap:demo:-/secret".to_string(),
+            "urn:cap:principal:urn:example:alice".to_string(),
+        ])
+    }
+
+    /// ledger #4554: with shedding on, the serialized `IssueAs` frame names no principal,
+    /// on every call shape a resolution can go as, while every grant and exclusion still
+    /// crosses. Off (the default), the frame names the carried principal, as it always has.
+    #[test]
+    fn a_shedding_mount_sends_a_frame_that_names_no_principal() {
+        let carried = alice_carried();
+        let shed = shed_principal(&carried);
+        assert_eq!(shed.principal(), None);
+        assert_eq!(
+            shed,
+            carried.attenuate(["urn:cap:demo:other", "urn:cap:demo:-/secret"]),
+            "the grants and the exclusion survive"
+        );
+        assert_eq!(shed_principal(&Capability::root()), Capability::root());
+        let request = || Request::new(Verb::Source, Iri::parse("urn:test:whoami").unwrap());
+        let trace = || TraceContext {
+            trace_id: 1,
+            parent_span: None,
+        };
+        let run = RunContext {
+            retries: Some(1),
+            ..RunContext::default()
+        };
+        for (shape, sent) in [
+            ("IssueAs", Call::IssueAs(request(), shed.clone())),
+            (
+                "IssueTraced",
+                Call::IssueTraced(request(), shed.clone(), trace()),
+            ),
+            (
+                "IssueWith",
+                Call::issue_in_run(request(), &shed, None, &run),
+            ),
+        ] {
+            let frame = String::from_utf8_lossy(&encode(&sent).unwrap()).into_owned();
+            assert!(!frame.contains("urn:cap:principal:"), "{shape}: {frame}");
+            assert!(!frame.contains("urn:example:alice"), "{shape}: {frame}");
+            assert!(frame.contains("urn:cap:demo:other"), "{shape}: {frame}");
+        }
+        // The control: unshed, the frame carries the caller's name to the remote.
+        let unshed = encode(&Call::IssueAs(request(), carried)).unwrap();
+        assert!(String::from_utf8_lossy(&unshed).contains("urn:cap:principal:urn:example:alice"));
+    }
+
+    /// ledger #4554: at a remote whose ceiling is SCOPED, the clamped capability is the
+    /// same whether the principal was shed or not: the clamp keeps the ceiling's principal
+    /// either way. Checked on the clamp itself and end to end through the accept loop.
+    #[test]
+    fn a_scoped_ceiling_clamps_a_shed_capability_to_the_unshed_result() {
+        let carried = alice_carried();
+        for ceiling in [
+            Capability::scoped([
+                "urn:cap:demo:detail".to_string(),
+                "urn:cap:demo:other".to_string(),
+                "urn:cap:principal:urn:example:client:door".to_string(),
+            ]),
+            Capability::scoped(["urn:cap:demo:other".to_string()]),
+            Capability::scoped([
+                "urn:cap:demo:other".to_string(),
+                "urn:cap:principal:urn:example:alice".to_string(),
+            ]),
+        ] {
+            assert_eq!(
+                ceiling.clamp(&shed_principal(&carried)),
+                ceiling.clamp(&carried),
+                "under {ceiling:?}"
+            );
+        }
+        let calls = || {
+            vec![
+                whoami(Verb::Source, Some(alice_carried())),
+                whoami(Verb::Sink, Some(alice_carried())),
+                WhoamiCall {
+                    traced: true,
+                    ..whoami(Verb::Source, Some(alice_carried()))
+                },
+            ]
+        };
+        let unshed = whoami_over_shedding(naming_minter(), false, calls());
+        let shed = whoami_over_shedding(naming_minter(), true, calls());
+        // Separate connections, separate client certificates: the session principal differs
+        // by fingerprint, so compare with it normalized.
+        let normalize = |answers: Vec<String>| {
+            answers
+                .into_iter()
+                .map(|answer| {
+                    let principal = answer.split(' ').next().unwrap().to_string();
+                    assert!(!answer.contains("alice"), "{answer}");
+                    answer.replace(&principal, "SESSION")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(normalize(shed), normalize(unshed));
+    }
+
+    /// ledger #4554: at a remote whose ceiling is ROOT, the default (no shedding) still
+    /// attributes the request to the carried principal, which is why the setting is off by
+    /// default. Shed there, the request names nobody: the documented cost.
+    #[test]
+    fn a_root_ceiling_attributes_the_carried_principal_unless_shed() {
+        let rooted = || -> Minter {
+            Arc::new(|peer: &PeerIdentity| {
+                Some(Session {
+                    capability: Capability::root(),
+                    file_segment: peer.segment_id.clone(),
+                    principal: None,
+                })
+            })
+        };
+        let unshed = whoami_over(rooted(), vec![whoami(Verb::Sink, Some(alice_carried()))]);
+        assert!(
+            unshed[0].ends_with(" cap=urn:example:alice"),
+            "the default attributes the write to the carried principal: {unshed:?}"
+        );
+        let shed = whoami_over_shedding(
+            rooted(),
+            true,
+            vec![whoami(Verb::Sink, Some(alice_carried()))],
+        );
+        assert!(shed[0].ends_with(" cap=-"), "{shed:?}");
     }
 
     /// A client cannot name a principal: one it sends is replaced by the minter's, under

@@ -805,7 +805,7 @@ impl QuicResolver {
         });
         let head = CallHead {
             request,
-            capability: capability.clone(),
+            capability: self.carried(capability).into_owned(),
             with: IssueWith {
                 trace,
                 retries: run.retries,
