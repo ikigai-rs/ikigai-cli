@@ -1250,7 +1250,8 @@ members = ["crates/*"]
 # 0.6.3: the lock carries ikigai-store 0.6.5 and ikigai-throttle 0.6.3 (PR 781): a read past its time
 # budget answers OverBudget and is not retried, and when `connect.retry.*` gives up behind an open
 # circuit, the message names the failure beneath it (ledger #4572, #4573). Also: several To/Cc/Bcc
-# recipients in email sends (PR 772); the embedded host reads an optional `[secret]` section (PR 774;
+# recipients in email sends (PR 772); attachments on `urn:email:send`, named by resource (PR 778,
+# ledger #3027; gated by `urn:cap:email:attach`); the embedded host reads an optional `[secret]` section (PR 774;
 # without one nothing changes); `urn:tz:expand`, RRULE/EXDATE expansion (PR 775, ledger #4517); a
 # per-mount opt-in to shed the carried principal toward a QUIC remote (PR 780, ledger #4554; off by
 # default, and an extra `--` token on a `mount` line is now refused by name). No persisted state changes.
