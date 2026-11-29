@@ -3889,9 +3889,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-store"
-version = "0.6.0"
+version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2380b8c65b9717fe4ce8ef0e268b0b2ca7b642c87cfcca608dad50870668c6dc"
+checksum = "648c71179a070b7858e6d8a2b2721e0f91ef7465bc106271ec8319de69704e29"
 dependencies = [
  "async-trait",
  "futures",
@@ -3918,9 +3918,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-throttle"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "692bdd1d16cdfe3aaf7043e766760c4f34b1354791c6ebfebb0f2919de305f3f"
+checksum = "701c4836004a10b0f65f2c257bc8b091f266228a0aab95cb8738110142a38774"
 dependencies = [
  "async-lock",
  "async-trait",
