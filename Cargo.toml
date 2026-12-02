@@ -1,6 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+# RELEASE BRANCH ONLY (release-leaves-core-0.5, ledger #4661, core 0.5 cascade wave 3): the
+# workspace is trimmed to the five leaf crates. ikigai-ipc and ikigai-quic depend on ikigai-wire,
+# which is one of the five; no other member is needed. They move to ikigai-core 0.5 and release
+# before ikigai-ui can, and the rest of the workspace moves on main after ikigai-ui. Every other
+# crate directory is untouched on disk. main must NOT take this trim.
+members = [
+    "crates/ikigai-ipc",
+    "crates/ikigai-quic",
+    "crates/ikigai-time",
+    "crates/ikigai-web",
+    "crates/ikigai-wire",
+]
 
 [workspace.package]
 # 0.3.0 removes IKIGAI_GRANTS: use the global --grants <file> flag instead.
