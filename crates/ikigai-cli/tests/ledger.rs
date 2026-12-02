@@ -118,9 +118,12 @@ fn mcp_lists_resend_annotations_from_the_live_contracts() {
     let append = tool("ledger-append__sink");
     assert_eq!(
         append["annotations"],
-        json!({"idempotentHint": false, "resendKey": "key"})
+        json!({"idempotentHint": false, "resendKey": "idempotency-key", "resendWindowSeconds": 86400})
     );
-    assert_eq!(append["inputSchema"]["properties"]["key"]["type"], "string");
+    assert_eq!(
+        append["inputSchema"]["properties"]["idempotency-key"]["type"],
+        "string"
+    );
     assert_eq!(
         tool("store-update__sink")["annotations"],
         json!({"idempotentHint": false})

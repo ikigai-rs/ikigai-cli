@@ -282,6 +282,7 @@ const INHERITED: &[(&str, &str)] = &[
     ("sparql-from-sexpr", "ikigai-sexpr"),
     ("sparql-select", "ikigai-sparql"),
     // ikigai-meeting 0.7 replaced the shared id `meeting` with one id per door.
+    ("meeting-id", "ikigai-meeting"),
     ("meeting-schedule", "ikigai-meeting"),
     ("meeting-zoom-schedule", "ikigai-meeting"),
     ("secret", "ikigai-secret"),
