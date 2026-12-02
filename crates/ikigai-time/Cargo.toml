@@ -46,7 +46,9 @@ description = "The time transport: originates kernel resource-requests on a time
 # 0.9.0 — on ikigai-core 0.4 and ikigai-resolve 0.7.1, the core 0.4.0 cascade (ledger #4088). Core's
 # types and `Resolver` are in this crate's API, so the move is a minor. No refusal reads differently.
 # 0.9.1 — invalid optional job arguments are refused instead of silently defaulted (#4373).
-version = "0.9.1"
+# 0.10.0 — on ikigai-core 0.5.7 and ikigai-resolve 0.8.0, the core 0.5 cascade (ledger #4661, wave 3).
+# Core's types and `Resolver` are in this crate's API, so the move is a minor.
+version = "0.10.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
