@@ -3,8 +3,8 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-# 0.7.0 (release-leaves-core-0.5, ledger #4661): ikigai-web, ikigai-wire, ikigai-ipc and ikigai-quic
-# on ikigai-core 0.5.7 and ikigai-resolve 0.8.0. Core's types are in their API, so a minor.
+# 0.7.0: the workspace moves to ikigai-core 0.5.7 (ledger #4674), following the published
+# ikigai-web, ikigai-wire, ikigai-ipc and ikigai-quic leaf releases (ledger #4661).
 # 0.3.0 removes IKIGAI_GRANTS: use the global --grants <file> flag instead.
 # grants_path, grant_scopes and grant_visibility return Result so library hosts can report
 # a refused configuration through client authorization as well as startup.
