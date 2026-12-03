@@ -78,7 +78,7 @@ ikigai-fs = { workspace = true, optional = true }
 # net+time so the runtime's `enable_all()` has the io+time drivers on its own.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"], optional = true }
 # The layers HTTPS front's TLS (`src/front.rs`), over the rustls ikigai-quic already links: the
-# server config is ikigai-quic's (`https_server_tls`, ring, the door's own certificate), so no
+# server config is ikigai-quic's (`https_server_tls`, aws-lc-rs with the X25519MLKEM768 hybrid first, the door's own certificate), so no
 # second crypto provider is chosen here. `tls12` because an HTTP client on an older runtime may
 # speak only TLS 1.2.
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"], optional = true }

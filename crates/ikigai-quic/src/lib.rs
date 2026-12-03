@@ -908,10 +908,10 @@ fn endpoint_config(identity: &Identity) -> quinn::EndpointConfig {
     hasher.update(b"ikigai-quic stateless-reset key v1\0");
     hasher.update(identity.key_pem.as_bytes());
     let material = hasher.finalize();
-    let mut config = quinn::EndpointConfig::new(Arc::new(ring::hmac::Key::new(
-        ring::hmac::HMAC_SHA256,
+    let mut config = quinn::EndpointConfig::new(Arc::new(ResetKey(aws_lc_rs::hmac::Key::new(
+        aws_lc_rs::hmac::HMAC_SHA256,
         &material,
-    )));
+    ))));
     // ★ The connection IDs too. quinn's default generator signs each ID under a RANDOM
     // per-process key and drops a packet whose ID does not validate, before it would reset
     // it: so a restarted server with the right reset key still never sent a reset (found by
@@ -2478,8 +2478,28 @@ fn client_config_offering(
     idle: std::time::Duration,
     alpns: Vec<Vec<u8>>,
 ) -> io::Result<quinn::ClientConfig> {
+    let tls = client_tls(provider(), identity, trusted_server_cert_pem, alpns)?;
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(other)?;
+    // The idle timeout and keep-alive are OURS to set: quinn's ~30s default idle killed
+    // long-silent work (a 70B generating) mid-request, and it pings nothing. The client pings
+    // and keeps a short liveness bound; the silence of a long call is the call deadline's to
+    // bound. See [`client_transport`].
+    let mut config = quinn::ClientConfig::new(Arc::new(quic));
+    config.transport_config(Arc::new(client_transport(idle)?));
+    Ok(config)
+}
+
+/// The TLS half of [`client_config_offering`] over `provider`: TLS 1.3 only, the server
+/// certificate pinned, this side's identity presented. A test hands it a provider that
+/// offers fewer key-exchange groups (an older or classical-only client).
+fn client_tls(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    identity: &Identity,
+    trusted_server_cert_pem: &str,
+    alpns: Vec<Vec<u8>>,
+) -> io::Result<rustls::ClientConfig> {
     let verifier = Arc::new(PinnedPeer::new(load_cert(trusted_server_cert_pem)?));
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(other)?
         .dangerous()
@@ -2490,14 +2510,7 @@ fn client_config_offering(
         )
         .map_err(other)?;
     tls.alpn_protocols = alpns;
-    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(other)?;
-    // The idle timeout and keep-alive are OURS to set: quinn's ~30s default idle killed
-    // long-silent work (a 70B generating) mid-request, and it pings nothing. The client pings
-    // and keeps a short liveness bound; the silence of a long call is the call deadline's to
-    // bound. See [`client_transport`].
-    let mut config = quinn::ClientConfig::new(Arc::new(quic));
-    config.transport_config(Arc::new(client_transport(idle)?));
-    Ok(config)
+    Ok(tls)
 }
 
 /// The TLS configuration for an HTTPS face that presents the SAME server identity as this
@@ -2547,8 +2560,43 @@ pub fn pinned_https_client_tls(trusted_server_cert_pem: &str) -> io::Result<rust
     Ok(tls)
 }
 
+/// The one crypto provider every config in this crate is built over: aws-lc-rs, with the
+/// key-exchange groups in the order a door offers and prefers them (ledger #2014). The
+/// X25519MLKEM768 hybrid comes first, so two peers on this release agree a post-quantum
+/// shared secret and a recorded session is not open to harvest-now-decrypt-later; classical
+/// X25519 follows, so a peer without ML-KEM (an older release, or a client library on
+/// another stack) still connects. The list is spelled out rather than taken from rustls's
+/// default, whose order depends on a cargo feature another crate could change.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ],
+        ..default_provider()
+    })
+}
+
+/// The stateless-reset key: HMAC-SHA256 under aws-lc-rs. quinn implements its `HmacKey` for
+/// ring's key OR aws-lc-rs's, chosen by which of its features a build enables, so this crate
+/// implements it itself and does not depend on that choice.
+struct ResetKey(aws_lc_rs::hmac::Key);
+
+impl quinn::crypto::HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], out: &mut [u8]) {
+        out.copy_from_slice(aws_lc_rs::hmac::sign(&self.0, data).as_ref());
+    }
+
+    fn signature_len(&self) -> usize {
+        aws_lc_rs::hmac::HMAC_SHA256.digest_algorithm().output_len()
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
+        aws_lc_rs::hmac::verify(&self.0, data, signature).map_err(|_| quinn::crypto::CryptoError)
+    }
 }
 
 /// A verifier that accepts exactly one pinned peer certificate (used as both the
@@ -2595,7 +2643,7 @@ impl PinnedPeer {
     fn pinning(pinned: Pins) -> Self {
         PinnedPeer {
             pinned,
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: provider().signature_verification_algorithms,
         }
     }
 
@@ -5850,5 +5898,271 @@ mod async_mount {
             futures::executor::block_on(client.issue_as_async(slow, &Capability::root()))
                 .expect("the async issue resolves");
         assert_eq!(representation.bytes, b"done");
+    }
+}
+
+/// Post-quantum key exchange (ledger #2014). Every door, the QUIC transport's and the HTTPS
+/// face's, offers the X25519MLKEM768 hybrid first, so a recorded session is not open to
+/// harvest-now-decrypt-later, and still accepts a client that offers classical X25519 only
+/// (an older release, or a client library without ML-KEM). quinn does not expose the
+/// negotiated group, so each handshake here runs the door's OWN rustls config through
+/// rustls's QUIC (or TLS) connection in memory and reads the group off the connection;
+/// `a_client_restricted_to_x25519_still_dials_the_door` then dials a real door over UDP.
+#[cfg(test)]
+mod post_quantum {
+    use super::*;
+    use rustls::crypto::aws_lc_rs::kx_group;
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::NamedGroup;
+    use std::time::Duration;
+
+    /// The door's provider with only `groups`: a client that offers just those.
+    fn offering(groups: &[&'static dyn SupportedKxGroup]) -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..(*provider()).clone()
+        })
+    }
+
+    /// A QUIC client config like the door's own client, over `provider`.
+    fn quic_client_tls(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        client: &Identity,
+        server: &Identity,
+    ) -> rustls::ClientConfig {
+        client_tls(provider, client, &server.cert_pem, alpn_protocols()).unwrap()
+    }
+
+    /// Run a QUIC handshake between `client` and the door's server config for `server`, in
+    /// memory, and return the group the SERVER negotiated (and that the client agrees).
+    fn quic_handshake(
+        client_tls: rustls::ClientConfig,
+        client: &Identity,
+        server: &Identity,
+    ) -> NamedGroup {
+        use rustls::quic::{ClientConnection, ServerConnection, Version};
+        let server_tls = server_tls(
+            server,
+            Pins::Fixed(vec![load_cert(&client.cert_pem).unwrap()]),
+            alpn_protocols(),
+        )
+        .unwrap();
+        let mut client_side = ClientConnection::new(
+            Arc::new(client_tls),
+            Version::V1,
+            rustls::pki_types::ServerName::try_from("ikigai").unwrap(),
+            b"client-params".to_vec(),
+        )
+        .unwrap();
+        let mut server_side =
+            ServerConnection::new(Arc::new(server_tls), Version::V1, b"server-params".to_vec())
+                .unwrap();
+        for _ in 0..16 {
+            let mut flight = Vec::new();
+            client_side.write_hs(&mut flight);
+            if !flight.is_empty() {
+                server_side.read_hs(&flight).unwrap();
+            }
+            let mut flight = Vec::new();
+            server_side.write_hs(&mut flight);
+            if !flight.is_empty() {
+                client_side.read_hs(&flight).unwrap();
+            }
+            if !client_side.is_handshaking() && !server_side.is_handshaking() {
+                break;
+            }
+        }
+        assert!(
+            !server_side.is_handshaking(),
+            "the QUIC handshake completes"
+        );
+        let group = server_side.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(
+            client_side.negotiated_key_exchange_group().unwrap().name(),
+            group
+        );
+        group
+    }
+
+    /// Run a TLS handshake between `client` and [`https_server_tls`] for `server`, in memory.
+    /// Returns the negotiated group and protocol version.
+    fn https_handshake(
+        client: rustls::ClientConfig,
+        server: &Identity,
+    ) -> (NamedGroup, rustls::ProtocolVersion) {
+        let mut client_side = rustls::ClientConnection::new(
+            Arc::new(client),
+            rustls::pki_types::ServerName::try_from("ikigai").unwrap(),
+        )
+        .unwrap();
+        let mut server_side =
+            rustls::ServerConnection::new(Arc::new(https_server_tls(server).unwrap())).unwrap();
+        for _ in 0..16 {
+            let mut wire = Vec::new();
+            while client_side.wants_write() {
+                client_side.write_tls(&mut wire).unwrap();
+            }
+            if !wire.is_empty() {
+                server_side.read_tls(&mut wire.as_slice()).unwrap();
+                server_side.process_new_packets().unwrap();
+            }
+            let mut wire = Vec::new();
+            while server_side.wants_write() {
+                server_side.write_tls(&mut wire).unwrap();
+            }
+            if !wire.is_empty() {
+                client_side.read_tls(&mut wire.as_slice()).unwrap();
+                client_side.process_new_packets().unwrap();
+            }
+            if !client_side.is_handshaking() && !server_side.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!server_side.is_handshaking(), "the TLS handshake completes");
+        let group = server_side.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(
+            client_side.negotiated_key_exchange_group().unwrap().name(),
+            group
+        );
+        (group, server_side.protocol_version().unwrap())
+    }
+
+    /// A pinned HTTPS client over `provider`, offering only `versions`.
+    fn https_client(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        server: &Identity,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> rustls::ClientConfig {
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedPeer::new(
+                load_cert(&server.cert_pem).unwrap(),
+            )))
+            .with_no_client_auth()
+    }
+
+    /// The stateless-reset key is still HMAC-SHA256 (RFC 4231 test case 2), the function
+    /// ring computed: a restarted server on this release resets an older one's connections.
+    #[test]
+    fn the_reset_key_is_hmac_sha256() {
+        use quinn::crypto::HmacKey;
+        let key = ResetKey(aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
+            b"Jefe",
+        ));
+        let mut out = [0u8; 32];
+        key.sign(b"what do ya want for nothing?", &mut out);
+        let hex: String = out.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(key.signature_len(), 32);
+        assert!(key.verify(b"what do ya want for nothing?", &out).is_ok());
+        assert!(key.verify(b"something else", &out).is_err());
+    }
+
+    #[test]
+    fn the_door_offers_the_hybrid_group_first() {
+        let names: Vec<NamedGroup> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names.first(), Some(&NamedGroup::X25519MLKEM768));
+        assert!(
+            names.contains(&NamedGroup::X25519),
+            "classical X25519 stays offered"
+        );
+    }
+
+    #[test]
+    fn a_hybrid_capable_client_negotiates_x25519mlkem768_with_the_quic_door() {
+        let (client, server) = (generate(), generate());
+        // The door's own client config: what `QuicResolver` dials with.
+        let tls = quic_client_tls(provider(), &client, &server);
+        assert_eq!(
+            quic_handshake(tls, &client, &server),
+            NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn a_client_restricted_to_x25519_still_connects_to_the_quic_door() {
+        let (client, server) = (generate(), generate());
+        let tls = quic_client_tls(offering(&[kx_group::X25519]), &client, &server);
+        assert_eq!(quic_handshake(tls, &client, &server), NamedGroup::X25519);
+    }
+
+    /// The restricted client over a real UDP door: the handshake completes and the door
+    /// answers on a stream, so an older peer (classical X25519 only) still connects.
+    #[test]
+    fn a_client_restricted_to_x25519_still_dials_the_door() {
+        let (client, server) = (generate(), generate());
+        let config = server_config(
+            &server,
+            std::slice::from_ref(&client.cert_pem),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let tls = quic_client_tls(offering(&[kx_group::X25519]), &client, &server);
+        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let rt = Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let server_endpoint =
+            quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_endpoint.local_addr().unwrap();
+        let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+        let got = rt.block_on(async {
+            let connecting = client_endpoint.connect(addr, "ikigai").unwrap();
+            let incoming = server_endpoint.accept().await.unwrap();
+            let served = tokio::spawn(async move {
+                let served = incoming.await.unwrap();
+                let mut stream = served.open_uni().await.unwrap();
+                stream.write_all(b"!").await.unwrap();
+                stream.finish().unwrap();
+                served
+            });
+            let connection = connecting.await.expect("the restricted client connects");
+            assert!(
+                negotiated_version(&connection).is_some(),
+                "a wire version is agreed"
+            );
+            let mut stream = connection.accept_uni().await.unwrap();
+            let got = stream.read_to_end(1).await.unwrap();
+            let _served = served.await.unwrap();
+            connection.close(0u32.into(), b"done");
+            got
+        });
+        assert_eq!(got, b"!");
+    }
+
+    #[test]
+    fn a_hybrid_capable_client_negotiates_x25519mlkem768_with_the_https_face() {
+        let server = generate();
+        let client = pinned_https_client_tls(&server.cert_pem).unwrap();
+        let (group, version) = https_handshake(client, &server);
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+    }
+
+    #[test]
+    fn a_client_restricted_to_x25519_still_connects_to_the_https_face() {
+        let server = generate();
+        let tls13 = https_client(
+            offering(&[kx_group::X25519]),
+            &server,
+            &[&rustls::version::TLS13],
+        );
+        assert_eq!(https_handshake(tls13, &server).0, NamedGroup::X25519);
+        // TLS 1.2 has no hybrid group: a 1.2-only X25519 client still connects classically.
+        let tls12 = https_client(
+            offering(&[kx_group::X25519]),
+            &server,
+            &[&rustls::version::TLS12],
+        );
+        assert_eq!(
+            https_handshake(tls12, &server),
+            (NamedGroup::X25519, rustls::ProtocolVersion::TLSv1_2)
+        );
     }
 }
