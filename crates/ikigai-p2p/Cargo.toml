@@ -47,8 +47,8 @@ tokio = { version = "1.53", default-features = false, features = ["rt-multi-thre
 #
 # ⚠ BUILD COST: `quic` and `tls` pull `aws-lc-rs`/`aws-lc-sys` (a C build) unconditionally —
 # libp2p-quic 0.14 enables quinn's `rustls-aws-lc-rs` and libp2p-tls 0.7 enables rustls's
-# `aws-lc-rs`. `ikigai-quic` chose `ring` precisely to avoid that toolchain. See the design
-# note for the measured cost. NO `mdns` feature, ever: `ikigai-discovery` is the one LAN
+# `aws-lc-rs`. `ikigai-quic` is on aws-lc-rs too since ledger #2014 (for the post-quantum
+# hybrid group), so the C build is no longer p2p's alone. See the design note for the cost. NO `mdns` feature, ever: `ikigai-discovery` is the one LAN
 # responder on a machine (cli #331 was two responders claiming one name).
 libp2p = { version = "0.57.0", default-features = false, optional = true, features = [
     "tokio",

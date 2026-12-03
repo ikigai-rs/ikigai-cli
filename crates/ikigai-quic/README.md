@@ -25,7 +25,7 @@ Each side is configured with its own self-signed identity (`generate`) and the
 **exact peer certificate** it will accept — the client pins the server's cert, and
 the server requires and pins the client's. A wrong pin fails the handshake. The
 subject name is cosmetic; only the certificate identity is pinned (signature
-checking is delegated to the `ring` crypto provider).
+checking is delegated to the `aws-lc-rs` crypto provider).
 
 ## Capability- and tenant-on-the-wire
 
@@ -127,8 +127,10 @@ timeout, so a next process that takes longer surfaces as a transient error.
 ## Build
 
 Native only, opt-in behind the CLI's `quic` feature. Built on **quinn + rustls +
-rcgen + tokio**, all on the **`ring`** crypto provider (no cmake/nasm toolchain, so
-it builds portably in CI). The async stack is hidden behind the synchronous
+rcgen + tokio**, all on the **`aws-lc-rs`** crypto provider (ledger #2014). Every door
+offers the **X25519MLKEM768** post-quantum hybrid key exchange first and still accepts a
+peer that offers only classical X25519. aws-lc-sys builds with the `cc` crate and the
+platform C compiler: no cmake, and no nasm on Windows (prebuilt objects). The async stack is hidden behind the synchronous
 `Resolver`, just as the embedded kernel hides its executor.
 
 ## License
