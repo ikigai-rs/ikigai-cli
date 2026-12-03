@@ -18,8 +18,8 @@
 //! `convert` and `expand` are pure function of its inputs (the tz database is static), so it is
 //! cacheable. `now` reads time **through the invocation** ([`read_now`]) — never the OS
 //! clock behind the caller's back — so a temporal corridor (`Scope::with_named_at`, the
-//! engine's `as-of=`) pins it like any other resolution: cacheable until the next minute
-//! under a live clock, [`Expiry::Never`](ikigai_core::Expiry) under a pinned one. Open (no
+//! engine's `as-of=`) pins it like any other resolution: under the kernel's live clock
+//! (`operational_now`) it is time-bucketed, cacheable until the next minute; [`Expiry::Never`](ikigai_core::Expiry) under a pinned one. Open (no
 //! capability) — nothing sensitive, just arithmetic.
 //!
 //! [`space`] names itself `urn:iki:space:tz` ([`SPACE_ID`]).
@@ -125,19 +125,21 @@ fn to_instant(s: &str, inv: &Invocation<'_>) -> Result<DateTime<Utc>> {
     }
 }
 
-/// Where a reading of "now" came from — and so how long anything computed from it may be
+/// Where a reading of "now" came from, and so how long anything computed from it may be
 /// cached. [`read_now`] answers it; [`fresh`] turns it into an expiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NowSource {
-    /// A **temporal corridor** pinned the instant: the resolution chain carries the clock
-    /// its corridor derived at injection (`Scope::with_named_at` — the engine's `as-of=`).
-    /// The answer is a pure function of the corridor's NAME, which the cache already keys
-    /// on, so it is cacheable for as long as the name is: [`Expiry::Never`].
+    /// A **temporal corridor** pinned the instant ([`Invocation::pinned_now`]): the instant the
+    /// chain's innermost corridor read at injection (`Scope::with_named_at`, the engine's
+    /// `as-of=`). The cache key covers it, so the answer is a pure function of the key and is
+    /// cacheable for as long as the key is: [`Expiry::Never`].
     Pinned,
-    /// The kernel's own clock (`Kernel::with_clock`): live time, cacheable until the next
-    /// minute boundary.
+    /// The kernel's own clock ([`Invocation::operational_now`], `Kernel::with_clock`): live
+    /// time, and the answer is **time-bucketed**, cacheable until the next minute boundary.
+    /// Sound because the kernel judges that deadline on this same clock, so the answer is
+    /// never served after its minute ends (the time-bucketed rule, ledger #4692).
     Live,
-    /// Neither — a kernel built with no clock, so the OS clock is read directly. The one
+    /// Neither: a kernel built with no clock, so the OS clock is read directly. The one
     /// fallback, declared in each description that uses it: nothing can pin this reading,
     /// which is exactly why every other case goes through the invocation.
     Ambient,
@@ -145,22 +147,23 @@ pub enum NowSource {
 
 /// "Now" **as this invocation should see it**, and where that came from.
 ///
-/// [`Invocation::now`] is the seam: it prefers a clock attached to the invocation, then the
-/// resolution chain's (a temporal corridor's), then the kernel's — so a pinned corridor pins
-/// this read the same way it pins every sub-request that resolves `urn:time:now`. Only when
-/// it answers `None` is the OS clock read, and that answer is [`NowSource::Ambient`].
+/// In order: the instant a temporal corridor pins ([`Invocation::pinned_now`]), so a pinned
+/// corridor pins this read the same way it pins every sub-request that resolves
+/// `urn:time:now`; else the kernel's operational clock ([`Invocation::operational_now`]), the
+/// one the cache judges expiry on, because every answer built from it is bucketed to the
+/// minute ([`fresh`]); only when neither answers is the OS clock read, and that answer is
+/// [`NowSource::Ambient`].
 ///
-/// `Pinned` is decided by the CHAIN carrying a clock, because that is the clock a corridor
-/// derived; a clock attached to the invocation itself (`Invocation::with_clock`) outranks it
-/// in `now()` and would be reported as pinned too — no endpoint in this workspace attaches one.
+/// Not [`Invocation::now`]: once core makes a world-clock read uncacheable (ledger #4680),
+/// reading it would make every minute-bucketed answer built on this uncacheable too.
+/// Each clock is read only on the branch that uses it.
 pub fn read_now(inv: &Invocation<'_>) -> Result<(DateTime<Utc>, NowSource)> {
-    let Some(time) = inv.now() else {
-        return Ok((Utc::now(), NowSource::Ambient));
-    };
-    let source = if inv.clock_pinned() {
-        NowSource::Pinned
+    let (time, source) = if let Some(pinned) = inv.pinned_now() {
+        (pinned, NowSource::Pinned)
+    } else if let Some(live) = inv.operational_now() {
+        (live, NowSource::Live)
     } else {
-        NowSource::Live
+        return Ok((Utc::now(), NowSource::Ambient));
     };
     // `timestamp_millis_opt`, not `DateTime::from_timestamp_millis`: the manifest pins chrono
     // at "0.4", and the TimeZone method is the one every 0.4 release has.
@@ -248,7 +251,7 @@ pub fn convert() -> FnEndpoint {
 /// `urn:tz:now` — the current instant as RFC 3339 in `zone=` (default: host local).
 ///
 /// "Current" as the INVOCATION sees it ([`read_now`]): a temporal corridor's pinned instant,
-/// else the kernel's clock, else — only on a kernel with no clock at all — the OS clock. The
+/// else the kernel's operational clock (time-bucketed to the minute), else — only on a kernel with no clock at all — the OS clock. The
 /// description says so, because an endpoint whose answer a corridor cannot pin would make
 /// every as-of resolution that reaches it silently live.
 pub fn now() -> FnEndpoint {
@@ -291,8 +294,9 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
     use ikigai_core::{
-        ArgRef, Capability, Endpoint, Expiry, FixedClock, Iri, Kernel, Request, Scope,
+        ArgRef, Capability, Clock, Endpoint, Expiry, FixedClock, Iri, Kernel, Request, Scope,
     };
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
     #[test]
@@ -306,7 +310,9 @@ mod tests {
         let base = Request::new(Verb::Source, Iri::parse("urn:tz:now").unwrap());
         let issue = |request: &Request| {
             let clock = Arc::new(FixedClock::at(at.timestamp_millis() as u64));
-            let inv = Invocation::detached(request, &bindings, &cap).with_clock(clock);
+            // The operational clock: what a kernel's `with_clock` supplies when an issuer
+            // dispatches, and what `read_now` reads outside a corridor.
+            let inv = Invocation::detached(request, &bindings, &cap).with_operational_clock(clock);
             block_on(endpoint.invoke(&inv))
         };
         assert_eq!(
@@ -580,6 +586,74 @@ mod tests {
         let rep = block_on(kernel.issue_in(now_in_utc(), &open(), empty_corridor)).unwrap();
         assert_eq!(rep.bytes, b"2026-09-25T18:00:00+00:00");
         assert_eq!(rep.expiry, Expiry::Never);
+    }
+
+    /// A test clock the test moves: the kernel's operational clock across a minute boundary.
+    struct MovingClock(AtomicU64);
+
+    impl Clock for MovingClock {
+        fn now(&self) -> Time {
+            Time::from_millis(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    /// ★ Ledger #4692, the time-bucketed rule: outside a corridor the answer is computed from
+    /// the kernel's operational clock and cached until its minute ends. Two reads through one
+    /// kernel within the minute are one computation (the second is served from the cache);
+    /// the first read on the boundary recomputes. This is the regression pin for core's
+    /// ledger #4680, after which a read through `Invocation::now` would make the answer
+    /// uncacheable and the second read would recompute.
+    #[test]
+    fn a_live_read_is_cached_within_its_minute_and_recomputed_after_it() {
+        let clock = Arc::new(MovingClock(AtomicU64::new(LIVE)));
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
+        let kernel = Kernel::new(Arc::new(space())).with_clock(clock.clone());
+        let first = block_on(kernel.issue(now_in_utc(), &open())).unwrap();
+        assert_eq!(first.bytes, b"2026-09-27T12:34:56+00:00");
+        assert!(kernel.is_cached(&now_in_utc(), &open()));
+
+        // The last millisecond of the minute: still the cached answer, not a recomputation
+        // (which would read 12:34:59.999).
+        clock.0.store(LIVE_NEXT_MINUTE - 1, Ordering::SeqCst);
+        assert!(kernel.is_cached(&now_in_utc(), &open()));
+        let second = block_on(kernel.issue(now_in_utc(), &open())).unwrap();
+        assert_eq!(second.bytes, first.bytes);
+
+        // The boundary: the deadline has passed on the kernel's clock, so it recomputes.
+        clock.0.store(LIVE_NEXT_MINUTE, Ordering::SeqCst);
+        assert!(!kernel.is_cached(&now_in_utc(), &open()));
+        let third = block_on(kernel.issue(now_in_utc(), &open())).unwrap();
+        assert_eq!(third.bytes, b"2026-09-27T12:35:00+00:00");
+        assert_eq!(
+            third.expiry,
+            Expiry::At(Time::from_millis(LIVE_NEXT_MINUTE + 60_000))
+        );
+        assert!(kernel.is_cached(&now_in_utc(), &open()));
+    }
+
+    /// Under a corridor the answer comes from `pinned_now`, the instant the corridor read at
+    /// injection, even when the corridor's own clock keeps moving; two reads in the same
+    /// corridor are one computation, cached for as long as the corridor's name.
+    #[test]
+    fn a_pinned_read_is_the_corridors_instant_and_served_from_the_cache() {
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
+        let kernel = Kernel::new(Arc::new(space())).with_clock(Arc::new(FixedClock::at(LIVE)));
+        let corridor_clock = Arc::new(MovingClock(AtomicU64::new(PINNED)));
+        let corridor = Scope::empty().with_named_at(
+            Iri::parse("urn:ctx:time:2026-09-25T18:00:00Z").unwrap(),
+            Arc::new(EndpointSpace::new()),
+            corridor_clock.clone(),
+        );
+        // The corridor's clock moves after injection; the pinned instant does not.
+        corridor_clock.0.store(PINNED + 90_000, Ordering::SeqCst);
+        let first = block_on(kernel.issue_in(now_in_utc(), &open(), corridor.clone())).unwrap();
+        assert_eq!(first.bytes, b"2026-09-25T18:00:00+00:00");
+        assert_eq!(first.expiry, Expiry::Never);
+        assert!(kernel.is_cached_in(&now_in_utc(), &open(), &corridor));
+        let second = block_on(kernel.issue_in(now_in_utc(), &open(), corridor.clone())).unwrap();
+        assert_eq!(second.bytes, first.bytes);
     }
 
     /// The declared fallback: a kernel with no clock reads the OS clock, and says it is live.
