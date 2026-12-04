@@ -11,6 +11,30 @@ crate's transports, identity and mounts seen from the outside.
 This repository carries the transport dependencies, keeping
 [`ikigai-core`](https://github.com/ikigai-rs/ikigai-core) lean and WebAssembly-friendly.
 
+## Install
+
+**From a release** (Apple silicon): a tag that has a [GitHub release](https://github.com/ikigai-rs/ikigai-cli/releases)
+carries the `ikigai` binary built `--locked` from that tag with `--features quic`, with a SHA-256 sum and a
+build-provenance attestation. Check both before you run it:
+
+```sh
+T=ikigai-cli-v0.7.0
+gh release download "$T" -R ikigai-rs/ikigai-cli -p "ikigai-$T-aarch64-apple-darwin.tar.gz*"
+shasum -a 256 -c "ikigai-$T-aarch64-apple-darwin.tar.gz.sha256"
+gh attestation verify "ikigai-$T-aarch64-apple-darwin.tar.gz" --repo ikigai-rs/ikigai-cli
+tar -xzf "ikigai-$T-aarch64-apple-darwin.tar.gz"
+install -m 755 ikigai ~/.cargo/bin/   # or any directory on your PATH
+```
+
+The binary is not yet signed with an Apple Developer ID. `gh release download` and `curl` do not
+mark a file as quarantined, so it runs as is; a copy saved by a browser is quarantined, and
+`xattr -d com.apple.quarantine ikigai` clears that once you have checked it. A tag with no release
+builds from source, and needs `--features quic` to mount a peer over QUIC:
+
+```bash
+cargo install --locked ikigai-cli --features quic
+```
+
 ## Run it
 
 ```bash
