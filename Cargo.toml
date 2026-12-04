@@ -1258,6 +1258,13 @@ members = ["crates/*"]
 # per-mount opt-in to shed the carried principal toward a QUIC remote (PR 780, ledger #4554; off by
 # default, and an extra `--` token on a `mount` line is now refused by name). No persisted state changes.
 # A deploy change: rebuild --locked.
+# 0.7.0: ikigai-core 0.5.7 (the core 0.5 cascade, ledger #4674; core types are public, so a minor in
+# lockstep); X25519MLKEM768 offered first on every QUIC door and the HTTPS face (PR 786, ledger #2014);
+# `trace` records one root per request, the terminal adapter using the engine's hooks (PR 787);
+# urn:tz:now on the pinned or operational clock (PR 785, ledger #4692); a decision passkey bound to its
+# link (PR 776, ledger #4545: decision-claims.json and the passkey-required marker are new persisted
+# state; an enrolled host gets the marker on first read); ikigai-runbook 0.6.1's iriref.org demo URLs.
+# A deploy change: rebuild --locked.
 version = "0.7.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
@@ -1593,7 +1600,7 @@ ikigai-http = "0.9.0" # 0.9.0 = core 0.5.7 cascade (ledger #4661, wave 3): its r
 # Interactive runbook module (urn:runbook:*) — Linked Data demo tab since 0.1.3;
 # 0.1.5 adds the JSON-LD demo tab (expand/flatten/compact), which works here because
 # the CLI links its own pipe-fixed ikigai-engine.
-ikigai-runbook = "0.6.0" # Core 0.5 cascade; previously: 0.5.1 = each step's command percent-encoded in its /k/ URL path (runbook PR 47); the runbook gate test already decodes it (ledger #4092). `"0.5.1"` is `<0.6.0`. Beneath it: 0.5.0 = core 0.4.0 cascade (ledger #4088): the only release on ikigai-core 0.4.x. Beneath it: 0.4.1 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.4.1"` is `<0.5.0`. Beneath it: 0.3.2 = the OWL 2 RL pages (ledger #2641): Selection through the reasoner, then Two vocabularies, Domain & range, Topics, The thread and Reasoner bounds, all over `urn:reason:*`, which this host binds (`ikigai-reason` above); `tests/reason_space.rs` runs every step of those pages through the binary. `"0.3.2"` is `<0.4.0`. Beneath it: 0.3.0 = core 0.2.0 sweep (ledger #2356). Beneath that: 0.2.1 = the 0.2 line names its `space()` `urn:iki:space:runbook` (ledger #987), so
+ikigai-runbook = "0.6.1" # 0.6.1 = the demo steps fetch https://iriref.org/people/bsletten instead of w3id.org (runbook PR 50); content only. Beneath it: 0.6.0 = core 0.5 cascade; previously: 0.5.1 = each step's command percent-encoded in its /k/ URL path (runbook PR 47); the runbook gate test already decodes it (ledger #4092). `"0.5.1"` is `<0.6.0`. Beneath it: 0.5.0 = core 0.4.0 cascade (ledger #4088): the only release on ikigai-core 0.4.x. Beneath it: 0.4.1 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.4.1"` is `<0.5.0`. Beneath it: 0.3.2 = the OWL 2 RL pages (ledger #2641): Selection through the reasoner, then Two vocabularies, Domain & range, Topics, The thread and Reasoner bounds, all over `urn:reason:*`, which this host binds (`ikigai-reason` above); `tests/reason_space.rs` runs every step of those pages through the binary. `"0.3.2"` is `<0.4.0`. Beneath it: 0.3.0 = core 0.2.0 sweep (ledger #2356). Beneath that: 0.2.1 = the 0.2 line names its `space()` `urn:iki:space:runbook` (ledger #987), so
 # `answered_by`, `urn:kernel:topology` and `urn:diagram:*` show that name where this host mounts
 # it plain, and the cache partitions under it. Under 0.x the old caret was a CEILING below the
 # named release. 0.2.1 REFUSES an `as` outside `PAGE_FACES` as `InvalidArgument` naming `as` (it

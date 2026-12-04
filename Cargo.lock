@@ -3753,9 +3753,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-runbook"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f43c566fb6ca312f8db414f0f46687085a2bac81b02279bdc2c19f33667665e3"
+checksum = "1ff775c0736a3f58862c8c83fb7338937f20a9cf0b669ee98e736435a4538bc9"
 dependencies = [
  "ikigai-core",
  "ikigai-fn",
