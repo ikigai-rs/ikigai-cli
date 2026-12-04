@@ -8287,7 +8287,7 @@ mod version_flag_tests {
 ///
 /// ## What this test will not do
 ///
-/// The ZeroTrust tab's steps 8 and 9 reach `httpbin.org` and `w3id.org`. A conformance-style
+/// The ZeroTrust tab's steps 8 and 9 reach `httpbin.org` and `iriref.org`. A conformance-style
 /// walk of a composing host is a remote-code-execution surface (conformance PENDING #139),
 /// and the same is true of replaying a walkthrough: step 9 is a denial that is *supposed* to
 /// happen before the request leaves, but a test whose failure mode is "we fetched a URL" is
@@ -8492,7 +8492,7 @@ mod adapter_gate_tests {
         assert_eq!(steps[2], "sink urn:file:note.txt nope");
         // Not run, and named so the omission is deliberate rather than forgotten.
         assert!(steps[7].contains("httpbin.org"), "{:?}", steps[7]);
-        assert!(steps[8].contains("w3id.org"), "{:?}", steps[8]);
+        assert!(steps[8].contains("iriref.org"), "{:?}", steps[8]);
 
         run(&s.engine, &steps[0]).expect("1 · at root the write lands");
         let note = s.root.join("note.txt");
