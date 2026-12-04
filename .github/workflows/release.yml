@@ -1,0 +1,38 @@
+# release.yml — the `ikigai` binary on every ikigai-cli-v* tag (ledger #4744), built by
+# ikigai-rs/.github's release-binaries.yml: `--locked` from the tag WITH `--features quic` (a
+# cli built without it cannot mount a peer over QUIC), archived with a SHA-256 sum and a
+# build-provenance attestation, and attached to the tag's GitHub release.
+#
+# Only the cli's own tag releases a binary; the sibling crates' tags (ikigai-wire-v*, …) are
+# libraries. An older tag gets its release by hand: run this workflow with `tag` set (Actions →
+# release → Run workflow, or `gh workflow run release.yml -R ikigai-rs/ikigai-cli -f
+# tag=ikigai-cli-v0.7.0`).
+name: release
+
+on:
+  push:
+    tags: ["ikigai-cli-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The existing ikigai-cli tag to build and release (e.g. ikigai-cli-v0.7.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  binaries:
+    # Exactly what release-binaries.yml's `publish` job asks for; its `build` job holds
+    # contents: read and checks out with no persisted token.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ikigai-rs/.github/.github/workflows/release-binaries.yml@main
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+      package: ikigai-cli
+      bins: ikigai
+      features: quic
