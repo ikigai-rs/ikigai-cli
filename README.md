@@ -21,7 +21,8 @@ build-provenance attestation. Check both before you run it:
 T=ikigai-cli-v0.7.0
 gh release download "$T" -R ikigai-rs/ikigai-cli -p "ikigai-$T-aarch64-apple-darwin.tar.gz*"
 shasum -a 256 -c "ikigai-$T-aarch64-apple-darwin.tar.gz.sha256"
-gh attestation verify "ikigai-$T-aarch64-apple-darwin.tar.gz" --repo ikigai-rs/ikigai-cli
+gh attestation verify "ikigai-$T-aarch64-apple-darwin.tar.gz" --repo ikigai-rs/ikigai-cli \
+  --signer-workflow ikigai-rs/.github/.github/workflows/release-binaries.yml
 tar -xzf "ikigai-$T-aarch64-apple-darwin.tar.gz"
 install -m 755 ikigai ~/.cargo/bin/   # or any directory on your PATH
 ```
