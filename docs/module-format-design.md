@@ -95,7 +95,7 @@ implementation* is remote.
 |---|---|---|
 | `Space` / `Endpoint` / `Issuer` / `Invocation` | **reuse as-is** | the module's endpoint is an ordinary `Endpoint`; its issuer is remote |
 | `ikigai-xslt` crate (`space()`, `XsltEndpoint`) | **reuse as-is** | compiled to a standalone wasm artifact instead of linked in |
-| Cache, golden threads, provenance | **reuse, host-side** | the module is stateless; the host kernel caches the top-level result and the callbacks hit the host cache |
+| Cache, dependencies, provenance | **reuse, host-side** | the module is stateless; the host kernel caches the top-level result and the callbacks hit the host cache |
 | `ikigai-wire` postcard codec (`encode`/`decode`) | **reuse** | same framing; new message *types* |
 | `Capability` clamp-on-receipt (the `IssueAs` pattern) | **reuse** | host passes the clamped cap in `Invoke`; callbacks carry it back, host re-clamps |
 | **Bidirectional session** (module ⇄ host mid-call) | **NEW** | `Call`/`Reply` is one round-trip; a module call is a *session* with nested host calls |
@@ -179,7 +179,7 @@ Fallback::new(vec![
   up in `urn:kernel:catalog`, the CLI Docs tab, and `list` — the catalog stays whole.
 
 Because `RemoteEndpoint::invoke` resolves the module's callbacks through the *host*
-`inv.issue`, the host kernel records their golden threads and the result is cached and
+`inv.issue`, the host kernel records their dependencies and the result is cached and
 invalidated **exactly as the statically-linked version is** — "Turtle all the way down"
 is unchanged.
 

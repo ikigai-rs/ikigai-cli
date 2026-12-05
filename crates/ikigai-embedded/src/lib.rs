@@ -1937,13 +1937,13 @@ fn local_space(nature: &'static str) -> EndpointSpace {
         )
         .bind(
             // The org files, jailed to the configured org_dir and read THROUGH
-            // the kernel by urn:org:agenda (capability-gated; golden-thread-ready).
+            // the kernel by urn:org:agenda (capability-gated; its dependencies recorded).
             UriTemplate::parse("urn:orgfile:{path}").expect("valid template"),
             orgfile::OrgFileEndpoint::new(org_config().map(|(dir, _)| dir).unwrap_or_default()),
         )
         .bind(
             UriTemplate::parse(ikigai_fs::FILE_TEMPLATE).expect("FILE_TEMPLATE is valid"),
-            // Cacheable: reads of the workspace cache under a golden thread, and a
+            // Cacheable: reads of the workspace cache under the file's dependency, and a
             // `sink`/`delete` through the kernel auto-cuts it (so a write
             // invalidates the cached read, and any compose over it). The workspace
             // is written through ikigai; out-of-band editor changes are caught by
@@ -2858,7 +2858,7 @@ impl ikigai_http::HttpTransport for UreqTransport {
 ///
 /// Since ikigai-http 0.2 this is core's `Alias` overlay over the six bindings, so the
 /// deprecated `urn:httpGet`…`urn:httpDelete` IRIs still resolve, to the same cache entry
-/// and golden thread as the new names, until ikigai-http 0.3 removes them.
+/// and dependency as the new names, until ikigai-http 0.3 removes them.
 fn http_space() -> impl Space {
     UreqTransport::default().into_space()
 }
@@ -4913,7 +4913,7 @@ fn runbook_jury_demo() -> FnEndpoint {
 /// the HOST carries the old spelling, which is what makes the migration incremental — the
 /// catalog advertises only the new name (so catalog-driven consumers migrate themselves),
 /// while anything still holding the old name keeps resolving, against one cache entry and
-/// one golden thread.
+/// one dependency.
 ///
 /// `urn:fn:` has **no resolvable bare root**, so unlike the annotation family below it
 /// needs only the prefix rule. That was checked, not assumed: `grep 'urn:fn\([^:]\|$\)'`
@@ -4984,7 +4984,7 @@ fn base_rules(table: AliasTable) -> AliasTable {
 /// `urn:iki:annotation:*`; the library moved atomically and the HOST carries the old
 /// spelling, which is what makes the migration incremental — the catalog advertises only
 /// the new name (so catalog-driven consumers migrate themselves), while anything still
-/// holding the old name keeps resolving, against one cache entry and one golden thread.
+/// holding the old name keeps resolving, against one cache entry and one dependency.
 ///
 /// ## ★ TWO rules for one namespace, and the second is not redundant
 ///
@@ -5278,7 +5278,7 @@ fn root_members(nature: &'static str) -> Vec<Arc<dyn Space>> {
     //
     // - browse unconfigured: `space()` as always — private per-query store,
     //   vocab pre-seeded, `graph=` loads kernel-resolved sources per query,
-    //   results cacheable under the sources' golden threads.
+    //   results cacheable under the sources' dependencies.
     // - browse configured: `space_with_store` over the SAME `Arc<Store>` the
     //   explanation archive and annotations write — one shared graph, so
     //   `urn:sparql:select` joins ik:Explanation + oa:Annotation live. The
@@ -6085,9 +6085,9 @@ pub fn kernel_with_root() -> (Kernel, Arc<dyn Space>) {
 /// The local embedded kernel as a shared `Arc`, with a filesystem **watcher** over
 /// [`file_root`] running behind it.
 ///
-/// The watcher is the first *external* golden-thread freshness source: when a
+/// The watcher is the first *external* source of cuts: when a
 /// workspace file changes out of band (an editor, `git checkout`, another
-/// process), it cuts that file's thread, so the kernel's cached `Source` — and any
+/// process), it cuts that file's dependency, so the kernel's cached `Source` — and any
 /// composite over it — recompute, exactly as a `Sink` through the kernel already
 /// does. The returned `Arc` is what the engine drives, so the watcher and the
 /// engine share one kernel and one cache.
@@ -7338,7 +7338,7 @@ fn watch_root(kernel: Arc<Kernel>, root: PathBuf) {
 
 /// A filesystem watch over a workspace root on behalf of one kernel: on every out-of-band
 /// change under the root (an editor, a deploy replacing a stylesheet, `git checkout`), it
-/// cuts the `urn:file:<rel>` golden thread the change names, so the kernel's cached read of
+/// cuts the `urn:file:<rel>` dependency the change names, so the kernel's cached read of
 /// that file, and every composite over it, recomputes on the next request. A `Sink` through
 /// the kernel already does that for writes it can see; this is the half it cannot.
 ///
@@ -7453,7 +7453,7 @@ fn react_to_file_event(kernel: &Kernel, root: &Path, event: &notify::Event) {
     }
 }
 
-/// Every `urn:file:` golden thread a resident cache entry hangs from, read from the cache's
+/// Every `urn:file:` dependency a resident cache entry hangs from, read from the cache's
 /// own graph face (`urn:kernel:cache as=text/turtle` names each thread with `ik:threadName`).
 /// The kernel offers no enumeration of its threads beyond that face, and no cut by prefix.
 /// A read that fails cuts nothing, and says so: the staleness it leaves is what a rescan is
@@ -7698,7 +7698,7 @@ fn watch_store(kernel: Arc<Kernel>) {
     });
 }
 
-/// The golden thread for a changed `path` under `root`: `urn:file:<rel>` with
+/// The dependency a change to `path` under `root` cuts: `urn:file:<rel>` with
 /// forward-slash separators (matching the `urn:file:{path}` grammar). `None` if
 /// `path` is not under `root`, or is the root itself.
 fn file_thread(root: &Path, path: &Path) -> Option<String> {
@@ -7834,7 +7834,7 @@ fn door_kernel(
         // edge. Beside its chain rather than in `served_space`, so it exists exactly where
         // the resources it issues through exist. The pre-0.1.20 spelling `urn:foaf` reaches
         // it through the `exact` rule in [`base_rules`] — one binding, one cache entry, one
-        // golden thread.
+        // dependency.
         Arc::new(EndpointSpace::new().bind(Exact::new(foaf::RESOURCE), foaf::Foaf))
             as Arc<dyn Space>,
         Arc::new(http_space()) as Arc<dyn Space>,

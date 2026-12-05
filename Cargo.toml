@@ -247,8 +247,8 @@ members = ["crates/*"]
 # Operators, read these first:
 # - The http IRIs are renamed (PR #539, ikigai-http 0.2, with llm 0.15, meeting 0.3, secret 0.2,
 #   browse 0.18.10 and linkeddata 0.2.6): `urn:http:get` ... `urn:http:delete`. The old
-#   `urn:httpGet` ... `urn:httpDelete` still resolve, as aliases to the same cache entry and golden
-#   thread, until ikigai-http 0.3 removes them. Module endpoint ids follow (`http-get` ...
+#   `urn:httpGet` ... `urn:httpDelete` still resolve, as aliases to the same cache entry and
+#   dependency, until ikigai-http 0.3 removes them. Module endpoint ids follow (`http-get` ...
 #   `http-delete`, `secret`, `meeting`).
 # - The RDF route loader reads `ik:cap` (PR #540) and the CORS lists `ik:corsOrigin`,
 #   `ik:corsMethod`, `ik:corsHeader` (PR #541) as a literal OR an IRI. Before, one IRI value
@@ -1413,7 +1413,7 @@ ikigai-core = "0.5.7" # 0.5.7 = core 0.5.7 cascade (ledger #4661, wave 3): the f
 # happen; the rule it illustrated (raise a pin for a CALL SITE, not for a release) still holds.
 # 0.1.64 = `Resolved.canonical`, the field a `Space` sets when its
 # resolution REWROTE the request's target; the kernel adopts that name before it computes the
-# cache id and fires the golden-thread cut, so a logical name and its backing name stay ONE
+# cache id and the dependency a write cuts, so a logical name and its backing name stay ONE
 # resource. A hard floor, not a soft one: the field has no default in a struct literal, so an
 # older core is a compile error rather than a silent `None`. `ikigai-resolve` reports `None`
 # at both of its sites on purpose — see the comment on `MountedRemote::resolve`.
@@ -1567,7 +1567,7 @@ ikigai-fs = "0.7.0" # 0.7.0 = core 0.5.7 cascade (ledger #4661, wave 3): its rel
 # bootstrap kernel (`arrangement::read_declaration`). Below it the file reads as
 # `application/octet-stream`, nothing transrepts that to Turtle, and the start stops (exit 2):
 # a behavioral floor with one named site and a test (`tests/arrangement.rs`).
-# Beneath it: 0.1.6 joins the Exists answer to the READ's golden thread inside
+# Beneath it: 0.1.6 joins the Exists answer to the READ's dependency inside
 # `cacheable_space` — one Sink or Delete now cuts every representation of the file rather
 # than the bytes only, so a cached Exists cannot outlive the file it answered about. A floor
 # with two named sites in this workspace, both of them `ikigai_fs::cacheable_space`:
@@ -2033,7 +2033,7 @@ ikigai-throttle = "0.7.0" # Core 0.5 cascade; previously: 0.6.1 = core 0.4.0 cas
 # graph, so the throttle floor and the core floor move together. Semantically the overlays are
 # transparent to identity — each FORWARDS the canonical its inner resolution reported, so an
 # `Alias` composed beneath a governor keeps the logical and the backing name on one cache entry
-# and one golden thread. `Failover` is the stated exception: it holds every hit and defers the
+# and one dependency. `Failover` is the stated exception: it holds every hit and defers the
 # choice past the point the cache key is derived, so it reports a canonical only when all its
 # targets agree on one and `None` when they disagree.
 # Timeout governor + Failover (the --prefer mount degrades through it)

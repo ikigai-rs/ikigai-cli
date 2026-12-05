@@ -64,7 +64,7 @@ cookie". An endpoint that needs a response header answers an **entity envelope**
 media type `application/vnd.ikigai.http-entity` (`ikigai_web::HTTP_ENTITY`), whose bytes are
 header lines, an empty line, then the content, the shape of a multipart body part.
 `Content-Type` is required and names the content's own type. In Rust, `ikigai_web::with_headers`
-builds one (and keeps the representation's expiry and golden threads); any other language
+builds one (and keeps the representation's expiry and dependency set); any other language
 writes the same bytes.
 
 ```text
@@ -292,7 +292,7 @@ derived from the representation's cache validity:
 | `Always` | `no-store` |
 | `Never` | `no-cache` |
 | `At(t)`, nothing a write can cut | `max-age` until `t` |
-| `At(t)`, hangs from a golden thread (or the resource is writable) | `no-cache` |
+| `At(t)`, depends on a name other than its own (or the resource is writable) | `no-cache` |
 | `At(t)`, already passed | `no-cache` |
 
 A cacheable answer is `public` when any caller would have been handed it, and
