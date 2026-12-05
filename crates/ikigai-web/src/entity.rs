@@ -171,7 +171,7 @@ impl std::error::Error for HeaderRefusal {}
 /// Every name must be on the [`EndpointHeader`] allowlist and every value must pass the same
 /// check the door makes ([`MAX_HEADER_VALUE`] bytes at most; visible ASCII, space and tab
 /// only, so no CR or LF can start a header of its own), or nothing is built. The expiry and
-/// golden threads of `repr` are kept, so wrapping changes nothing about how the kernel caches
+/// dependency set of `repr` are kept, so wrapping changes nothing about how the kernel caches
 /// the answer.
 ///
 /// ```

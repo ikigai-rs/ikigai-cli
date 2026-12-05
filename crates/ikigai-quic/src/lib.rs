@@ -635,7 +635,7 @@ pub fn serve_bounded_on(
 /// [`serve_bounded_on`] over a kernel the caller SHARES with another door.
 ///
 /// ★ Two doors onto one kernel must be one kernel, not two kernels over the same state: a
-/// kernel's cache and its golden threads are its own, so a write through one would cut a thread
+/// kernel's cache and its threads are its own, so a write through one would cut a thread
 /// only the other's readers hang from, and a read through the second could answer from a cache
 /// the write never touched. A host serving a second face (an HTTPS front for participants who
 /// speak only HTTP) hands both doors this one `Arc`.

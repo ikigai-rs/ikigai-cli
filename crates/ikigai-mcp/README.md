@@ -150,7 +150,7 @@ forbids.
 - **Evidence references** — on MCP 2025-06-18, a successful tool result can
   carry [structured content](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#structured-content)
   beside its original answer. `structuredContent.evidence` is a sorted list of
-  up to 32 distinct resource IRIs from the answer's golden threads, including
+  up to 32 distinct resource IRIs from the answer's dependency set, including
   threads retained on cache hits. `evidenceTruncated` is true only if more
   disclosable IRIs were left out because of the limit. The same object appears
   as a second text block for clients that consume only `content`.

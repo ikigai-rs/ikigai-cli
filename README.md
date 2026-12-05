@@ -266,8 +266,8 @@ thin face over a kernel resource (so they work the same over `--connect`):
   capability (never a wider one); `as-of=` explains inside that temporal corridor.
 - `why <iri>` is that name's rows of `urn:kernel:uncached`: why its last computations were not
   stored (`declared`, `dependency <iri>`, `upstream`, …) and how many times.
-- `dependents <thread>` is `urn:kernel:dependents`: the live cache entries a cut of that golden
-  thread (a resource's IRI, or `urn:kernel:bindings`) would make stale.
+- `dependents <thread>` is `urn:kernel:dependents`: the live cache entries a cut of that thread
+  (a resource's IRI, `urn:kernel:bindings`, or a declared golden thread) would make stale.
 - `show <iri> [args]` draws a resource that answers `image/svg+xml` (`urn:diagram:kernel`,
   `urn:diagram:arrangement of=<iri>`): a terminal cannot, so the SVG is written to the temporary
   directory, its path printed, and it is opened with `show.opener` from the config home (the
@@ -799,9 +799,9 @@ The local file module (`urn:file:*`) is jailed to one directory, first match win
 3. `$IKIGAI_FILES`, kept as a fallback;
 4. `~/.ikigai/workspace`.
 
-**A file changed on disk is served fresh, in every mode.** `urn:file:*` reads are cached on a
-golden thread, and a filesystem watcher over the file root cuts that thread when a file changes
-outside ikigai (an editor, a deploy replacing `foaf.xsl`), so the next read recomputes. The REPL
+**A file changed on disk is served fresh, in every mode.** `urn:file:*` reads are cached with
+the file's name as a dependency, and a filesystem watcher over the file root cuts it when a file
+changes outside ikigai (an editor, a deploy replacing `foaf.xsl`), so the next read recomputes. The REPL
 and `--daemon` have always run it; every `serve` door (IPC, QUIC, `--http`) now starts one per
 process, says `watching <dir>` on stderr before its banner, and needs no restart after a
 workspace edit. A door whose surface binds no `urn:file:` (the calendar-only QUIC surface)
@@ -959,7 +959,7 @@ is refused as unsupported, as before; it never spills to `TMPDIR`.
 > top-level namespace rather than one we own. The old name still resolves, through an
 > `exact` rule in the host's alias table (`urn:kernel:aliases` lists it), so an existing
 > route or link keeps working; because that is a rewrite and not a second binding, both
-> spellings share one cache entry and one golden thread. New callers should write
+> spellings share one cache entry and one dependency. New callers should write
 > `urn:iki:foaf`; the catalog advertises only that.
 
 **Outbound HTTP response bodies are bounded.** The native transport shared by the
