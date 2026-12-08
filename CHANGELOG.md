@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+**Layers HTTPS tokens expire, follow their certificate, and can be bound to it** (cli PR 777,
+ledger #4544). A token minted with `ikigai layers-token mint` now has a lifetime:
+`--lifetime <n>d|<n>h`, 90 days by default and 365 at most, and `mint` and `list` show when it
+expires. On every request the front reads the QUIC door's live client trust list and refuses a
+token whose bound certificate was removed from `clients/`, is not yet valid, or is past its
+`notAfter`. The front's TLS now asks for a client certificate without requiring one: a
+certificate that is presented must be the token's bound one, and `mint --require-cert` refuses
+a request that presents none. A browser that holds client certificates may show its certificate
+picker when it opens the front; choosing none still connects. Each refusal is a `401` whose
+message says why and what to do next. New in `ikigai-quic`:
+`https_server_tls_asking_client_cert`, `pinned_https_client_tls_presenting` and
+`certificate_window`.
+
+Upgrading: a token an older release wrote has no expiry. The front's first start on this
+release gives each one the default 90 days, counted from the later of its mint time and that
+first start (recorded once in `layer-tokens.json.first-start`). It first copies the file to
+`layer-tokens.json.bak-<UTC time>` and prints one line on stderr saying how many tokens it
+changed. There is nothing to do by hand, and an older release still reads the upgraded file.
+
 ## 0.7.0
 
 Moved to ikigai-core 0.5.7 as part of the core 0.5 cascade (ledger #4674). Core's types are in
