@@ -569,7 +569,7 @@ enum Mode {
     CertGenerate {
         force: bool,
         /// `--key-algorithm ecdsa-p256|ecdsa-p384`; absent, ecdsa-p256.
-        algorithm: ikigai_quic::KeyAlgorithm,
+        algorithm: String,
         /// `--dir <d>`: write the pair into `<d>` instead of the default quic dir, so a
         /// dedicated identity (a calendar server, say) doesn't clobber the default pair.
         dir: Option<String>,
@@ -583,7 +583,7 @@ enum Mode {
         name: String,
         cert_dir: Option<String>,
         force: bool,
-        algorithm: ikigai_quic::KeyAlgorithm,
+        algorithm: String,
     },
     /// `layers-token mint|list|revoke`: the bearer tokens of a layer door's HTTPS front (see
     /// `ikigai_embedded::tokens`).
@@ -1551,19 +1551,11 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
             Some("generate") => {
                 let mut force = false;
                 let mut dir = None;
-                let mut algorithm = ikigai_quic::KeyAlgorithm::default();
+                let mut algorithm = "ecdsa-p256".to_string();
                 while let Some(arg) = argv.next() {
                     match arg.as_str() {
                         "--force" => force = true,
-                        "--key-algorithm" => {
-                            algorithm = argv
-                                .next()
-                                .ok_or_else(|| {
-                                    "--key-algorithm needs a value: `ecdsa-p256` or `ecdsa-p384`"
-                                        .to_string()
-                                })?
-                                .parse()?
-                        }
+                        "--key-algorithm" => algorithm = key_algorithm(argv.next())?,
                         "--dir" => {
                             dir = Some(
                                 argv.next()
@@ -1585,19 +1577,11 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                 let mut name = None;
                 let mut cert_dir = None;
                 let mut force = false;
-                let mut algorithm = ikigai_quic::KeyAlgorithm::default();
+                let mut algorithm = "ecdsa-p256".to_string();
                 while let Some(arg) = argv.next() {
                     match arg.as_str() {
                         "--force" => force = true,
-                        "--key-algorithm" => {
-                            algorithm = argv
-                                .next()
-                                .ok_or_else(|| {
-                                    "--key-algorithm needs a value: `ecdsa-p256` or `ecdsa-p384`"
-                                        .to_string()
-                                })?
-                                .parse()?
-                        }
+                        "--key-algorithm" => algorithm = key_algorithm(argv.next())?,
                         "--cert-dir" => {
                             cert_dir = Some(
                                 argv.next()
@@ -4435,11 +4419,28 @@ fn stdin_ended_empty() -> bool {
     false
 }
 
+/// The value of `--key-algorithm`, refused before anything is written unless it is one of the
+/// two spellings every face shares. Checked here by spelling so a build without `quic` words
+/// the refusal the same way.
+fn key_algorithm(value: Option<String>) -> Result<String, String> {
+    match value.as_deref() {
+        Some(v @ ("ecdsa-p256" | "ecdsa-p384")) => Ok(v.to_string()),
+        Some(other) => Err(format!(
+            "unknown key algorithm {other:?}: the accepted values are `ecdsa-p256` and `ecdsa-p384`"
+        )),
+        None => Err("--key-algorithm needs a value: `ecdsa-p256` or `ecdsa-p384`".to_string()),
+    }
+}
+
 // --- `cert generate` --------------------------------------------------------
 
 #[cfg(all(feature = "embedded", feature = "quic"))]
-fn cert_generate(force: bool, dir: Option<String>, algorithm: ikigai_quic::KeyAlgorithm) -> ! {
-    match quic::generate(force, dir.map(std::path::PathBuf::from), algorithm) {
+fn cert_generate(force: bool, dir: Option<String>, algorithm: String) -> ! {
+    match quic::generate(
+        force,
+        dir.map(std::path::PathBuf::from),
+        algorithm.parse().expect("validated at parse"),
+    ) {
         Ok(dir) => {
             println!(
                 "wrote server.{{crt,key}} and client.{{crt,key}} to {}",
@@ -4459,17 +4460,17 @@ fn cert_generate(force: bool, dir: Option<String>, algorithm: ikigai_quic::KeyAl
 }
 
 #[cfg(all(feature = "embedded", feature = "quic"))]
-fn cert_add_client(
-    name: &str,
-    cert_dir: Option<String>,
-    force: bool,
-    algorithm: ikigai_quic::KeyAlgorithm,
-) -> ! {
+fn cert_add_client(name: &str, cert_dir: Option<String>, force: bool, algorithm: String) -> ! {
     let certs = Certs {
         cert_dir,
         ..Default::default()
     };
-    match quic::add_client(name, &certs, force, algorithm) {
+    match quic::add_client(
+        name,
+        &certs,
+        force,
+        algorithm.parse().expect("validated at parse"),
+    ) {
         Ok(path) => {
             println!("wrote a new client identity to {}", path.display());
             println!(
@@ -4503,18 +4504,13 @@ fn cert_add_client(
 }
 
 #[cfg(all(feature = "embedded", not(feature = "quic")))]
-fn cert_generate(_force: bool, _dir: Option<String>, _algorithm: ikigai_quic::KeyAlgorithm) -> ! {
+fn cert_generate(_force: bool, _dir: Option<String>, _algorithm: String) -> ! {
     eprintln!("ikigai: `cert generate` needs the `quic` feature");
     std::process::exit(1);
 }
 
 #[cfg(all(feature = "embedded", not(feature = "quic")))]
-fn cert_add_client(
-    _name: &str,
-    _cert_dir: Option<String>,
-    _force: bool,
-    _algorithm: ikigai_quic::KeyAlgorithm,
-) -> ! {
+fn cert_add_client(_name: &str, _cert_dir: Option<String>, _force: bool, _algorithm: String) -> ! {
     eprintln!("ikigai: `cert add-client` needs the `quic` feature");
     std::process::exit(1);
 }
