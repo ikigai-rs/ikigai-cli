@@ -147,6 +147,10 @@ toml = "0.8"
 # `notAfter`), as ikigai-quic's own tests do. Already in the graph through ikigai-quic, with
 # the same requirement and features, so no second copy (ledger #4544).
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+# `tests/key_algorithm.rs` reads a written certificate's curve and signature algorithm back.
+# Already in the graph through ikigai-quic, same requirements (ledger #4709).
+x509-parser = { version = "0.18", default-features = false }
+rustls-pemfile = "2"
 # Export the HTTP regression fixture for the shared axe workflow.
 ikigai-ui = { workspace = true, features = ["testkit"] }
 # Read this workspace's own manifests back in `tests/lockstep_pins.rs`. A real TOML parse

@@ -85,14 +85,69 @@ pub struct Identity {
     pub key_pem: String,
 }
 
-/// Generate a fresh self-signed identity. Trust is by pinning the exact
-/// certificate, so the subject name is cosmetic.
+/// The key algorithm of a self-signed identity. Trust is by pinning the exact certificate,
+/// so the algorithm is the holder's choice; the fingerprint a door enrolls is the SHA-256 of
+/// the certificate's DER whatever the key. `#[non_exhaustive]`: a post-quantum signature
+/// (ML-DSA) can join later without a break.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeyAlgorithm {
+    /// ECDSA over P-256 with SHA-256. The default: what [`generate`] has always written.
+    #[default]
+    EcdsaP256,
+    /// ECDSA over P-384 with SHA-384, the classical key the NSA's CNSA guidance asks for.
+    EcdsaP384,
+}
+
+impl KeyAlgorithm {
+    /// The spelling every face uses: `ecdsa-p256`, `ecdsa-p384`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyAlgorithm::EcdsaP256 => "ecdsa-p256",
+            KeyAlgorithm::EcdsaP384 => "ecdsa-p384",
+        }
+    }
+}
+
+impl std::fmt::Display for KeyAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for KeyAlgorithm {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "ecdsa-p256" => Ok(KeyAlgorithm::EcdsaP256),
+            "ecdsa-p384" => Ok(KeyAlgorithm::EcdsaP384),
+            other => Err(format!(
+                "unknown key algorithm {other:?}: the accepted values are `ecdsa-p256` and `ecdsa-p384`"
+            )),
+        }
+    }
+}
+
+/// Generate a fresh self-signed identity (ECDSA P-256). Trust is by pinning the exact
+/// certificate, so the subject name is cosmetic. See [`generate_with`] for another key.
 pub fn generate() -> Identity {
-    let certified = rcgen::generate_simple_self_signed(vec!["ikigai".to_string()])
+    generate_with(KeyAlgorithm::EcdsaP256)
+}
+
+/// Generate a fresh self-signed identity with `algorithm`. The subject alternative name,
+/// validity window and PEM forms are the same whatever the key.
+pub fn generate_with(algorithm: KeyAlgorithm) -> Identity {
+    let alg = match algorithm {
+        KeyAlgorithm::EcdsaP384 => &rcgen::PKCS_ECDSA_P384_SHA384,
+        _ => &rcgen::PKCS_ECDSA_P256_SHA256,
+    };
+    let key_pair = rcgen::KeyPair::generate_for(alg).expect("key generation");
+    let cert = rcgen::CertificateParams::new(vec!["ikigai".to_string()])
+        .and_then(|params| params.self_signed(&key_pair))
         .expect("self-signed certificate generation");
     Identity {
-        cert_pem: certified.cert.pem(),
-        key_pem: certified.key_pair.serialize_pem(),
+        cert_pem: cert.pem(),
+        key_pem: key_pair.serialize_pem(),
     }
 }
 

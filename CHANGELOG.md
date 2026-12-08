@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+**QUIC identities take a key algorithm** (ledger #4709). `ikigai cert generate --key-algorithm
+ecdsa-p256|ecdsa-p384` (and `cert add-client`, same flag) chooses the key; the default is
+`ecdsa-p256`, unchanged. Another value is refused before anything is written. New in
+`ikigai-quic`: `KeyAlgorithm` (`#[non_exhaustive]`) and `generate_with`; `generate()` still
+writes P-256. The README describes re-enrolling a client with an overlap (two fingerprints, one
+principal) and re-pinning a re-keyed door.
+
+**Upgrade:** nothing persisted changes shape and existing P-256 identities keep working. A P-384
+identity presented to a door or client from an OLDER release was not measured against a published
+release; use P-256 for any peer that has not been upgraded.
+
 **Layers HTTPS tokens expire, follow their certificate, and can be bound to it** (cli PR 777,
 ledger #4544). A token minted with `ikigai layers-token mint` now has a lifetime:
 `--lifetime <n>d|<n>h`, 90 days by default and 365 at most, and `mint` and `list` show when it

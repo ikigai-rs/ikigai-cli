@@ -109,6 +109,9 @@ example `urn:iki:foaf`'s HTML face, from the operator's `urn:file:foaf.xsl`).
   pipeline and duplicate-contract-read limitations are documented in
   [the terminal resolver audit](docs/audits/terminal-resolver-3417.md).
 
+- A `--key-algorithm` value other than `ecdsa-p256` or `ecdsa-p384` is refused by `ikigai cert
+  generate` and `cert add-client` with exit 1, before any file is written, in one plain
+  `ikigai:` line that names both accepted values. No color is added.
 - A refused `intakes.json` stops startup with exit 2 and a plain `ikigai:` sentence naming
   the file, the row's position and ID (when available), and the reason. No color is added.
 - A refused `[secret]` section in `config.toml` stops startup with exit 2: one `ikigai:` line
