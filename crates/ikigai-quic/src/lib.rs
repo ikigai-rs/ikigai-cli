@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::{select, Either};
 use ikigai_core::{
     Body, Capability, Clock, Error, Iri, Kernel, Representation, Request, SpaceEntry, SystemClock,
-    Tracer,
+    Tracer, PRINCIPAL_SCOPE_PREFIX,
 };
 use ikigai_resolve::{scoped_entries, CacheStatus, Resolver, RunContext, SpanCollector};
 use ikigai_wire::{
@@ -635,7 +635,7 @@ pub fn serve_bounded_on(
 /// [`serve_bounded_on`] over a kernel the caller SHARES with another door.
 ///
 /// ★ Two doors onto one kernel must be one kernel, not two kernels over the same state: a
-/// kernel's cache and its golden threads are its own, so a write through one would cut a thread
+/// kernel's cache and its threads are its own, so a write through one would cut a thread
 /// only the other's readers hang from, and a read through the second could answer from a cache
 /// the write never touched. A host serving a second face (an HTTPS front for participants who
 /// speak only HTTP) hands both doors this one `Arc`.
@@ -908,10 +908,10 @@ fn endpoint_config(identity: &Identity) -> quinn::EndpointConfig {
     hasher.update(b"ikigai-quic stateless-reset key v1\0");
     hasher.update(identity.key_pem.as_bytes());
     let material = hasher.finalize();
-    let mut config = quinn::EndpointConfig::new(Arc::new(ring::hmac::Key::new(
-        ring::hmac::HMAC_SHA256,
+    let mut config = quinn::EndpointConfig::new(Arc::new(ResetKey(aws_lc_rs::hmac::Key::new(
+        aws_lc_rs::hmac::HMAC_SHA256,
         &material,
-    )));
+    ))));
     // ★ The connection IDs too. quinn's default generator signs each ID under a RANDOM
     // per-process key and drops a packet whose ID does not validate, before it would reset
     // it: so a restarted server with the right reset key still never sent a reset (found by
@@ -1461,7 +1461,31 @@ pub fn connect_with(
         tracer: Mutex::new(None),
         describe_timeout: Some(DEFAULT_DESCRIBE_TIMEOUT),
         call_timeout: Some(idle),
+        shed_principal: false,
     })
+}
+
+/// What a mount that SHEDS the principal sends instead of `carried` (ledger #4554): the
+/// carried capability attenuated to its own grants without the principal scope
+/// (`urn:cap:principal:…`), so the frame names no caller. Root carries no principal and is
+/// sent as root; every other grant and every exclusion survives the attenuation unchanged.
+///
+/// ★ Only for a remote whose ceiling is SCOPED. There `Capability::clamp` drops the carried
+/// principal and keeps the ceiling's, so the name was disclosure only and the clamped
+/// capability is the same either way. Under a ROOT ceiling the clamp returns the carried
+/// capability principal included: the name IS the attribution, and shedding it makes the
+/// request anonymous (ledger #879). The sender cannot read the remote's ceiling, so this is
+/// the operator's choice, per mount, and off by default.
+pub fn shed_principal(carried: &Capability) -> Capability {
+    match carried.scopes() {
+        None => carried.clone(),
+        Some(scopes) => carried.attenuate(
+            scopes
+                .iter()
+                .filter(|scope| !scope.starts_with(PRINCIPAL_SCOPE_PREFIX))
+                .cloned(),
+        ),
+    }
 }
 
 /// Drive `future` to completion on `runtime` and hand its value back to this
@@ -1564,6 +1588,9 @@ pub struct QuicResolver {
     /// The deadline every OTHER call runs under, start to finish (see
     /// [`with_call_timeout`](Self::with_call_timeout)); `None` leaves it unbounded.
     call_timeout: Option<std::time::Duration>,
+    /// Send every carried capability without its principal ([`shed_principal`]); see
+    /// [`with_principal_shed`](Self::with_principal_shed). Off unless a mount asks.
+    shed_principal: bool,
 }
 
 /// Everything a round trip touches, shared with the spawned task.
@@ -1858,6 +1885,39 @@ impl QuicResolver {
         self.call_timeout
     }
 
+    /// Shed the carried principal on every call (builder, ledger #4554): a resolution sends
+    /// [`shed_principal`] of the caller's capability, so the remote never reads who the
+    /// upstream caller is. Off by default ([`connect_with`]), which sends the carried
+    /// capability as it always has.
+    ///
+    /// ⚠ For a remote that applies a SCOPED ceiling only. There the clamp keeps the
+    /// ceiling's principal and drops the carried one, so the answer is unchanged. A remote
+    /// under a ROOT ceiling attributes the request to the carried principal, and with it
+    /// shed the request is anonymous there (no principal at all, ledger #879).
+    pub fn with_principal_shed(mut self, shed: bool) -> Self {
+        self.shed_principal = shed;
+        self
+    }
+
+    /// Whether this resolver sheds the carried principal
+    /// ([`with_principal_shed`](Self::with_principal_shed)).
+    pub fn sheds_principal(&self) -> bool {
+        self.shed_principal
+    }
+
+    /// The capability a call actually carries: `capability`, or its [`shed_principal`]
+    /// when this resolver sheds.
+    pub(crate) fn carried<'c>(
+        &self,
+        capability: &'c Capability,
+    ) -> std::borrow::Cow<'c, Capability> {
+        if self.shed_principal {
+            std::borrow::Cow::Owned(shed_principal(capability))
+        } else {
+            std::borrow::Cow::Borrowed(capability)
+        }
+    }
+
     /// [`Resolver::issue_as`], under `deadline` for THIS call instead of the resolver's
     /// standing one ([`with_call_timeout`](Self::with_call_timeout), or the describe deadline
     /// for a `Meta` request). What a host with its own idea of how long one call may take
@@ -2014,8 +2074,8 @@ impl QuicResolver {
         // `IssueAs`/`IssueTraced` it has always served. (A redial mid-call that lands on a
         // server of another version is the one case this read-before-encode misses; the
         // next call reads the new version.)
-        let call =
-            Call::issue_in_run(request, capability, trace, run).for_peer(self.wire.version());
+        let carried = self.carried(capability);
+        let call = Call::issue_in_run(request, &carried, trace, run).for_peer(self.wire.version());
         (call, tracer)
     }
 
@@ -2418,8 +2478,28 @@ fn client_config_offering(
     idle: std::time::Duration,
     alpns: Vec<Vec<u8>>,
 ) -> io::Result<quinn::ClientConfig> {
+    let tls = client_tls(provider(), identity, trusted_server_cert_pem, alpns)?;
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(other)?;
+    // The idle timeout and keep-alive are OURS to set: quinn's ~30s default idle killed
+    // long-silent work (a 70B generating) mid-request, and it pings nothing. The client pings
+    // and keeps a short liveness bound; the silence of a long call is the call deadline's to
+    // bound. See [`client_transport`].
+    let mut config = quinn::ClientConfig::new(Arc::new(quic));
+    config.transport_config(Arc::new(client_transport(idle)?));
+    Ok(config)
+}
+
+/// The TLS half of [`client_config_offering`] over `provider`: TLS 1.3 only, the server
+/// certificate pinned, this side's identity presented. A test hands it a provider that
+/// offers fewer key-exchange groups (an older or classical-only client).
+fn client_tls(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    identity: &Identity,
+    trusted_server_cert_pem: &str,
+    alpns: Vec<Vec<u8>>,
+) -> io::Result<rustls::ClientConfig> {
     let verifier = Arc::new(PinnedPeer::new(load_cert(trusted_server_cert_pem)?));
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(other)?
         .dangerous()
@@ -2430,14 +2510,7 @@ fn client_config_offering(
         )
         .map_err(other)?;
     tls.alpn_protocols = alpns;
-    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(other)?;
-    // The idle timeout and keep-alive are OURS to set: quinn's ~30s default idle killed
-    // long-silent work (a 70B generating) mid-request, and it pings nothing. The client pings
-    // and keeps a short liveness bound; the silence of a long call is the call deadline's to
-    // bound. See [`client_transport`].
-    let mut config = quinn::ClientConfig::new(Arc::new(quic));
-    config.transport_config(Arc::new(client_transport(idle)?));
-    Ok(config)
+    Ok(tls)
 }
 
 /// The TLS configuration for an HTTPS face that presents the SAME server identity as this
@@ -2623,8 +2696,43 @@ pub fn pinned_https_client_tls_presenting(
     Ok(tls)
 }
 
+/// The one crypto provider every config in this crate is built over: aws-lc-rs, with the
+/// key-exchange groups in the order a door offers and prefers them (ledger #2014). The
+/// X25519MLKEM768 hybrid comes first, so two peers on this release agree a post-quantum
+/// shared secret and a recorded session is not open to harvest-now-decrypt-later; classical
+/// X25519 follows, so a peer without ML-KEM (an older release, or a client library on
+/// another stack) still connects. The list is spelled out rather than taken from rustls's
+/// default, whose order depends on a cargo feature another crate could change.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ],
+        ..default_provider()
+    })
+}
+
+/// The stateless-reset key: HMAC-SHA256 under aws-lc-rs. quinn implements its `HmacKey` for
+/// ring's key OR aws-lc-rs's, chosen by which of its features a build enables, so this crate
+/// implements it itself and does not depend on that choice.
+struct ResetKey(aws_lc_rs::hmac::Key);
+
+impl quinn::crypto::HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], out: &mut [u8]) {
+        out.copy_from_slice(aws_lc_rs::hmac::sign(&self.0, data).as_ref());
+    }
+
+    fn signature_len(&self) -> usize {
+        aws_lc_rs::hmac::HMAC_SHA256.digest_algorithm().output_len()
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
+        aws_lc_rs::hmac::verify(&self.0, data, signature).map_err(|_| quinn::crypto::CryptoError)
+    }
 }
 
 /// A verifier that accepts exactly one pinned peer certificate (used as both the
@@ -2671,7 +2779,7 @@ impl PinnedPeer {
     fn pinning(pinned: Pins) -> Self {
         PinnedPeer {
             pinned,
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: provider().signature_verification_algorithms,
         }
     }
 
@@ -3540,6 +3648,12 @@ mod tests {
     /// answer each request in `calls` with what the endpoint saw. `traced` installs a
     /// tracer first, so a capability-carrying call goes out as `Call::IssueTraced`.
     fn whoami_over(minter: Minter, calls: Vec<WhoamiCall>) -> Vec<String> {
+        whoami_over_shedding(minter, false, calls)
+    }
+
+    /// [`whoami_over`] through a client that sheds the carried principal when `shed` is set
+    /// ([`QuicResolver::with_principal_shed`], ledger #4554).
+    fn whoami_over_shedding(minter: Minter, shed: bool, calls: Vec<WhoamiCall>) -> Vec<String> {
         use ikigai_resolve::Resolver;
         let server_id = generate();
         let client_id = generate();
@@ -3573,7 +3687,9 @@ mod tests {
                 }
             });
         });
-        let client = connect(server_addr, &client_id, &server_id.cert_pem).unwrap();
+        let client = connect(server_addr, &client_id, &server_id.cert_pem)
+            .unwrap()
+            .with_principal_shed(shed);
         let answers = calls
             .into_iter()
             .map(|call| {
@@ -3712,6 +3828,138 @@ mod tests {
             named[0].contains(" cap=urn:example:client:") && !named[0].contains("mallory"),
             "{named:?}"
         );
+    }
+
+    /// The capability an upstream caller carries across a mount: a grant, an exclusion and
+    /// the caller's own principal.
+    fn alice_carried() -> Capability {
+        Capability::scoped([
+            "urn:cap:demo:other".to_string(),
+            "urn:cap:demo:-/secret".to_string(),
+            "urn:cap:principal:urn:example:alice".to_string(),
+        ])
+    }
+
+    /// ledger #4554: with shedding on, the serialized `IssueAs` frame names no principal,
+    /// on every call shape a resolution can go as, while every grant and exclusion still
+    /// crosses. Off (the default), the frame names the carried principal, as it always has.
+    #[test]
+    fn a_shedding_mount_sends_a_frame_that_names_no_principal() {
+        let carried = alice_carried();
+        let shed = shed_principal(&carried);
+        assert_eq!(shed.principal(), None);
+        assert_eq!(
+            shed,
+            carried.attenuate(["urn:cap:demo:other", "urn:cap:demo:-/secret"]),
+            "the grants and the exclusion survive"
+        );
+        assert_eq!(shed_principal(&Capability::root()), Capability::root());
+        let request = || Request::new(Verb::Source, Iri::parse("urn:test:whoami").unwrap());
+        let trace = || TraceContext {
+            trace_id: 1,
+            parent_span: None,
+        };
+        let run = RunContext {
+            retries: Some(1),
+            ..RunContext::default()
+        };
+        for (shape, sent) in [
+            ("IssueAs", Call::IssueAs(request(), shed.clone())),
+            (
+                "IssueTraced",
+                Call::IssueTraced(request(), shed.clone(), trace()),
+            ),
+            (
+                "IssueWith",
+                Call::issue_in_run(request(), &shed, None, &run),
+            ),
+        ] {
+            let frame = String::from_utf8_lossy(&encode(&sent).unwrap()).into_owned();
+            assert!(!frame.contains("urn:cap:principal:"), "{shape}: {frame}");
+            assert!(!frame.contains("urn:example:alice"), "{shape}: {frame}");
+            assert!(frame.contains("urn:cap:demo:other"), "{shape}: {frame}");
+        }
+        // The control: unshed, the frame carries the caller's name to the remote.
+        let unshed = encode(&Call::IssueAs(request(), carried)).unwrap();
+        assert!(String::from_utf8_lossy(&unshed).contains("urn:cap:principal:urn:example:alice"));
+    }
+
+    /// ledger #4554: at a remote whose ceiling is SCOPED, the clamped capability is the
+    /// same whether the principal was shed or not: the clamp keeps the ceiling's principal
+    /// either way. Checked on the clamp itself and end to end through the accept loop.
+    #[test]
+    fn a_scoped_ceiling_clamps_a_shed_capability_to_the_unshed_result() {
+        let carried = alice_carried();
+        for ceiling in [
+            Capability::scoped([
+                "urn:cap:demo:detail".to_string(),
+                "urn:cap:demo:other".to_string(),
+                "urn:cap:principal:urn:example:client:door".to_string(),
+            ]),
+            Capability::scoped(["urn:cap:demo:other".to_string()]),
+            Capability::scoped([
+                "urn:cap:demo:other".to_string(),
+                "urn:cap:principal:urn:example:alice".to_string(),
+            ]),
+        ] {
+            assert_eq!(
+                ceiling.clamp(&shed_principal(&carried)),
+                ceiling.clamp(&carried),
+                "under {ceiling:?}"
+            );
+        }
+        let calls = || {
+            vec![
+                whoami(Verb::Source, Some(alice_carried())),
+                whoami(Verb::Sink, Some(alice_carried())),
+                WhoamiCall {
+                    traced: true,
+                    ..whoami(Verb::Source, Some(alice_carried()))
+                },
+            ]
+        };
+        let unshed = whoami_over_shedding(naming_minter(), false, calls());
+        let shed = whoami_over_shedding(naming_minter(), true, calls());
+        // Separate connections, separate client certificates: the session principal differs
+        // by fingerprint, so compare with it normalized.
+        let normalize = |answers: Vec<String>| {
+            answers
+                .into_iter()
+                .map(|answer| {
+                    let principal = answer.split(' ').next().unwrap().to_string();
+                    assert!(!answer.contains("alice"), "{answer}");
+                    answer.replace(&principal, "SESSION")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(normalize(shed), normalize(unshed));
+    }
+
+    /// ledger #4554: at a remote whose ceiling is ROOT, the default (no shedding) still
+    /// attributes the request to the carried principal, which is why the setting is off by
+    /// default. Shed there, the request names nobody: the documented cost.
+    #[test]
+    fn a_root_ceiling_attributes_the_carried_principal_unless_shed() {
+        let rooted = || -> Minter {
+            Arc::new(|peer: &PeerIdentity| {
+                Some(Session {
+                    capability: Capability::root(),
+                    file_segment: peer.segment_id.clone(),
+                    principal: None,
+                })
+            })
+        };
+        let unshed = whoami_over(rooted(), vec![whoami(Verb::Sink, Some(alice_carried()))]);
+        assert!(
+            unshed[0].ends_with(" cap=urn:example:alice"),
+            "the default attributes the write to the carried principal: {unshed:?}"
+        );
+        let shed = whoami_over_shedding(
+            rooted(),
+            true,
+            vec![whoami(Verb::Sink, Some(alice_carried()))],
+        );
+        assert!(shed[0].ends_with(" cap=-"), "{shed:?}");
     }
 
     /// A client cannot name a principal: one it sends is replaced by the minter's, under
@@ -5786,5 +6034,271 @@ mod async_mount {
             futures::executor::block_on(client.issue_as_async(slow, &Capability::root()))
                 .expect("the async issue resolves");
         assert_eq!(representation.bytes, b"done");
+    }
+}
+
+/// Post-quantum key exchange (ledger #2014). Every door, the QUIC transport's and the HTTPS
+/// face's, offers the X25519MLKEM768 hybrid first, so a recorded session is not open to
+/// harvest-now-decrypt-later, and still accepts a client that offers classical X25519 only
+/// (an older release, or a client library without ML-KEM). quinn does not expose the
+/// negotiated group, so each handshake here runs the door's OWN rustls config through
+/// rustls's QUIC (or TLS) connection in memory and reads the group off the connection;
+/// `a_client_restricted_to_x25519_still_dials_the_door` then dials a real door over UDP.
+#[cfg(test)]
+mod post_quantum {
+    use super::*;
+    use rustls::crypto::aws_lc_rs::kx_group;
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::NamedGroup;
+    use std::time::Duration;
+
+    /// The door's provider with only `groups`: a client that offers just those.
+    fn offering(groups: &[&'static dyn SupportedKxGroup]) -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..(*provider()).clone()
+        })
+    }
+
+    /// A QUIC client config like the door's own client, over `provider`.
+    fn quic_client_tls(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        client: &Identity,
+        server: &Identity,
+    ) -> rustls::ClientConfig {
+        client_tls(provider, client, &server.cert_pem, alpn_protocols()).unwrap()
+    }
+
+    /// Run a QUIC handshake between `client` and the door's server config for `server`, in
+    /// memory, and return the group the SERVER negotiated (and that the client agrees).
+    fn quic_handshake(
+        client_tls: rustls::ClientConfig,
+        client: &Identity,
+        server: &Identity,
+    ) -> NamedGroup {
+        use rustls::quic::{ClientConnection, ServerConnection, Version};
+        let server_tls = server_tls(
+            server,
+            Pins::Fixed(vec![load_cert(&client.cert_pem).unwrap()]),
+            alpn_protocols(),
+        )
+        .unwrap();
+        let mut client_side = ClientConnection::new(
+            Arc::new(client_tls),
+            Version::V1,
+            rustls::pki_types::ServerName::try_from("ikigai").unwrap(),
+            b"client-params".to_vec(),
+        )
+        .unwrap();
+        let mut server_side =
+            ServerConnection::new(Arc::new(server_tls), Version::V1, b"server-params".to_vec())
+                .unwrap();
+        for _ in 0..16 {
+            let mut flight = Vec::new();
+            client_side.write_hs(&mut flight);
+            if !flight.is_empty() {
+                server_side.read_hs(&flight).unwrap();
+            }
+            let mut flight = Vec::new();
+            server_side.write_hs(&mut flight);
+            if !flight.is_empty() {
+                client_side.read_hs(&flight).unwrap();
+            }
+            if !client_side.is_handshaking() && !server_side.is_handshaking() {
+                break;
+            }
+        }
+        assert!(
+            !server_side.is_handshaking(),
+            "the QUIC handshake completes"
+        );
+        let group = server_side.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(
+            client_side.negotiated_key_exchange_group().unwrap().name(),
+            group
+        );
+        group
+    }
+
+    /// Run a TLS handshake between `client` and [`https_server_tls`] for `server`, in memory.
+    /// Returns the negotiated group and protocol version.
+    fn https_handshake(
+        client: rustls::ClientConfig,
+        server: &Identity,
+    ) -> (NamedGroup, rustls::ProtocolVersion) {
+        let mut client_side = rustls::ClientConnection::new(
+            Arc::new(client),
+            rustls::pki_types::ServerName::try_from("ikigai").unwrap(),
+        )
+        .unwrap();
+        let mut server_side =
+            rustls::ServerConnection::new(Arc::new(https_server_tls(server).unwrap())).unwrap();
+        for _ in 0..16 {
+            let mut wire = Vec::new();
+            while client_side.wants_write() {
+                client_side.write_tls(&mut wire).unwrap();
+            }
+            if !wire.is_empty() {
+                server_side.read_tls(&mut wire.as_slice()).unwrap();
+                server_side.process_new_packets().unwrap();
+            }
+            let mut wire = Vec::new();
+            while server_side.wants_write() {
+                server_side.write_tls(&mut wire).unwrap();
+            }
+            if !wire.is_empty() {
+                client_side.read_tls(&mut wire.as_slice()).unwrap();
+                client_side.process_new_packets().unwrap();
+            }
+            if !client_side.is_handshaking() && !server_side.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!server_side.is_handshaking(), "the TLS handshake completes");
+        let group = server_side.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(
+            client_side.negotiated_key_exchange_group().unwrap().name(),
+            group
+        );
+        (group, server_side.protocol_version().unwrap())
+    }
+
+    /// A pinned HTTPS client over `provider`, offering only `versions`.
+    fn https_client(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        server: &Identity,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> rustls::ClientConfig {
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedPeer::new(
+                load_cert(&server.cert_pem).unwrap(),
+            )))
+            .with_no_client_auth()
+    }
+
+    /// The stateless-reset key is still HMAC-SHA256 (RFC 4231 test case 2), the function
+    /// ring computed: a restarted server on this release resets an older one's connections.
+    #[test]
+    fn the_reset_key_is_hmac_sha256() {
+        use quinn::crypto::HmacKey;
+        let key = ResetKey(aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
+            b"Jefe",
+        ));
+        let mut out = [0u8; 32];
+        key.sign(b"what do ya want for nothing?", &mut out);
+        let hex: String = out.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(key.signature_len(), 32);
+        assert!(key.verify(b"what do ya want for nothing?", &out).is_ok());
+        assert!(key.verify(b"something else", &out).is_err());
+    }
+
+    #[test]
+    fn the_door_offers_the_hybrid_group_first() {
+        let names: Vec<NamedGroup> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names.first(), Some(&NamedGroup::X25519MLKEM768));
+        assert!(
+            names.contains(&NamedGroup::X25519),
+            "classical X25519 stays offered"
+        );
+    }
+
+    #[test]
+    fn a_hybrid_capable_client_negotiates_x25519mlkem768_with_the_quic_door() {
+        let (client, server) = (generate(), generate());
+        // The door's own client config: what `QuicResolver` dials with.
+        let tls = quic_client_tls(provider(), &client, &server);
+        assert_eq!(
+            quic_handshake(tls, &client, &server),
+            NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn a_client_restricted_to_x25519_still_connects_to_the_quic_door() {
+        let (client, server) = (generate(), generate());
+        let tls = quic_client_tls(offering(&[kx_group::X25519]), &client, &server);
+        assert_eq!(quic_handshake(tls, &client, &server), NamedGroup::X25519);
+    }
+
+    /// The restricted client over a real UDP door: the handshake completes and the door
+    /// answers on a stream, so an older peer (classical X25519 only) still connects.
+    #[test]
+    fn a_client_restricted_to_x25519_still_dials_the_door() {
+        let (client, server) = (generate(), generate());
+        let config = server_config(
+            &server,
+            std::slice::from_ref(&client.cert_pem),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let tls = quic_client_tls(offering(&[kx_group::X25519]), &client, &server);
+        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let rt = Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let server_endpoint =
+            quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_endpoint.local_addr().unwrap();
+        let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+        let got = rt.block_on(async {
+            let connecting = client_endpoint.connect(addr, "ikigai").unwrap();
+            let incoming = server_endpoint.accept().await.unwrap();
+            let served = tokio::spawn(async move {
+                let served = incoming.await.unwrap();
+                let mut stream = served.open_uni().await.unwrap();
+                stream.write_all(b"!").await.unwrap();
+                stream.finish().unwrap();
+                served
+            });
+            let connection = connecting.await.expect("the restricted client connects");
+            assert!(
+                negotiated_version(&connection).is_some(),
+                "a wire version is agreed"
+            );
+            let mut stream = connection.accept_uni().await.unwrap();
+            let got = stream.read_to_end(1).await.unwrap();
+            let _served = served.await.unwrap();
+            connection.close(0u32.into(), b"done");
+            got
+        });
+        assert_eq!(got, b"!");
+    }
+
+    #[test]
+    fn a_hybrid_capable_client_negotiates_x25519mlkem768_with_the_https_face() {
+        let server = generate();
+        let client = pinned_https_client_tls(&server.cert_pem).unwrap();
+        let (group, version) = https_handshake(client, &server);
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+    }
+
+    #[test]
+    fn a_client_restricted_to_x25519_still_connects_to_the_https_face() {
+        let server = generate();
+        let tls13 = https_client(
+            offering(&[kx_group::X25519]),
+            &server,
+            &[&rustls::version::TLS13],
+        );
+        assert_eq!(https_handshake(tls13, &server).0, NamedGroup::X25519);
+        // TLS 1.2 has no hybrid group: a 1.2-only X25519 client still connects classically.
+        let tls12 = https_client(
+            offering(&[kx_group::X25519]),
+            &server,
+            &[&rustls::version::TLS12],
+        );
+        assert_eq!(
+            https_handshake(tls12, &server),
+            (NamedGroup::X25519, rustls::ProtocolVersion::TLSv1_2)
+        );
     }
 }

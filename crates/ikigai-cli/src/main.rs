@@ -144,6 +144,12 @@ usage:
                                Without it, a peer that does not answer stops the start.
                                A served host's mount flags go after the word `serve`, before
                                or after its target; `ikigai --mount … serve <s>` is refused
+  ikigai … --mount <p>=quic://<h:p> --shed-principal
+                               send that QUIC mount's peer the caller's capability WITHOUT its
+                               principal (off by default; also a `mount` line token). Only for
+                               a peer with a SCOPED ceiling, where the answer is unchanged; at
+                               a ROOT-ceiling peer every request then names nobody. Refused on
+                               a Unix-socket mount, which applies no ceiling
   ikigai serve … --code-signer <k>  accept SIGNED programs (urn:lisp:run) vouched for by key
                                resource <k> (repeatable; --code-signers-dir sets where
                                urn:codekey:{file} reads from). Without it the door is unbound.
@@ -690,6 +696,42 @@ struct Mount {
     /// while the process starts and a peer that does not answer stops the start, except under
     /// `--daemon`, which keeps it with a warning ([`resolve_daemon_mount`], ledger #3847).
     pending: bool,
+    /// `--shed-principal` after a mount flag, or `--shed-principal` on a `mount` line
+    /// (ledger #4554): send the carried capability WITHOUT the caller's principal
+    /// (`ikigai_quic::shed_principal`). Off by default. QUIC only: an IPC mount that asks is
+    /// refused ([`refuse_shed_on_ipc`]).
+    shed_principal: bool,
+}
+
+/// The option, on the command line and on a `mount` line alike, that sheds the carried
+/// principal toward the mount's peer.
+const SHED_PRINCIPAL: &str = "--shed-principal";
+
+/// Refuse [`SHED_PRINCIPAL`] on a mount whose target is not a QUIC peer (a `quic://` URL or
+/// a `peer:<name>`), with the reason: an IPC peer applies no ceiling, so the principal it is
+/// sent is the attribution, never only disclosure.
+fn refuse_shed_on_ipc(what: &str, target: &str) -> Result<(), String> {
+    if is_quic(target) || target.starts_with("peer:") {
+        return Ok(());
+    }
+    Err(format!(
+        "{what}: {SHED_PRINCIPAL} applies only to a QUIC mount, and `{target}` is a Unix socket \
+         (IPC). An IPC peer does not clamp the carried capability to a ceiling; it resolves \
+         under that capability as sent, so shedding the principal would make every request \
+         through this mount anonymous instead of only withholding the caller's name."
+    ))
+}
+
+/// `--shed-principal`, which belongs to the mount it FOLLOWS, as `--pending` does.
+fn mark_shed_principal(flags: &mut [Mount]) -> Result<(), String> {
+    let Some(mount) = flags.last_mut() else {
+        return Err(format!(
+            "{SHED_PRINCIPAL} must follow the --mount, --override or --prefer it applies to"
+        ));
+    };
+    refuse_shed_on_ipc(mount_flag(mount.kind), &mount.target)?;
+    mount.shed_principal = true;
+    Ok(())
 }
 
 /// `--pending`, which belongs to the mount it FOLLOWS, as a cert flag does.
@@ -1696,6 +1738,10 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                 mark_pending(&mut mounts.flags)?;
                 continue;
             }
+            if arg == SHED_PRINCIPAL {
+                mark_shed_principal(&mut mounts.flags)?;
+                continue;
+            }
             if let Some(kind) = match arg.as_str() {
                 "--mount" => Some(MountKind::Alias),
                 "--override" => Some(MountKind::Override),
@@ -1714,6 +1760,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                     certs: certs.clone(),
                     kind,
                     pending: false,
+                    shed_principal: false,
                 });
                 continue;
             }
@@ -1897,6 +1944,10 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                 }
                 continue;
             }
+            if arg == SHED_PRINCIPAL {
+                mark_shed_principal(&mut mounts.flags)?;
+                continue;
+            }
             if let Some(kind) = match arg.as_str() {
                 "--mount" => Some(MountKind::Alias),
                 "--override" => Some(MountKind::Override),
@@ -1913,6 +1964,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                     certs: certs.clone(),
                     kind,
                     pending: false,
+                    shed_principal: false,
                 });
                 continue;
             }
@@ -2028,6 +2080,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                     certs: repl.certs.clone(),
                     kind: MountKind::Alias,
                     pending: false,
+                    shed_principal: false,
                 });
             }
             "--override" => {
@@ -2047,6 +2100,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                     certs: repl.certs.clone(),
                     kind: MountKind::Override,
                     pending: false,
+                    shed_principal: false,
                 });
             }
             "--no-config-mounts" => {
@@ -2054,6 +2108,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                 // not read the config home's `mount` lines.
                 repl.mounts.declined = true;
             }
+            SHED_PRINCIPAL => mark_shed_principal(&mut repl.mounts.flags)?,
             "--react" => {
                 repl.react = true;
             }
@@ -2096,6 +2151,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                     certs: repl.certs.clone(),
                     kind: MountKind::Prefer,
                     pending: false,
+                    shed_principal: false,
                 });
             }
             "-c" | "--command" => {
@@ -3317,8 +3373,26 @@ fn mounts_from_config_lines(
             };
             let target = expand(target)?;
             let mut certs = Certs::default();
-            if let Some(dir) = parts.next() {
-                certs.cert_dir = Some(expand(dir)?);
+            // After `<prefix>=<target>`: the certificate directory, as before, and
+            // `--shed-principal` (ledger #4554) before or after it. Any OTHER token beginning
+            // `--` is refused rather than read as a directory, so a misspelled option is not
+            // silently a mount that still sends the caller's name; a line written before the
+            // option existed has no such token and parses as it always did.
+            let mut shed_principal = false;
+            for token in parts {
+                if token == SHED_PRINCIPAL {
+                    shed_principal = true;
+                } else if token.starts_with("--") {
+                    return Err(format!(
+                        "mount `{line}`: unknown option `{token}` (the one option is \
+                         `{SHED_PRINCIPAL}`)"
+                    ));
+                } else if certs.cert_dir.is_none() {
+                    certs.cert_dir = Some(expand(token)?);
+                }
+            }
+            if shed_principal {
+                refuse_shed_on_ipc(&format!("mount `{line}`"), &target)?;
             }
             Ok(Mount {
                 prefix: prefix.to_string(),
@@ -3326,6 +3400,7 @@ fn mounts_from_config_lines(
                 certs,
                 kind,
                 pending: false,
+                shed_principal,
             })
         })
         .collect()
@@ -3373,6 +3448,7 @@ fn resolve_mount_classified(mount: Mount) -> Result<Vec<ikigai_embedded::MountSp
         certs,
         kind,
         pending,
+        shed_principal,
     } = mount;
     let prefixes = mount_prefixes(&prefix)?;
     let lazy = pending || kind == MountKind::Prefer;
@@ -3382,11 +3458,18 @@ fn resolve_mount_classified(mount: Mount) -> Result<Vec<ikigai_embedded::MountSp
             certs,
             kind,
             alias_hello: alias_hello(kind, &prefixes),
+            shed_principal,
             inner: std::sync::Mutex::new(None),
             entries_failed: std::sync::Mutex::new(None),
         })
     } else {
-        dial_mount(&target, &certs, kind, alias_hello(kind, &prefixes))?
+        dial_mount(
+            &target,
+            &certs,
+            kind,
+            alias_hello(kind, &prefixes),
+            shed_principal,
+        )?
     };
     Ok(prefixes
         .into_iter()
@@ -3561,6 +3644,8 @@ struct LazyResolver {
     kind: MountKind,
     /// The hello this mount's connection says, [`alias_hello`]'s answer for its prefixes.
     alias_hello: bool,
+    /// [`Mount::shed_principal`], applied when the peer is dialed.
+    shed_principal: bool,
     inner: std::sync::Mutex<Option<std::sync::Arc<dyn ikigai_resolve::Resolver>>>,
     /// When the last `entries()` dial FAILED — the negative cache that keeps an
     /// enumeration-happy session from paying the connect bound on every `list`
@@ -3581,8 +3666,14 @@ impl LazyResolver {
         if let Some(resolver) = self.inner.lock().unwrap().clone() {
             return Ok(resolver);
         }
-        let resolver = connect_mount(&self.target, &self.certs, self.kind, self.alias_hello)
-            .map_err(|e| ikigai_core::Error::Unavailable(format!("{}: {e}", self.target)))?;
+        let resolver = connect_mount(
+            &self.target,
+            &self.certs,
+            self.kind,
+            self.alias_hello,
+            self.shed_principal,
+        )
+        .map_err(|e| ikigai_core::Error::Unavailable(format!("{}: {e}", self.target)))?;
         *self.inner.lock().unwrap() = Some(std::sync::Arc::clone(&resolver));
         Ok(resolver)
     }
@@ -3708,8 +3799,9 @@ fn connect_mount(
     certs: &Certs,
     kind: MountKind,
     alias_hello: bool,
+    shed_principal: bool,
 ) -> Result<std::sync::Arc<dyn ikigai_resolve::Resolver>, String> {
-    dial_mount(target, certs, kind, alias_hello).map_err(|e| e.message)
+    dial_mount(target, certs, kind, alias_hello, shed_principal).map_err(|e| e.message)
 }
 
 /// [`connect_mount`], keeping whether the failure was the peer not answering ([`DialError`]).
@@ -3719,6 +3811,7 @@ fn dial_mount(
     certs: &Certs,
     kind: MountKind,
     alias_hello: bool,
+    shed_principal: bool,
 ) -> Result<std::sync::Arc<dyn ikigai_resolve::Resolver>, DialError> {
     // The connect error names the flag the operator actually wrote: a down
     // prefer-mount peer surfacing at first use as `--mount: connect …` sent the
@@ -3728,11 +3821,16 @@ fn dial_mount(
     // (bug's `ipconfig getifaddr en0` came back empty during the mail work, because it was
     // on another interface); a name does not.
     if let Some(name) = target.strip_prefix("peer:") {
-        return connect_mount_peer(name, certs, flag);
+        return connect_mount_peer(name, certs, flag, shed_principal);
     }
     if is_quic(target) {
-        connect_mount_quic(target, certs, flag)
+        connect_mount_quic(target, certs, flag, shed_principal)
     } else {
+        // Refused where the mount was parsed; checked again here so no other path to a
+        // dial can send an IPC peer a shed capability.
+        if shed_principal {
+            refuse_shed_on_ipc(flag, target).map_err(DialError::from)?;
+        }
         connect_mount_ipc(target, alias_hello, flag)
     }
 }
@@ -3819,12 +3917,20 @@ fn connect_mount_peer(
     name: &str,
     certs: &Certs,
     flag: &'static str,
+    shed_principal: bool,
 ) -> Result<std::sync::Arc<dyn ikigai_resolve::Resolver>, DialError> {
     let certs = peer_certs(name, certs)?;
     let identity = quic::client_identity(&certs)?;
     let trusted = quic::trusted_server_cert(&certs)?;
     let addr = discover_peer(name).map_err(DialError::unreachable)?;
-    dial_mount_quic(addr, &format!("quic://{addr}"), &identity, &trusted, flag)
+    dial_mount_quic(
+        addr,
+        &format!("quic://{addr}"),
+        &identity,
+        &trusted,
+        flag,
+        shed_principal,
+    )
 }
 
 /// The conventional per-peer certificate directory: `<config home>/quic-<name>/`.
@@ -3857,6 +3963,7 @@ fn connect_mount_peer(
     name: &str,
     _certs: &Certs,
     _flag: &'static str,
+    _shed_principal: bool,
 ) -> Result<std::sync::Arc<dyn ikigai_resolve::Resolver>, DialError> {
     Err(format!("peer:{name}: mounting a discovered peer needs the `quic` feature").into())
 }
@@ -3994,6 +4101,7 @@ fn connect_mount_quic(
     target: &str,
     certs: &Certs,
     flag: &'static str,
+    shed_principal: bool,
 ) -> Result<std::sync::Arc<dyn ikigai_resolve::Resolver>, DialError> {
     // Read the certificates before resolving the host: neither needs the peer, and a host
     // name that does not resolve may be a peer that is away (a `.local` name is answered by
@@ -4008,7 +4116,7 @@ fn connect_mount_quic(
         message: format!("{flag}: connect {target}: {e}"),
         unreachable: well_formed,
     })?;
-    dial_mount_quic(addr, target, &identity, &trusted, flag)
+    dial_mount_quic(addr, target, &identity, &trusted, flag, shed_principal)
 }
 
 /// The network half of [`connect_mount_quic`]: the dial and the door's admission check.
@@ -4022,10 +4130,12 @@ fn dial_mount_quic(
     identity: &ikigai_quic::Identity,
     trusted: &str,
     flag: &'static str,
+    shed_principal: bool,
 ) -> Result<std::sync::Arc<dyn ikigai_resolve::Resolver>, DialError> {
     let mut resolver = ikigai_quic::connect_with(addr, identity, trusted, quic_idle_timeout())
         .map_err(|e| DialError::from_io(format!("{flag}: connect {target}: {e}"), e.kind()))?
-        .with_describe_timeout(describe_timeout(ikigai_quic::DEFAULT_DESCRIBE_TIMEOUT));
+        .with_describe_timeout(describe_timeout(ikigai_quic::DEFAULT_DESCRIBE_TIMEOUT))
+        .with_principal_shed(shed_principal);
     if let Some(bound) = call_timeout() {
         resolver = resolver.with_call_timeout(bound);
     }
@@ -4046,6 +4156,7 @@ fn connect_mount_quic(
     _target: &str,
     _certs: &Certs,
     flag: &'static str,
+    _shed_principal: bool,
 ) -> Result<std::sync::Arc<dyn ikigai_resolve::Resolver>, DialError> {
     Err(format!("{flag} of a quic:// target needs the `quic` feature").into())
 }
@@ -6462,6 +6573,7 @@ mod mount_posture_tests {
             certs: Certs::default(),
             kind,
             pending: false,
+            shed_principal: false,
         }
     }
 
@@ -6704,6 +6816,7 @@ mod mount_posture_tests {
             certs: Certs::default(),
             kind: MountKind::Prefer,
             pending: false,
+            shed_principal: false,
         }
     }
 
@@ -7221,6 +7334,7 @@ mod mount_cert_tests {
             certs: Certs::default(),
             kind: MountKind::Prefer,
             pending: false,
+            shed_principal: false,
         };
         let spec = resolve_one_mount(mount).expect("prefer resolves lazily");
         let entries = spec
@@ -7286,6 +7400,7 @@ mod mount_cert_tests {
             certs: Certs::default(),
             kind: MountKind::Prefer,
             pending: false,
+            shed_principal: false,
         };
         let spec = resolve_one_mount(mount).expect("a prefer mount must not fail at startup");
         assert!(
@@ -7349,6 +7464,7 @@ mod mount_cert_tests {
             certs: Certs::default(),
             kind: MountKind::Override,
             pending: false,
+            shed_principal: false,
         })
         .expect("an absent peer does not stop the daemon");
         let warning = warning.expect("an absent peer is said once");
@@ -7443,6 +7559,7 @@ mod mount_cert_tests {
             },
             kind: MountKind::Override,
             pending: false,
+            shed_principal: false,
         }) {
             Ok((_, warning)) => panic!("a refusal must not start the daemon: {warning:?}"),
             Err(e) => e,
@@ -7510,6 +7627,7 @@ mod mount_cert_tests {
             certs: Certs::default(),
             kind: MountKind::Override,
             pending: false,
+            shed_principal: false,
         })
         .expect("a live peer connects");
         assert!(warning.is_none(), "{warning:?}");
@@ -7538,6 +7656,157 @@ mod mount_cert_tests {
             "--pending",
         ]);
         assert!(e.contains("already dials on first use"), "{e}");
+    }
+
+    /// ledger #4554: `--shed-principal` attaches to the QUIC mount it follows, in the REPL,
+    /// `serve` and `mcp` alike, and every other mount keeps sending the principal.
+    #[test]
+    fn shed_principal_attaches_to_the_quic_mount_it_follows() {
+        let repl = mounts_of(&[
+            "--mount",
+            "urn:a:=quic://a.example:4433",
+            "--shed-principal",
+            "--prefer",
+            "urn:b:=peer:plasma",
+            "--shed-principal",
+            "--override",
+            "urn:c:=quic://c.example:4433",
+        ]);
+        let shed: Vec<bool> = repl.iter().map(|mount| mount.shed_principal).collect();
+        assert_eq!(shed, [true, true, false]);
+        let Ok(Some(Mode::Serve { mounts, .. })) = parse_argv(
+            argv(&[
+                "serve",
+                "/tmp/s.sock",
+                "--override",
+                "urn:b:=quic://127.0.0.1:2",
+                "--pending",
+                "--shed-principal",
+            ])
+            .into_iter(),
+        ) else {
+            panic!("serve parses as serve");
+        };
+        assert!(mounts.flags[0].shed_principal && mounts.flags[0].pending);
+        let Ok(Some(Mode::Mcp { mounts, .. })) = parse_argv(
+            argv(&[
+                "mcp",
+                "--mount",
+                "urn:a:=quic://a.example:4433",
+                "--shed-principal",
+            ])
+            .into_iter(),
+        ) else {
+            panic!("mcp parses as mcp");
+        };
+        assert!(mounts.flags[0].shed_principal);
+    }
+
+    /// ledger #4554: an IPC mount that asks to shed the principal is refused, with the
+    /// sentence that says why, on the command line and on a `mount` line; so is the option
+    /// with no mount before it.
+    #[test]
+    fn shed_principal_is_refused_on_an_ipc_mount() {
+        let why = "An IPC peer does not clamp the carried capability to a ceiling; it resolves \
+                   under that capability as sent, so shedding the principal would make every \
+                   request through this mount anonymous instead of only withholding the \
+                   caller's name.";
+        for args in [
+            vec!["--mount", "urn:a:=/tmp/a.sock", "--shed-principal"],
+            vec![
+                "serve",
+                "/tmp/s.sock",
+                "--override",
+                "urn:a:=/tmp/a.sock",
+                "--shed-principal",
+            ],
+            vec!["mcp", "--prefer", "urn:a:=/tmp/a.sock", "--shed-principal"],
+        ] {
+            let Err(e) = parse_argv(argv(&args).into_iter()) else {
+                panic!("{args:?} must be refused");
+            };
+            assert!(
+                e.contains("--shed-principal applies only to a QUIC mount"),
+                "{e}"
+            );
+            assert!(e.contains("`/tmp/a.sock` is a Unix socket (IPC)"), "{e}");
+            assert!(e.ends_with(why), "{e}");
+        }
+        let Err(e) = mounts_from_config_lines(
+            vec!["alias urn:a:=~/a.sock --shed-principal".to_string()],
+            std::path::Path::new("/home/b"),
+        ) else {
+            panic!("an IPC mount line that sheds must be refused");
+        };
+        assert!(
+            e.starts_with("mount `alias urn:a:=~/a.sock --shed-principal`: "),
+            "{e}"
+        );
+        assert!(e.ends_with(why), "{e}");
+        let Err(e) = parse_argv(argv(&["--shed-principal"]).into_iter()) else {
+            panic!("a shed with no mount must be refused");
+        };
+        assert!(
+            e.contains("must follow the --mount, --override or --prefer"),
+            "{e}"
+        );
+    }
+
+    /// ledger #4554: a `mount` line takes `--shed-principal` before or after its certificate
+    /// directory, and refuses a misspelled option rather than reading it as a directory.
+    #[test]
+    fn a_config_mount_line_sheds_the_principal_when_it_says_so() {
+        let home = std::path::Path::new("/home/b");
+        let expanded = home.join("certs/hub");
+        for line in [
+            "override urn:x:=quic://hub:4433 ~/certs/hub --shed-principal",
+            "override urn:x:=quic://hub:4433 --shed-principal ~/certs/hub",
+        ] {
+            let mounts = mounts_from_config_lines(vec![line.to_string()], home).expect(line);
+            assert!(mounts[0].shed_principal, "{line}");
+            assert_eq!(
+                mounts[0].certs.cert_dir.as_deref(),
+                expanded.to_str(),
+                "{line}"
+            );
+        }
+        let mounts = mounts_from_config_lines(
+            vec!["alias urn:x:=peer:plasma --shed-principal".into()],
+            home,
+        )
+        .expect("a named peer is QUIC");
+        assert!(mounts[0].shed_principal && mounts[0].certs.cert_dir.is_none());
+        let Err(e) = mounts_from_config_lines(
+            vec!["alias urn:x:=quic://hub:4433 --shed-principle".to_string()],
+            home,
+        ) else {
+            panic!("a misspelled option must be refused");
+        };
+        assert!(e.contains("unknown option `--shed-principle`"), "{e}");
+    }
+
+    /// ledger #4554, upgrade: a `mount` line written before the option existed parses as it
+    /// always did, every mode, with and without a certificate directory, and does not shed.
+    #[test]
+    fn an_older_config_mount_line_parses_unchanged_and_does_not_shed() {
+        let home = std::path::Path::new("/home/b");
+        for mode in ["alias", "mount", "override", "prefer"] {
+            let bare = format!("{mode} urn:x:=quic://hub:4433");
+            let with_dir = format!("{mode} urn:x:=quic://hub:4433 ~/certs/hub");
+            let socket = format!("{mode} urn:x:=~/x.sock");
+            let mounts = mounts_from_config_lines(vec![bare, with_dir, socket], home)
+                .expect("older lines parse");
+            assert_eq!(mounts.len(), 3);
+            assert!(mounts.iter().all(|mount| !mount.shed_principal), "{mode}");
+            assert!(mounts.iter().all(|mount| !mount.pending), "{mode}");
+            assert_eq!(mounts[0].target, "quic://hub:4433");
+            assert_eq!(mounts[0].certs.cert_dir, None);
+            assert_eq!(
+                mounts[1].certs.cert_dir.as_deref(),
+                home.join("certs/hub").to_str()
+            );
+            assert_eq!(mounts[2].target, home.join("x.sock").to_str().unwrap());
+        }
     }
 
     /// Per-file overrides ride along with the mount too, not just --cert-dir.
@@ -7670,6 +7939,7 @@ mod mount_flag_tests {
             certs: Certs::default(),
             kind: MountKind::Prefer,
             pending: false,
+            shed_principal: false,
         })
         .expect("a prefer mount resolves lazily");
         // First use dials — and the failure names --prefer.
@@ -7684,7 +7954,8 @@ mod mount_flag_tests {
         assert!(err.contains("--prefer: connect"), "{err}");
         assert!(!err.contains("--mount:"), "{err}");
         // The eager kinds keep their own spellings.
-        let Err(err) = connect_mount(absent, &Certs::default(), MountKind::Alias, true) else {
+        let Err(err) = connect_mount(absent, &Certs::default(), MountKind::Alias, true, false)
+        else {
             panic!("nothing listens at the absent socket");
         };
         assert!(err.contains("--mount: connect"), "{err}");
@@ -8086,7 +8357,7 @@ mod version_flag_tests {
 ///
 /// ## What this test will not do
 ///
-/// The ZeroTrust tab's steps 8 and 9 reach `httpbin.org` and `w3id.org`. A conformance-style
+/// The ZeroTrust tab's steps 8 and 9 reach `httpbin.org` and `iriref.org`. A conformance-style
 /// walk of a composing host is a remote-code-execution surface (conformance PENDING #139),
 /// and the same is true of replaying a walkthrough: step 9 is a denial that is *supposed* to
 /// happen before the request leaves, but a test whose failure mode is "we fetched a URL" is
@@ -8291,7 +8562,7 @@ mod adapter_gate_tests {
         assert_eq!(steps[2], "sink urn:file:note.txt nope");
         // Not run, and named so the omission is deliberate rather than forgotten.
         assert!(steps[7].contains("httpbin.org"), "{:?}", steps[7]);
-        assert!(steps[8].contains("w3id.org"), "{:?}", steps[8]);
+        assert!(steps[8].contains("iriref.org"), "{:?}", steps[8]);
 
         run(&s.engine, &steps[0]).expect("1 · at root the write lands");
         let note = s.root.join("note.txt");
@@ -8553,6 +8824,7 @@ mod prefer_mount_capability_tests {
             certs: Certs::default(),
             kind: MountKind::Prefer,
             pending: false,
+            shed_principal: false,
         })
         .expect("a prefer mount never dials at startup");
         #[allow(clippy::disallowed_methods)]

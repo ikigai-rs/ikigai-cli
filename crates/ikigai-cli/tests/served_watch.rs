@@ -2,7 +2,7 @@
 //! #1425).
 //!
 //! `urn:file:*` is bound `.cacheable().depends_on(target)` on every served surface, so the
-//! first read of a file is cached under the `urn:file:<rel>` golden thread and every later
+//! first read of a file is cached under the `urn:file:<rel>` dependency and every later
 //! read is a hit until something cuts that thread. A `Sink` through the kernel cuts it; a
 //! file replaced on disk by anything else (an editor, a deploy) is cut only by a filesystem
 //! watcher. Until this test existed only the REPL and the daemon ran one, so the edge kept

@@ -130,6 +130,8 @@ const OWN: &[(&str, &str)] = &[
     ("passkey-enroll-open", "ikigai-embedded"),
     ("passkey-js", "ikigai-embedded"),
     ("passkey-register", "ikigai-embedded"),
+    // ledger #4545: `urn:passkey:unrequire`, the deliberate way to lift the passkey requirement.
+    ("passkey-unrequire", "ikigai-embedded"),
     ("peer-list", "ikigai-embedded"),
     ("people", "ikigai-embedded"),
     // Sibling members of this workspace.
@@ -280,6 +282,7 @@ const INHERITED: &[(&str, &str)] = &[
     ("sparql-from-sexpr", "ikigai-sexpr"),
     ("sparql-select", "ikigai-sparql"),
     // ikigai-meeting 0.7 replaced the shared id `meeting` with one id per door.
+    ("meeting-id", "ikigai-meeting"),
     ("meeting-schedule", "ikigai-meeting"),
     ("meeting-zoom-schedule", "ikigai-meeting"),
     ("secret", "ikigai-secret"),

@@ -32,9 +32,9 @@ shapes (`urn:data:page` / `urn:data:about` compose templates, `urn:host:info`):
 | `trusted_kernel_for(nature)` | a **served** kernel for IPC — *includes* the personal space, safe because the peer is peercred-verified as the same OS user |
 | `kernel_for(nature)` | a **served** kernel for an *unauthenticated* transport (QUIC) — **omits** the personal space, since a QUIC peer isn't authenticated yet |
 
-The watcher is the first *external* golden-thread freshness source: an out-of-band
+The watcher is the first *external* source of cuts: an out-of-band
 change to a workspace file (an editor, `git checkout`, another process) cuts that
-file's `urn:file:<rel>` thread, so the kernel's cached reads — and any composite over
+file's `urn:file:<rel>` dependency, so the kernel's cached reads — and any composite over
 them — recompute, exactly as a kernel-mediated `Sink` already does. Because the
 watcher and the engine share one `Arc<Kernel>`, they share one cache.
 

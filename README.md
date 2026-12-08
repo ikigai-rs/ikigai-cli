@@ -11,6 +11,31 @@ crate's transports, identity and mounts seen from the outside.
 This repository carries the transport dependencies, keeping
 [`ikigai-core`](https://github.com/ikigai-rs/ikigai-core) lean and WebAssembly-friendly.
 
+## Install
+
+**From a release** (Apple silicon): a tag that has a [GitHub release](https://github.com/ikigai-rs/ikigai-cli/releases)
+carries the `ikigai` binary built `--locked` from that tag with `--features quic`, with a SHA-256 sum and a
+build-provenance attestation. Check both before you run it:
+
+```sh
+T=ikigai-cli-v0.7.0
+gh release download "$T" -R ikigai-rs/ikigai-cli -p "ikigai-$T-aarch64-apple-darwin.tar.gz*"
+shasum -a 256 -c "ikigai-$T-aarch64-apple-darwin.tar.gz.sha256"
+gh attestation verify "ikigai-$T-aarch64-apple-darwin.tar.gz" --repo ikigai-rs/ikigai-cli \
+  --signer-workflow ikigai-rs/.github/.github/workflows/release-binaries.yml
+tar -xzf "ikigai-$T-aarch64-apple-darwin.tar.gz"
+install -m 755 ikigai ~/.cargo/bin/   # or any directory on your PATH
+```
+
+The binary is not yet signed with an Apple Developer ID. `gh release download` and `curl` do not
+mark a file as quarantined, so it runs as is; a copy saved by a browser is quarantined, and
+`xattr -d com.apple.quarantine ikigai` clears that once you have checked it. A tag with no release
+builds from source, and needs `--features quic` to mount a peer over QUIC:
+
+```bash
+cargo install --locked ikigai-cli --features quic
+```
+
 ## Run it
 
 ```bash
@@ -241,8 +266,8 @@ thin face over a kernel resource (so they work the same over `--connect`):
   capability (never a wider one); `as-of=` explains inside that temporal corridor.
 - `why <iri>` is that name's rows of `urn:kernel:uncached`: why its last computations were not
   stored (`declared`, `dependency <iri>`, `upstream`, …) and how many times.
-- `dependents <thread>` is `urn:kernel:dependents`: the live cache entries a cut of that golden
-  thread (a resource's IRI, or `urn:kernel:bindings`) would make stale.
+- `dependents <thread>` is `urn:kernel:dependents`: the live cache entries a cut of that thread
+  (a resource's IRI, `urn:kernel:bindings`, or a declared golden thread) would make stale.
 - `show <iri> [args]` draws a resource that answers `image/svg+xml` (`urn:diagram:kernel`,
   `urn:diagram:arrangement of=<iri>`): a terminal cannot, so the SVG is written to the temporary
   directory, its path printed, and it is opened with `show.opener` from the config home (the
@@ -616,6 +641,28 @@ version) still stop the daemon with exit 2, as before. The one-shot `-c`, the RE
 still refuse to start on an unreachable peer too. A served host's mount flags go after the word
 `serve`; `ikigai --mount … serve <s>` is refused as an unknown argument.
 
+**Shedding the caller's principal toward a peer** (`--shed-principal`, ledger #4554; off by
+default). A capability carried across a mount names the upstream caller's principal
+(`urn:cap:principal:…`), so the peer reads who the caller is. After a QUIC mount flag
+(`--mount`, `--override` or `--prefer` with a `quic://` or `peer:` target), or as a token on its
+`mount` line (`mount = "override urn:x:=quic://host:4433 ~/certs/x --shed-principal"`, before or
+after the certificate directory), `--shed-principal` sends the carried capability attenuated to
+its own grants without the principal scope; every other grant and exclusion still crosses.
+**Use it only for a peer that applies a SCOPED ceiling** (`serve --cap …`, or an enrolled
+client grant): there the clamp drops a carried principal and keeps the ceiling's own, so the
+name was disclosure only, and what the peer answers is unchanged. **At a peer whose ceiling is
+ROOT**, the clamp returns the carried capability principal included, so the name IS the
+attribution: with it shed, every request through the mount reaches that peer naming nobody, and
+a write is unattributed. This host cannot read the peer's ceiling, which is why the choice is
+the operator's, per mount. An IPC mount (a Unix socket) that asks is refused, because an IPC
+peer applies no ceiling and resolves under the capability as sent. The refusal says so in
+words: "--shed-principal applies only to a QUIC mount, and `<socket>` is a Unix socket (IPC).
+An IPC peer does not clamp the carried capability to a ceiling; it resolves under that
+capability as sent, so shedding the principal would make every request through this mount
+anonymous instead of only withholding the caller's name." A `mount` line written before this option parses as it always did; a
+different token there beginning `--` (a misspelling) is refused by name rather than read as a
+certificate directory.
+
 An alias mount at a whole first segment (`--mount urn:quakes:=…`) strips it: the peer
 receives `urn:quakes:regions` as `urn:regions`. An alias mount DEEPER than one segment
 (`--mount urn:quakes:near:=…`, ledger #2735) forwards the name UNCHANGED: the peer receives
@@ -759,9 +806,9 @@ The local file module (`urn:file:*`) is jailed to one directory, first match win
 3. `$IKIGAI_FILES`, kept as a fallback;
 4. `~/.ikigai/workspace`.
 
-**A file changed on disk is served fresh, in every mode.** `urn:file:*` reads are cached on a
-golden thread, and a filesystem watcher over the file root cuts that thread when a file changes
-outside ikigai (an editor, a deploy replacing `foaf.xsl`), so the next read recomputes. The REPL
+**A file changed on disk is served fresh, in every mode.** `urn:file:*` reads are cached with
+the file's name as a dependency, and a filesystem watcher over the file root cuts it when a file
+changes outside ikigai (an editor, a deploy replacing `foaf.xsl`), so the next read recomputes. The REPL
 and `--daemon` have always run it; every `serve` door (IPC, QUIC, `--http`) now starts one per
 process, says `watching <dir>` on stderr before its banner, and needs no restart after a
 workspace edit. A door whose surface binds no `urn:file:` (the calendar-only QUIC surface)
@@ -919,7 +966,7 @@ is refused as unsupported, as before; it never spills to `TMPDIR`.
 > top-level namespace rather than one we own. The old name still resolves, through an
 > `exact` rule in the host's alias table (`urn:kernel:aliases` lists it), so an existing
 > route or link keeps working; because that is a rewrite and not a second binding, both
-> spellings share one cache entry and one golden thread. New callers should write
+> spellings share one cache entry and one dependency. New callers should write
 > `urn:iki:foaf`; the catalog advertises only that.
 
 **Outbound HTTP response bodies are bounded.** The native transport shared by the

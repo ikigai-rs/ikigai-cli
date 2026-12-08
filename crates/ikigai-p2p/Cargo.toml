@@ -32,7 +32,7 @@ ikigai-core = { workspace = true, optional = true }
 # than copied. The TRUE floor is 0.1.22 — `dispatch` became public in #332 and 0.1.22 shipped it
 # (published 2026-09-15); 0.1.21 does not have it. The number here is the LOCKSTEP version, which
 # is higher; `publish = false` means nothing outside this workspace ever resolves it anyway.
-ikigai-quic = { path = "../ikigai-quic", version = "0.6.2", optional = true }
+ikigai-quic = { path = "../ikigai-quic", version = "0.7.0", optional = true }
 ikigai-wire = { workspace = true, optional = true }
 # The `Resolver` the node's keypair is read through (`load_or_generate_keypair`): the key is a
 # secret the HOST's kernel serves, never a file this crate opens (Hypothesis H, ledger #2419).
@@ -47,8 +47,8 @@ tokio = { version = "1.53", default-features = false, features = ["rt-multi-thre
 #
 # ⚠ BUILD COST: `quic` and `tls` pull `aws-lc-rs`/`aws-lc-sys` (a C build) unconditionally —
 # libp2p-quic 0.14 enables quinn's `rustls-aws-lc-rs` and libp2p-tls 0.7 enables rustls's
-# `aws-lc-rs`. `ikigai-quic` chose `ring` precisely to avoid that toolchain. See the design
-# note for the measured cost. NO `mdns` feature, ever: `ikigai-discovery` is the one LAN
+# `aws-lc-rs`. `ikigai-quic` is on aws-lc-rs too since ledger #2014 (for the post-quantum
+# hybrid group), so the C build is no longer p2p's alone. See the design note for the cost. NO `mdns` feature, ever: `ikigai-discovery` is the one LAN
 # responder on a machine (cli #331 was two responders claiming one name).
 libp2p = { version = "0.57.0", default-features = false, optional = true, features = [
     "tokio",
@@ -67,7 +67,7 @@ libp2p = { version = "0.57.0", default-features = false, optional = true, featur
 [dev-dependencies]
 # The host's own `clients.json`/`grants.json` reader, so a test proves a PeerId is
 # authorized by the SAME table as a certificate fingerprint rather than by a lookalike.
-ikigai-embedded = { path = "../ikigai-embedded", version = "0.6.2" }
+ikigai-embedded = { path = "../ikigai-embedded", version = "0.7.0" }
 # The trial binaries and the keypair tests keep the node's identity in `urn:secret:{name}` over
 # the file keystore (ledger #2419). Already in the graph through ikigai-embedded.
 ikigai-secret = { workspace = true }

@@ -5,8 +5,8 @@
 //! namespace you own" chapter warns against. The canonical name is now [`RESOURCE`], and
 //! `urn:foaf` keeps resolving through an `exact` rewrite rule in the host's alias table
 //! (`ikigai_embedded::base_rules`). That is a rewrite, not a second binding: the kernel
-//! adopts the canonical target before it derives the cache id and fires the golden-thread
-//! cut, so both spellings are ONE resource with one cache entry and one thread. The live
+//! adopts the canonical target before it derives the cache id and the dependency a write
+//! cuts, so both spellings are ONE resource with one cache entry and one thread. The live
 //! edge's `/foaf` route still names the old spelling and keeps working unchanged.
 //!
 //! `https://api.bosatsu.net/foaf?src=https://w3id.org/people/bsletten`: in a browser it
@@ -41,7 +41,7 @@
 //! - Every step is issued THROUGH the kernel (`inv.issue`), never called as a library:
 //!   `urn:http:get` fetches, `urn:xslt:transform` styles, `urn:rdf:transrept` re-serializes,
 //!   `urn:jsonld:compact` shortens. That is what makes the capability, the cache and the
-//!   golden threads propagate — the result is no fresher than the fetched document and
+//!   dependencies propagate — the result is no fresher than the fetched document and
 //!   depends on the stylesheet and context files, so an edit to either on disk cuts the
 //!   derived face and nothing else.
 //! - **Authority IS the allowlist.** This endpoint does not validate `src`. `urn:http:get`
@@ -744,7 +744,7 @@ mod tests {
     /// targets. It must keep resolving, and it must do so as a REWRITE rather than a second
     /// binding: the kernel adopts the canonical target before it derives the cache id, so a
     /// read under the old name is served from — and warms — the same cache entry the
-    /// canonical name uses, under the same golden threads. Two bindings would give two
+    /// canonical name uses, under the same dependency set. Two bindings would give two
     /// entries, one thread set each, and a cut on one would leave the other stale.
     ///
     /// The witness is the stubbed transport's fetch counter, not the bytes: identical bytes
@@ -773,7 +773,7 @@ mod tests {
         );
 
         // And the cache reports the entry under the CANONICAL name, whichever spelling the
-        // caller wrote — which is the property a golden-thread cut depends on.
+        // caller wrote — which is the property a cut depends on.
         assert!(kernel.is_cached(&request(IDENTIFIER, &[]), &cap));
     }
 

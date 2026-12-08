@@ -1,25 +1,35 @@
 //! Terminal face policy, applied only to the CLI engine's requests.
 //!
 //! When the process's stdout is a terminal, a `source` with no `as` asks for text/plain
-//! if the target's contract offers it, after parsing and before cache lookup/resolution.
-//! When stdout is a pipe or a file (`ikigai -c 'source …' | jq`, a job writing a file),
-//! the request goes through unchanged and gets the target's own default face, as it did
-//! before 0.5.2 (ledger #3838). An explicit `as` always wins. The underlying kernel, HTTP
-//! door, and nested endpoint requests keep their defaults.
+//! if the target's contract offers it, every stage of a pipeline included (cli PR 740 pins
+//! that a pipe stage reads its text face on a terminal). When stdout
+//! is a pipe or a file (`ikigai -c 'source …' | jq`, a job writing a file), the request goes
+//! through unchanged and gets the target's own default face, as it did before 0.5.2 (ledger
+//! #3838). An explicit `as` always wins. The underlying kernel, HTTP door, and nested
+//! endpoint requests keep their defaults.
+//!
+//! The policy runs through the engine's presentation hooks
+//! ([`Resolver::needs_request_contract`] and [`Resolver::prepare_request`], ikigai-engine PR 55,
+//! ledger #3420): the engine reads the target's contract ONCE, before it issues anything,
+//! reusing its argument-routing read, and the adapter issues no request of its own. It used
+//! to read the contract again inside every `issue_*`, which `trace` recorded as a second root
+//! beside the real request. The hooks also say whether a request is the command's OUTPUT;
+//! this adapter does not use that yet, so a pipe stage keeps reading its text face as before
+//! (narrowing the rule to the output is ledger #3417's open question).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ikigai_core::{
-    ArgRef, Body, Capability, Error, Provenance, Representation, Request, Scope, SpaceEntry,
-    Tracer, Verb,
+    ArgRef, Body, Capability, Description, Error, Provenance, Representation, Request, Scope,
+    SpaceEntry, Tracer, Verb,
 };
-use ikigai_resolve::{CacheStatus, Resolver, RunContext};
+use ikigai_resolve::{CacheStatus, RequestContext, Resolver, RunContext};
 
 pub struct TerminalResolver<R> {
     inner: R,
     /// Whether the policy applies: stdout is a terminal. The one gate, read by
-    /// [`TerminalResolver::contract_request`].
+    /// [`TerminalResolver::applies`].
     terminal: bool,
 }
 
@@ -35,112 +45,76 @@ impl<R> TerminalResolver<R> {
         Self { inner, terminal }
     }
 
-    /// The contract request for `request` when the policy applies to it: stdout is a
-    /// terminal and the request is a `source` with no `as`. `None` passes it through.
-    fn contract_request(&self, request: &Request) -> Option<Request> {
-        if self.terminal {
-            contract_request(request)
-        } else {
-            None
-        }
+    /// Whether the policy applies to `request`: stdout is a terminal and the request is a
+    /// `source` with no `as`.
+    fn applies(&self, request: &Request) -> bool {
+        self.terminal && untyped_source(request)
     }
 }
 
-// Use the same Meta request as the engine's argument routing. The underlying
-// resolver owns contract caching and invalidation; this adapter adds no second cache.
-fn contract_request(request: &Request) -> Option<Request> {
-    (request.verb == Verb::Source && !request.args.contains_key("as")).then(|| {
-        Request::new(Verb::Meta, request.target.clone())
-            .with_arg("as", ArgRef::Inline(b"application/json".to_vec()))
-    })
+fn untyped_source(request: &Request) -> bool {
+    request.verb == Verb::Source && !request.args.contains_key("as")
 }
 
-fn terminal_request(
-    mut request: Request,
-    description: Option<ikigai_core::Description>,
-) -> Request {
-    let action = description.and_then(|d| {
+/// `request` with `as=text/plain` when it is an untyped `source` and `contract`'s Source
+/// action offers that face (its `as` input's `one_of` list, else its outputs), spelled as
+/// the contract declares it. Anything else, or no contract, leaves the request unchanged.
+fn terminal_request(mut request: Request, contract: Option<&Description>) -> Request {
+    if !untyped_source(&request) {
+        return request;
+    }
+    let action = contract.and_then(|d| {
         d.action_specs()
             .into_iter()
             .find(|a| a.verb == Verb::Source)
     });
-    if contract_request(&request).is_some() {
-        let face = action.and_then(|a| {
-            let faces = a
-                .inputs
-                .iter()
-                .find(|i| i.name == "as")
-                .filter(|i| !i.one_of.is_empty())
-                .map(|i| &i.one_of)
-                .unwrap_or(&a.outputs);
-            faces
-                .iter()
-                .find(|face| {
-                    face.split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .eq_ignore_ascii_case("text/plain")
-                })
-                .cloned()
-        });
-        if let Some(face) = face {
-            request
-                .args
-                .insert("as".into(), ArgRef::Inline(face.into_bytes()));
-        }
+    let face = action.and_then(|a| {
+        let faces = a
+            .inputs
+            .iter()
+            .find(|i| i.name == "as")
+            .filter(|i| !i.one_of.is_empty())
+            .map(|i| &i.one_of)
+            .unwrap_or(&a.outputs);
+        faces
+            .iter()
+            .find(|face| {
+                face.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/plain")
+            })
+            .cloned()
+    });
+    if let Some(face) = face {
+        request
+            .args
+            .insert("as".into(), ArgRef::Inline(face.into_bytes()));
     }
     request
 }
 
-// A description-shaped body in another representation is not the JSON contract
-// we requested. Fail closed before parsing, including on the streamed body path.
-fn json_description(repr: Representation) -> Option<ikigai_core::Description> {
-    if !repr
-        .repr_type
-        .media_type
-        .eq_ignore_ascii_case("application/json")
-    {
-        return None;
-    }
-    serde_json::from_slice(&repr.bytes).ok()
-}
-
-fn prepare(
-    meta: Option<Request>,
-    request: Request,
-    fetch: impl FnOnce(Request) -> Result<(Representation, CacheStatus), Error>,
-) -> Request {
-    let description = meta
-        .and_then(|meta| fetch(meta).ok())
-        .and_then(|(repr, _)| json_description(repr));
-    terminal_request(request, description)
-}
-
-async fn prepare_async<
-    F: std::future::Future<Output = Result<(Representation, CacheStatus), Error>>,
->(
-    meta: Option<Request>,
-    request: Request,
-    fetch: impl FnOnce(Request) -> F,
-) -> Request {
-    let description = match meta {
-        Some(meta) => fetch(meta)
-            .await
-            .ok()
-            .and_then(|(repr, _)| json_description(repr)),
-        None => None,
-    };
-    terminal_request(request, description)
-}
-
+/// Every `issue_*` passes straight through: the engine prepared the request before issuing
+/// it, so the adapter adds no request of its own (not even a cached Meta read, which a
+/// tracer would record as a root of its own).
 #[async_trait]
 impl<R: Resolver> Resolver for TerminalResolver<R> {
+    fn needs_request_contract(&self, request: &Request, is_output: bool) -> bool {
+        self.applies(request) || self.inner.needs_request_contract(request, is_output)
+    }
+
+    fn prepare_request(&self, request: Request, context: RequestContext<'_>) -> Request {
+        let request = self.inner.prepare_request(request, context);
+        if self.applies(&request) {
+            terminal_request(request, context.contract)
+        } else {
+            request
+        }
+    }
+
     fn issue(&self, request: Request) -> Result<(Representation, CacheStatus), Error> {
-        self.inner
-            .issue(prepare(self.contract_request(&request), request, |meta| {
-                self.inner.issue(meta)
-            }))
+        self.inner.issue(request)
     }
 
     fn issue_as(
@@ -148,12 +122,7 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
         request: Request,
         capability: &Capability,
     ) -> Result<(Representation, CacheStatus), Error> {
-        self.inner.issue_as(
-            prepare(self.contract_request(&request), request, |meta| {
-                self.inner.issue_as(meta, capability)
-            }),
-            capability,
-        )
+        self.inner.issue_as(request, capability)
     }
 
     fn issue_as_in_run(
@@ -162,9 +131,6 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
         capability: &Capability,
         run: &RunContext,
     ) -> Result<(Representation, CacheStatus), Error> {
-        let request = prepare(self.contract_request(&request), request, |meta| {
-            self.inner.issue_as_in_run(meta, capability, run)
-        });
         self.inner.issue_as_in_run(request, capability, run)
     }
 
@@ -173,10 +139,6 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
         request: Request,
         capability: &Capability,
     ) -> Result<(Representation, CacheStatus), Error> {
-        let request = prepare_async(self.contract_request(&request), request, |meta| {
-            self.inner.issue_as_async(meta, capability)
-        })
-        .await;
         self.inner.issue_as_async(request, capability).await
     }
 
@@ -186,29 +148,6 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
         capability: &Capability,
         run: &RunContext,
     ) -> Result<(Representation<Body>, CacheStatus), Error> {
-        let description = if let Some(meta) = self.contract_request(&request) {
-            match self.inner.issue_body_as_in_run(meta, capability, run).await {
-                Ok((repr, _))
-                    if repr
-                        .repr_type
-                        .media_type
-                        .eq_ignore_ascii_case("application/json") =>
-                {
-                    repr.bytes
-                        .collect(
-                            usize::try_from(ikigai_core::DEFAULT_STREAM_MEMORY)
-                                .unwrap_or(usize::MAX),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                }
-                Ok(_) | Err(_) => None,
-            }
-        } else {
-            None
-        };
-        let request = terminal_request(request, description);
         self.inner
             .issue_body_as_in_run(request, capability, run)
             .await
@@ -220,10 +159,6 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
         capability: &Capability,
         incoming: Provenance,
     ) -> Result<(Representation, CacheStatus), Error> {
-        let request = prepare_async(self.contract_request(&request), request, |meta| {
-            self.inner.issue_as_async(meta, capability)
-        })
-        .await;
         self.inner
             .issue_as_async_with_incoming(request, capability, incoming)
             .await
@@ -236,11 +171,6 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
         incoming: Option<Provenance>,
         scope: Scope,
     ) -> Result<(Representation, CacheStatus), Error> {
-        let request = prepare_async(self.contract_request(&request), request, |meta| {
-            self.inner
-                .issue_as_async_in(meta, capability, None, scope.clone())
-        })
-        .await;
         self.inner
             .issue_as_async_in(request, capability, incoming, scope)
             .await
@@ -254,15 +184,6 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
         scope: Scope,
         attach: Option<(String, Body)>,
     ) -> Result<(Representation, CacheStatus), Error> {
-        let request = if attach.as_ref().is_some_and(|(name, _)| name == "as") {
-            request
-        } else {
-            prepare_async(self.contract_request(&request), request, |meta| {
-                self.inner
-                    .issue_as_async_in(meta, capability, None, scope.clone())
-            })
-            .await
-        };
         self.inner
             .issue_attached_in(request, capability, incoming, scope, attach)
             .await
@@ -276,15 +197,6 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
         scope: Scope,
         attach: Option<(String, Body)>,
     ) -> Result<(Representation<Body>, CacheStatus), Error> {
-        let request = if attach.as_ref().is_some_and(|(name, _)| name == "as") {
-            request
-        } else {
-            prepare_async(self.contract_request(&request), request, |meta| {
-                self.inner
-                    .issue_as_async_in(meta, capability, None, scope.clone())
-            })
-            .await
-        };
         self.inner
             .issue_body_attached_in(request, capability, incoming, scope, attach)
             .await
@@ -299,32 +211,13 @@ impl<R: Resolver> Resolver for TerminalResolver<R> {
     }
 
     fn is_cached(&self, request: &Request, capability: &Capability) -> bool {
-        self.is_cached_in(request, capability, &Scope::default())
+        self.inner.is_cached(request, capability)
     }
 
+    // The engine's `cache` command prepares its request as output before probing, so the
+    // probe sees the same face the read would use.
     fn is_cached_in(&self, request: &Request, capability: &Capability, scope: &Scope) -> bool {
-        if self.contract_request(request).is_none() {
-            return self.inner.is_cached_in(request, capability, scope);
-        }
-        // Resolver's cache probe is synchronous, including when the engine calls it
-        // inside eval_async. Fetch on a scoped thread to avoid nesting its executor.
-        // Only the explicit `cache` command takes this path, not ordinary reads.
-        std::thread::scope(|threads| {
-            threads
-                .spawn(|| {
-                    let request = futures::executor::block_on(prepare_async(
-                        self.contract_request(request),
-                        request.clone(),
-                        |meta| {
-                            self.inner
-                                .issue_as_async_in(meta, capability, None, scope.clone())
-                        },
-                    ));
-                    self.inner.is_cached_in(&request, capability, scope)
-                })
-                .join()
-                .expect("terminal contract cache probe")
-        })
+        self.inner.is_cached_in(request, capability, scope)
     }
 
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
@@ -385,6 +278,13 @@ mod tests {
         )
     }
 
+    fn two_faces() -> ikigai_core::Description {
+        ikigai_core::Description::new("page")
+            .verb(Verb::Source)
+            .output("text/html")
+            .output("text/plain")
+    }
+
     fn output(engine: &ikigai_engine::Engine, command: &str) -> String {
         match engine.eval(command) {
             ikigai_engine::Action::Output(entry) => entry.result.unwrap(),
@@ -392,118 +292,69 @@ mod tests {
         }
     }
 
-    struct TypedJsonRenderer(&'static str);
-
-    impl ikigai_core::MetaRenderer for TypedJsonRenderer {
-        fn render(
-            &self,
-            description: &ikigai_core::Description,
-            _: &ikigai_core::ReprType,
-        ) -> Result<Representation, Error> {
-            Ok(Representation::new(
-                ikigai_core::ReprType::new(self.0).with_param("charset", "utf-8"),
-                serde_json::to_vec(description).unwrap(),
-            ))
-        }
+    /// The trace's root lines: one per top-level invocation the tracer recorded.
+    fn trace_roots(engine: &ikigai_engine::Engine, iri: &str) -> Vec<String> {
+        output(engine, &format!("trace {iri}"))
+            .lines()
+            .filter(|line| line.starts_with(iri))
+            .map(str::to_string)
+            .collect()
     }
 
+    /// The bug this adapter's move to the engine hooks fixes: `trace` printed a second root,
+    /// the adapter's own Meta read of the contract, beside the real request. One root now,
+    /// whether or not the target offers a text face, on the first trace and on a repeat.
     #[test]
-    fn denied_absent_and_malformed_contracts_leave_the_request_unchanged() {
-        use futures::executor::block_on;
-        use ikigai_core::ReprType;
-
-        let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
-        let answers = [
-            Err(Error::Denied("contract denied".into())),
-            Err(Error::Unresolved(request.target.clone())),
-            Ok((
-                Representation::new(ReprType::new("application/json"), b"not JSON".to_vec()),
-                CacheStatus::Miss,
-            )),
-            Ok((
-                Representation::new(ReprType::new("application/json"), b"[]".to_vec()),
-                CacheStatus::Miss,
-            )),
-        ];
-        for answer in answers {
-            // Each form runs separately because Error is not Clone.
-            let prepared = match answer {
-                Ok((repr, status)) => {
-                    let sync = prepare(contract_request(&request), request.clone(), |meta| {
-                        assert_eq!(Some(meta), contract_request(&request));
-                        Ok((repr.clone(), status))
-                    });
-                    assert_eq!(sync, request);
-                    block_on(prepare_async(
-                        contract_request(&request),
-                        request.clone(),
-                        |_| async { Ok((repr, status)) },
-                    ))
-                }
-                Err(error) => prepare(contract_request(&request), request.clone(), |_| Err(error)),
-            };
-            assert_eq!(prepared, request);
-        }
-    }
-
-    #[test]
-    fn non_json_meta_answers_do_not_select_a_terminal_face() {
-        use futures::executor::block_on;
-        use ikigai_core::{Description, EndpointSpace, Exact, Kernel};
-
-        for (media_type, expected) in [
-            ("text/plain", "text/html"),
-            ("text/html", "text/html"),
-            ("application/octet-stream", "text/html"),
-            ("application/json", "text/plain"),
-            ("Application/JSON", "text/plain"),
+    fn trace_records_only_the_traced_request() {
+        for description in [
+            two_faces(),
+            ikigai_core::Description::new("page")
+                .verb(Verb::Source)
+                .output("text/html"),
         ] {
-            let resolver = terminal(Kernel::with_meta_renderer(
-                Arc::new(
-                    EndpointSpace::new().bind(
-                        Exact::new("urn:test:page"),
-                        page(
-                            Description::new("page")
-                                .verb(Verb::Source)
-                                .output("text/html")
-                                .output("text/plain"),
-                        ),
-                    ),
-                ),
-                Arc::new(TypedJsonRenderer(media_type)),
-            ));
-            let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
-            let capability = Capability::root();
-            let run = RunContext::default();
-            let sync = resolver.issue(request.clone()).unwrap().0.bytes;
-            let asynchronous = block_on(resolver.issue_as_async_in(
-                request.clone(),
-                &capability,
-                None,
-                Scope::default(),
-            ))
-            .unwrap()
-            .0
-            .bytes;
-            let body = block_on(async {
-                resolver
-                    .issue_body_as_in_run(request, &capability, &run)
-                    .await
-                    .unwrap()
-                    .0
-                    .bytes
-                    .collect(1024)
-                    .await
-                    .unwrap()
-            });
-            for (path, bytes) in [
-                ("sync", sync.as_slice()),
-                ("async", asynchronous.as_slice()),
-                ("body", body.as_ref()),
-            ] {
-                assert_eq!(bytes, expected.as_bytes(), "{media_type}: {path}");
+            let engine = ikigai_engine::Engine::new(terminal(page_kernel(description)));
+            for pass in ["first", "repeat"] {
+                let roots = trace_roots(&engine, "urn:test:page");
+                assert_eq!(roots.len(), 1, "{pass}: {roots:?}");
             }
         }
+    }
+
+    #[test]
+    fn without_a_contract_the_request_is_unchanged() {
+        let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
+        assert_eq!(terminal_request(request.clone(), None), request);
+        let resolver = terminal(page_kernel(two_faces()));
+        let context = RequestContext {
+            contract: None,
+            is_output: true,
+        };
+        assert_eq!(resolver.prepare_request(request.clone(), context), request);
+    }
+
+    #[test]
+    fn only_an_untyped_source_on_a_terminal_asks_for_a_contract() {
+        let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
+        let on_terminal = terminal(page_kernel(two_faces()));
+        assert!(on_terminal.needs_request_contract(&request, true));
+        assert!(on_terminal.needs_request_contract(&request, false));
+        let typed = request
+            .clone()
+            .with_arg("as", ArgRef::Inline(b"text/html".to_vec()));
+        assert!(!on_terminal.needs_request_contract(&typed, true));
+        let piped = TerminalResolver::new(page_kernel(two_faces()), false);
+        assert!(!piped.needs_request_contract(&request, true));
+        // A pipe stage (not the output) reads its text face too, as cli PR 740 pins.
+        let contract = two_faces();
+        let context = RequestContext {
+            contract: Some(&contract),
+            is_output: false,
+        };
+        let prepared = on_terminal.prepare_request(request.clone(), context);
+        assert_eq!(
+            prepared.args.get("as"),
+            Some(&ArgRef::Inline(b"text/plain".to_vec()))
+        );
     }
 
     #[test]
@@ -511,30 +362,24 @@ mod tests {
         use ikigai_core::{ArgSpec, Description};
 
         for face in ["text/plain;charset=utf-8", "Text/Plain"] {
-            let resolver = terminal(page_kernel(
+            let engine = ikigai_engine::Engine::new(terminal(page_kernel(
                 Description::new("page")
                     .verb(Verb::Source)
                     .input(ArgSpec::new("as").optional().one_of(["text/html", face]))
                     .output("text/html"),
-            ));
-            let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
-            assert_eq!(resolver.issue(request).unwrap().0.bytes, face.as_bytes());
+            )));
+            assert_eq!(output(&engine, "source urn:test:page"), face);
         }
     }
 
-    /// Stdout a pipe or a file (ledger #3838): every path keeps the target's default face.
+    /// Stdout a pipe or a file (ledger #3838): the target keeps its default face, and every
+    /// issue path passes straight through.
     #[test]
     fn off_a_terminal_an_untyped_source_keeps_its_default_face() {
         use futures::executor::block_on;
-        use ikigai_core::Description;
 
-        let description = Description::new("page")
-            .verb(Verb::Source)
-            .output("text/html")
-            .output("text/plain");
-        let piped = TerminalResolver::new(page_kernel(description.clone()), false);
+        let piped = Arc::new(TerminalResolver::new(page_kernel(two_faces()), false));
         let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
-        assert!(piped.contract_request(&request).is_none());
         let capability = Capability::root();
         let run = RunContext::default();
         let sync = piped.issue(request.clone()).unwrap().0.bytes;
@@ -561,15 +406,15 @@ mod tests {
         ] {
             assert_eq!(bytes, b"text/html", "{path}");
         }
+        let engine = ikigai_engine::Engine::new(piped);
+        assert_eq!(output(&engine, "source urn:test:page"), "text/html");
         // The same adapter on a terminal picks the text face.
-        let on_terminal = terminal(page_kernel(description));
-        assert_eq!(on_terminal.issue(request).unwrap().0.bytes, b"text/plain");
+        let on_terminal = ikigai_engine::Engine::new(terminal(page_kernel(two_faces())));
+        assert_eq!(output(&on_terminal, "source urn:test:page"), "text/plain");
     }
 
-    // Manual audit reproductions: these need an engine/Resolver seam change, not
-    // a second contract cache or command-string parsing in the CLI adapter.
+    /// Audit ledger #3417, part one: routing and face selection share ONE contract read.
     #[test]
-    #[ignore = "audit #3417: engine routing and terminal policy fetch Meta separately"]
     fn audit_routing_and_face_selection_fetch_one_contract() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -621,6 +466,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    /// Audit ledger #3417, part two, still open: on a terminal the by-value pipe hands the
+    /// consumer the text face and the by-reference pipe the default one. Unchanged by the move
+    /// to the engine hooks.
     #[test]
     #[ignore = "audit #3417: by-reference pipe bypasses terminal face selection"]
     fn audit_reference_and_value_pipes_receive_the_same_face() {
@@ -658,15 +506,7 @@ mod tests {
         let engine = ikigai_engine::Engine::new(terminal(Kernel::with_meta_renderer(
             Arc::new(
                 EndpointSpace::new()
-                    .bind(
-                        Exact::new("urn:test:page"),
-                        page(
-                            Description::new("page")
-                                .verb(Verb::Source)
-                                .output("text/html")
-                                .output("text/plain"),
-                        ),
-                    )
+                    .bind(Exact::new("urn:test:page"), page(two_faces()))
                     .bind(Exact::new("urn:test:copy-bytes"), copy_bytes)
                     .bind(Exact::new("urn:test:copy-reference"), copy_reference),
             ),
@@ -679,7 +519,7 @@ mod tests {
 
     #[test]
     fn rebinding_invalidates_the_contract_and_keeps_terminal_cache_identity_separate() {
-        use ikigai_core::{Description, EndpointSpace, Exact, Kernel, Resolution, Space};
+        use ikigai_core::{Description, EndpointSpace, Kernel, Resolution, Space};
         use std::sync::Mutex;
 
         struct Rebindable(Mutex<Arc<dyn Space>>);
@@ -695,29 +535,25 @@ mod tests {
             if text {
                 description = description.output("text/plain");
             }
-            Arc::new(EndpointSpace::new().bind(Exact::new("urn:test:page"), page(description)))
-                as Arc<dyn Space>
+            Arc::new(
+                EndpointSpace::new()
+                    .bind(ikigai_core::Exact::new("urn:test:page"), page(description)),
+            ) as Arc<dyn Space>
         };
         let space = Arc::new(Rebindable(Mutex::new(binding(true))));
         let kernel = Arc::new(Kernel::with_meta_renderer(
             space.clone(),
             Arc::new(JsonRenderer),
         ));
-        let resolver = terminal(kernel.clone());
+        let engine = ikigai_engine::Engine::new(terminal(kernel.clone()));
         let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
         assert_eq!(kernel.issue(request.clone()).unwrap().0.bytes, b"text/html");
-        assert_eq!(
-            resolver.issue(request.clone()).unwrap().0.bytes,
-            b"text/plain"
-        );
+        assert_eq!(output(&engine, "source urn:test:page"), "text/plain");
         assert_eq!(kernel.issue(request.clone()).unwrap().0.bytes, b"text/html");
         for (text, expected) in [(false, "text/html"), (true, "text/plain")] {
             *space.0.lock().unwrap() = binding(text);
             kernel.bindings_changed();
-            assert_eq!(
-                resolver.issue(request.clone()).unwrap().0.bytes,
-                expected.as_bytes()
-            );
+            assert_eq!(output(&engine, "source urn:test:page"), expected);
             assert_eq!(kernel.issue(request.clone()).unwrap().0.bytes, b"text/html");
         }
     }
@@ -741,15 +577,6 @@ mod tests {
         let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
         let capability = Capability::root();
         let attachment = || Some(("as".into(), Body::from(b"text/html".to_vec())));
-        let baseline = block_on(resolver.inner.issue_attached_in(
-            request.clone(),
-            &capability,
-            None,
-            Scope::default(),
-            attachment(),
-        ))
-        .unwrap();
-        assert_eq!(baseline.0.bytes, b"text/html");
         let bytes = block_on(resolver.issue_attached_in(
             request.clone(),
             &capability,
@@ -775,16 +602,8 @@ mod tests {
 
     #[test]
     fn another_html_family_uses_its_declared_text_face() {
-        let kernel = Arc::new(page_kernel(
-            ikigai_core::Description::new("page")
-                .verb(Verb::Source)
-                .output("text/html")
-                .output("text/plain"),
-        ));
-        let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
-        let resolver = Arc::new(terminal(Arc::clone(&kernel)));
-        assert_eq!(resolver.issue(request).unwrap().0.bytes, b"text/plain");
-        let engine = ikigai_engine::Engine::new(resolver);
+        let kernel = Arc::new(page_kernel(two_faces()));
+        let engine = ikigai_engine::Engine::new(Arc::new(terminal(Arc::clone(&kernel))));
         assert_eq!(output(&engine, "source urn:test:page"), "text/plain");
         assert_eq!(
             output(&engine, "source urn:test:page as=text/html"),
@@ -870,7 +689,7 @@ mod tests {
     fn an_unreadable_contract_keeps_the_original_request() {
         #[allow(clippy::disallowed_methods)]
         // internal: a test fixture's kernel; it routes no user arguments
-        let resolver = terminal(ikigai_core::Kernel::new(Arc::new(
+        let engine = ikigai_engine::Engine::new(terminal(ikigai_core::Kernel::new(Arc::new(
             ikigai_core::EndpointSpace::new().bind(
                 ikigai_core::Exact::new("urn:test:page"),
                 page(
@@ -879,45 +698,27 @@ mod tests {
                         .output("text/plain"),
                 ),
             ),
-        )));
-        let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
-        assert_eq!(resolver.issue(request).unwrap().0.bytes, b"text/html");
+        ))));
+        assert_eq!(output(&engine, "source urn:test:page"), "text/html");
     }
 
     #[test]
     fn explicit_faces_and_non_source_requests_are_preserved() {
+        let contract = ikigai_core::Description::new("page")
+            .verb(Verb::Source)
+            .output("text/plain");
         for (verb, target) in [
             (Verb::Meta, "urn:runbook:basics"),
             (Verb::Sink, "urn:runbook:basics"),
             (Verb::Delete, "urn:runbook:basics"),
         ] {
             let request = Request::new(verb, Iri::parse(target).unwrap());
-            assert_eq!(
-                terminal_request(
-                    request.clone(),
-                    Some(
-                        ikigai_core::Description::new("page")
-                            .verb(Verb::Source)
-                            .output("text/plain")
-                    )
-                ),
-                request
-            );
+            assert_eq!(terminal_request(request.clone(), Some(&contract)), request);
         }
         for face in ["text/html", "application/json", "", "unsupported/type"] {
             let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap())
                 .with_arg("as", ArgRef::Inline(face.as_bytes().to_vec()));
-            assert_eq!(
-                terminal_request(
-                    request.clone(),
-                    Some(
-                        ikigai_core::Description::new("page")
-                            .verb(Verb::Source)
-                            .output("text/plain")
-                    )
-                ),
-                request
-            );
+            assert_eq!(terminal_request(request.clone(), Some(&contract)), request);
         }
     }
 
@@ -925,7 +726,7 @@ mod tests {
     fn cache_probes_use_the_same_face_as_resolution() {
         use ikigai_core::{EndpointSpace, Exact, FnEndpoint, Kernel, ReprType};
 
-        let kernel = Kernel::with_meta_renderer(
+        let kernel = Arc::new(Kernel::with_meta_renderer(
             Arc::new(
                 EndpointSpace::new().bind(
                     Exact::new("urn:test:page"),
@@ -944,14 +745,16 @@ mod tests {
                 ),
             ),
             Arc::new(JsonRenderer),
-        );
-        let resolver = terminal(kernel);
-        let request = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
-        let cap = Capability::root();
-        assert!(!resolver.is_cached(&request, &cap));
-        resolver.issue_as(request.clone(), &cap).unwrap();
-        assert!(resolver.is_cached(&request, &cap));
-        assert!(resolver.is_cached_in(&request, &cap, &Scope::default()));
-        assert!(!resolver.inner.is_cached(&request, &cap));
+        ));
+        let engine = ikigai_engine::Engine::new(terminal(Arc::clone(&kernel)));
+        assert_eq!(output(&engine, "cache urn:test:page"), "not cached");
+        assert_eq!(output(&engine, "source urn:test:page"), "page");
+        assert_eq!(output(&engine, "cache urn:test:page"), "cached");
+        let untyped = Request::new(Verb::Source, Iri::parse("urn:test:page").unwrap());
+        assert!(!Resolver::is_cached(
+            kernel.as_ref(),
+            &untyped,
+            &Capability::root()
+        ));
     }
 }

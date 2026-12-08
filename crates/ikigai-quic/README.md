@@ -25,7 +25,7 @@ Each side is configured with its own self-signed identity (`generate`) and the
 **exact peer certificate** it will accept — the client pins the server's cert, and
 the server requires and pins the client's. A wrong pin fails the handshake. The
 subject name is cosmetic; only the certificate identity is pinned (signature
-checking is delegated to the `ring` crypto provider).
+checking is delegated to the `aws-lc-rs` crypto provider).
 
 ## Capability- and tenant-on-the-wire
 
@@ -41,6 +41,12 @@ per-connection `Session` from it:
   session, or a mount forwarding an agent's attenuated grant, stays narrowed across
   the hop. A root caller clamps to the session, exactly as an uncarried call did.
   Every v7+ server has answered `IssueAs` this way since wire v2.
+- A client built `with_principal_shed(true)` (a mount's `--shed-principal`, ledger #4554;
+  off by default) sends `shed_principal(carried)` instead: the carried grants without the
+  principal scope, so the frame names no caller. ONLY for a server whose session is SCOPED:
+  its clamp keeps the session's principal and drops a carried one, so the answer is the same.
+  Under a ROOT session the clamp returns the carried capability principal included, so the
+  carried name is the attribution, and shed it is gone: the request names nobody.
 - **`file_segment`** transparently roots the connection's `urn:file:` namespace at
   `<segment>/…`, so each tenant addresses files as if its segment were the root and
   never sees another's.
@@ -121,8 +127,10 @@ timeout, so a next process that takes longer surfaces as a transient error.
 ## Build
 
 Native only, opt-in behind the CLI's `quic` feature. Built on **quinn + rustls +
-rcgen + tokio**, all on the **`ring`** crypto provider (no cmake/nasm toolchain, so
-it builds portably in CI). The async stack is hidden behind the synchronous
+rcgen + tokio**, all on the **`aws-lc-rs`** crypto provider (ledger #2014). Every door
+offers the **X25519MLKEM768** post-quantum hybrid key exchange first and still accepts a
+peer that offers only classical X25519. aws-lc-sys builds with the `cc` crate and the
+platform C compiler: no cmake, and no nasm on Windows (prebuilt objects). The async stack is hidden behind the synchronous
 `Resolver`, just as the embedded kernel hides its executor.
 
 ## License

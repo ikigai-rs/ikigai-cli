@@ -73,7 +73,7 @@ pub fn serve(kernel: Kernel, path: &Path) -> io::Result<()> {
     serve_on(kernel, bind(path)?)
 }
 
-/// [`serve`] for a kernel the caller SHARES: one kernel, so one cache and one set of golden
+/// [`serve`] for a kernel the caller SHARES: one kernel, so one cache and one set of
 /// threads, behind this door and whatever else holds the `Arc` (an HTTP face, a file watcher,
 /// another door). A write through one face cuts the threads every other face's readers hang
 /// from, and a read cached through one is a hit through the others (ledger #593). The QUIC

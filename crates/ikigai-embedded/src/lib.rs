@@ -1937,13 +1937,13 @@ fn local_space(nature: &'static str) -> EndpointSpace {
         )
         .bind(
             // The org files, jailed to the configured org_dir and read THROUGH
-            // the kernel by urn:org:agenda (capability-gated; golden-thread-ready).
+            // the kernel by urn:org:agenda (capability-gated; its dependencies recorded).
             UriTemplate::parse("urn:orgfile:{path}").expect("valid template"),
             orgfile::OrgFileEndpoint::new(org_config().map(|(dir, _)| dir).unwrap_or_default()),
         )
         .bind(
             UriTemplate::parse(ikigai_fs::FILE_TEMPLATE).expect("FILE_TEMPLATE is valid"),
-            // Cacheable: reads of the workspace cache under a golden thread, and a
+            // Cacheable: reads of the workspace cache under the file's dependency, and a
             // `sink`/`delete` through the kernel auto-cuts it (so a write
             // invalidates the cached read, and any compose over it). The workspace
             // is written through ikigai; out-of-band editor changes are caught by
@@ -2858,7 +2858,7 @@ impl ikigai_http::HttpTransport for UreqTransport {
 ///
 /// Since ikigai-http 0.2 this is core's `Alias` overlay over the six bindings, so the
 /// deprecated `urn:httpGet`…`urn:httpDelete` IRIs still resolve, to the same cache entry
-/// and golden thread as the new names, until ikigai-http 0.3 removes them.
+/// and dependency as the new names, until ikigai-http 0.3 removes them.
 fn http_space() -> impl Space {
     UreqTransport::default().into_space()
 }
@@ -4913,7 +4913,7 @@ fn runbook_jury_demo() -> FnEndpoint {
 /// the HOST carries the old spelling, which is what makes the migration incremental — the
 /// catalog advertises only the new name (so catalog-driven consumers migrate themselves),
 /// while anything still holding the old name keeps resolving, against one cache entry and
-/// one golden thread.
+/// one dependency.
 ///
 /// `urn:fn:` has **no resolvable bare root**, so unlike the annotation family below it
 /// needs only the prefix rule. That was checked, not assumed: `grep 'urn:fn\([^:]\|$\)'`
@@ -4984,7 +4984,7 @@ fn base_rules(table: AliasTable) -> AliasTable {
 /// `urn:iki:annotation:*`; the library moved atomically and the HOST carries the old
 /// spelling, which is what makes the migration incremental — the catalog advertises only
 /// the new name (so catalog-driven consumers migrate themselves), while anything still
-/// holding the old name keeps resolving, against one cache entry and one golden thread.
+/// holding the old name keeps resolving, against one cache entry and one dependency.
 ///
 /// ## ★ TWO rules for one namespace, and the second is not redundant
 ///
@@ -5278,7 +5278,7 @@ fn root_members(nature: &'static str) -> Vec<Arc<dyn Space>> {
     //
     // - browse unconfigured: `space()` as always — private per-query store,
     //   vocab pre-seeded, `graph=` loads kernel-resolved sources per query,
-    //   results cacheable under the sources' golden threads.
+    //   results cacheable under the sources' dependencies.
     // - browse configured: `space_with_store` over the SAME `Arc<Store>` the
     //   explanation archive and annotations write — one shared graph, so
     //   `urn:sparql:select` joins ik:Explanation + oa:Annotation live. The
@@ -5349,7 +5349,9 @@ fn root_members(nature: &'static str) -> Vec<Arc<dyn Space>> {
         // Outbound mail (urn:email:send) — a cap-gated Sink submitting to the LOCAL MTA,
         // which relays onward through a transactional service (so DKIM/SPF and relay
         // credentials stay in the MTA, not here). The contact-request handler and the
-        // scheduling confirm-link both reach you through this.
+        // scheduling confirm-link both reach you through this. Its `attach` needs
+        // `urn:cap:email:attach` too, which the contact space's handler is never granted
+        // (`without_mail_attach`), so the public contact path cannot mail a resource out.
         Arc::new({
             let config = email_config();
             let transport = Arc::new(ikigai_email::SmtpSubmission::new(
@@ -5527,6 +5529,12 @@ fn root_members(nature: &'static str) -> Vec<Arc<dyn Space>> {
             .bind(
                 Exact::new("urn:passkey:enroll-open"),
                 passkey::PasskeyEnrollOpen,
+            )
+            // Lifting the passkey requirement is as deliberate (ledger #4545): the same cap,
+            // the same box-only binding.
+            .bind(
+                Exact::new("urn:passkey:unrequire"),
+                passkey::PasskeyUnrequire,
             )
             .bind(
                 Exact::new("urn:decide:accept"),
@@ -6077,9 +6085,9 @@ pub fn kernel_with_root() -> (Kernel, Arc<dyn Space>) {
 /// The local embedded kernel as a shared `Arc`, with a filesystem **watcher** over
 /// [`file_root`] running behind it.
 ///
-/// The watcher is the first *external* golden-thread freshness source: when a
+/// The watcher is the first *external* source of cuts: when a
 /// workspace file changes out of band (an editor, `git checkout`, another
-/// process), it cuts that file's thread, so the kernel's cached `Source` — and any
+/// process), it cuts that file's dependency, so the kernel's cached `Source` — and any
 /// composite over it — recompute, exactly as a `Sink` through the kernel already
 /// does. The returned `Arc` is what the engine drives, so the watcher and the
 /// engine share one kernel and one cache.
@@ -6556,7 +6564,10 @@ fn host_space_authority(dir: &Path, space: &str) -> Option<ikigai_core::Capabili
     let path = dir.join(space);
     match std::fs::read_to_string(&path) {
         Ok(raw) => {
-            let scopes = ikigai_intray::parse_scopes(&raw);
+            let mut scopes = ikigai_intray::parse_scopes(&raw);
+            if space == contactblock::CONTACT_SPACE {
+                scopes = without_mail_attach(scopes);
+            }
             (!scopes.is_empty()).then(|| ikigai_core::Capability::scoped(scopes))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -6571,6 +6582,18 @@ fn host_space_authority(dir: &Path, space: &str) -> Option<ikigai_core::Capabili
             None
         }
     }
+}
+
+/// The public contact path never attaches: its handler mails an inquiry a stranger wrote,
+/// so `urn:email:send`'s `attach` (which reads a named resource and mails it out) stays out
+/// of its reach whatever the operator's `space-authority/contact` file lists. A host file
+/// mints a SCOPED capability, whose grants are exact (`Capability::allows`), so dropping the
+/// one scope [`ikigai_email::CAP_ATTACH`] is the whole of it; `urn:cap:email:send` stays.
+fn without_mail_attach(scopes: Vec<String>) -> Vec<String> {
+    scopes
+        .into_iter()
+        .filter(|scope| scope != ikigai_email::CAP_ATTACH)
+        .collect()
 }
 
 /// The host's space reactor over `root`, firing handlers through `resolver`.
@@ -7315,7 +7338,7 @@ fn watch_root(kernel: Arc<Kernel>, root: PathBuf) {
 
 /// A filesystem watch over a workspace root on behalf of one kernel: on every out-of-band
 /// change under the root (an editor, a deploy replacing a stylesheet, `git checkout`), it
-/// cuts the `urn:file:<rel>` golden thread the change names, so the kernel's cached read of
+/// cuts the `urn:file:<rel>` dependency the change names, so the kernel's cached read of
 /// that file, and every composite over it, recomputes on the next request. A `Sink` through
 /// the kernel already does that for writes it can see; this is the half it cannot.
 ///
@@ -7430,7 +7453,7 @@ fn react_to_file_event(kernel: &Kernel, root: &Path, event: &notify::Event) {
     }
 }
 
-/// Every `urn:file:` golden thread a resident cache entry hangs from, read from the cache's
+/// Every `urn:file:` dependency a resident cache entry hangs from, read from the cache's
 /// own graph face (`urn:kernel:cache as=text/turtle` names each thread with `ik:threadName`).
 /// The kernel offers no enumeration of its threads beyond that face, and no cut by prefix.
 /// A read that fails cuts nothing, and says so: the staleness it leaves is what a rescan is
@@ -7675,7 +7698,7 @@ fn watch_store(kernel: Arc<Kernel>) {
     });
 }
 
-/// The golden thread for a changed `path` under `root`: `urn:file:<rel>` with
+/// The dependency a change to `path` under `root` cuts: `urn:file:<rel>` with
 /// forward-slash separators (matching the `urn:file:{path}` grammar). `None` if
 /// `path` is not under `root`, or is the root itself.
 fn file_thread(root: &Path, path: &Path) -> Option<String> {
@@ -7811,7 +7834,7 @@ fn door_kernel(
         // edge. Beside its chain rather than in `served_space`, so it exists exactly where
         // the resources it issues through exist. The pre-0.1.20 spelling `urn:foaf` reaches
         // it through the `exact` rule in [`base_rules`] — one binding, one cache entry, one
-        // golden thread.
+        // dependency.
         Arc::new(EndpointSpace::new().bind(Exact::new(foaf::RESOURCE), foaf::Foaf))
             as Arc<dyn Space>,
         Arc::new(http_space()) as Arc<dyn Space>,
@@ -11703,6 +11726,91 @@ mod space_authority_tests {
         // A file listing no scopes is no grant — the default applies, not an empty authority.
         std::fs::write(authority.join("jobs"), "# nothing yet\n\n").unwrap();
         assert_eq!(host_space_authority(&authority, "jobs"), None);
+    }
+
+    /// The public contact path never gains mail attachments (ledger #3027): whatever the
+    /// host's `contact` file lists, the handler's authority cannot attach, and an
+    /// `urn:email:send` it issues with `attach` is refused before anything is read or sent.
+    #[test]
+    fn the_contact_handler_can_send_mail_but_never_attach() {
+        use ikigai_core::{ArgRef, FnEndpoint, Representation};
+        let (_spaces, authority) = scratch("contact-attach");
+        let contact = contactblock::CONTACT_SPACE;
+        for listed in [
+            "urn:cap:email:send\nurn:cap:email:attach\nurn:cap:fs:read\n",
+            "urn:cap:email:attach\nurn:cap:email:send\n",
+        ] {
+            std::fs::write(authority.join(contact), listed).unwrap();
+            let granted = host_space_authority(&authority, contact).expect("a grant");
+            assert!(granted.allows(ikigai_email::CAP_SEND), "{listed}");
+            assert!(!granted.allows(ikigai_email::CAP_ATTACH), "{listed}");
+            // Another space's file is minted as it stands.
+            std::fs::write(authority.join("jobs"), listed).unwrap();
+            let jobs = host_space_authority(&authority, "jobs").unwrap();
+            assert!(jobs.allows(ikigai_email::CAP_ATTACH), "{listed}");
+        }
+
+        // Through the endpoint, under the contact handler's authority.
+        std::fs::write(
+            authority.join(contact),
+            "urn:cap:email:send\nurn:cap:email:attach\n",
+        )
+        .unwrap();
+        let granted = host_space_authority(&authority, contact).unwrap();
+        struct Rec(std::sync::Mutex<Vec<ikigai_email::Outgoing>>);
+        impl ikigai_email::MailTransport for Rec {
+            fn deliver(
+                &self,
+                message: &ikigai_email::Outgoing,
+            ) -> std::result::Result<String, ikigai_email::MailError> {
+                self.0.lock().unwrap().push(message.clone());
+                Ok("250".to_string())
+            }
+        }
+        let mail = Arc::new(Rec(std::sync::Mutex::new(Vec::new())));
+        let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let space = ikigai_email::space(
+            ikigai_email::EmailConfig {
+                from: "site@example.com".to_string(),
+                ..ikigai_email::EmailConfig::default()
+            },
+            mail.clone(),
+        )
+        .bind(Exact::new("urn:test:server.key"), {
+            let read = read.clone();
+            FnEndpoint::new("key", move |_| {
+                read.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    b"k".to_vec(),
+                ))
+            })
+        });
+        #[allow(clippy::disallowed_methods)]
+        // internal: a test fixture's kernel; it routes no user arguments
+        let kernel = Kernel::new(Arc::new(space));
+        let inquiry = |attach: Option<&str>| {
+            let mut request = Request::new(Verb::Sink, Iri::parse("urn:email:send").unwrap())
+                .with_arg("to", ArgRef::Inline(b"owner@example.com".to_vec()))
+                .with_arg("subject", ArgRef::Inline(b"Inquiry".to_vec()))
+                .with_arg("content", ArgRef::Inline(b"Hello".to_vec()));
+            if let Some(attach) = attach {
+                request = request.with_arg("attach", ArgRef::Inline(attach.as_bytes().to_vec()));
+            }
+            futures::executor::block_on(kernel.issue(request, &granted))
+        };
+        let err = inquiry(Some("urn:test:server.key")).unwrap_err();
+        assert!(
+            matches!(&err, Error::Denied(_)) && err.to_string().contains(ikigai_email::CAP_ATTACH),
+            "{err:?}"
+        );
+        assert!(
+            !read.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing was read"
+        );
+        assert!(mail.0.lock().unwrap().is_empty(), "nothing was sent");
+        inquiry(None).expect("the inquiry itself still goes out");
+        assert_eq!(mail.0.lock().unwrap().len(), 1);
     }
 
     /// A name that is not a single path segment never becomes a filename, so nothing a

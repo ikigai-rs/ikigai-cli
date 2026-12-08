@@ -72,10 +72,10 @@ common case stays clean). Now demonstrable, because the mount creates the variat
 
 ## Open decisions / risks
 
-- **Cache & golden threads across the boundary.** A remote result's threads live on
+- **Cache & dependencies across the boundary.** A remote result's threads live on
   the remote kernel; the local kernel can't cut them. v1: treat a remote result as
   **time-bounded or uncacheable locally** (fold in the reported `CacheStatus` but
-  don't trust local golden-thread invalidation for it). Revisit with a
+  don't trust a local cut to invalidate it). Revisit with a
   remote-invalidation signal later.
 - **Capability at the mount.** The forward carries `inv.capability`; the server
   clamps to its authenticated principal (IPC = peercred owner ≈ root; QUIC = the

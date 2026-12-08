@@ -51,8 +51,9 @@ Ordered by what blocks `ikigai --version`, then `ikigai -c` against a QUIC serve
 0.5.11 (RocksDB, through `oxigraph`'s `rocksdb` feature, which `ikigai-embedded` turns on
 unconditionally) both compiled. `oxrocksdb-sys` runs `bindgen`, so it needs **libclang**, which
 the runner image ships; a person building on their own machine needs the Visual Studio C++ build
-tools AND an LLVM install (`LIBCLANG_PATH` if it is not found). `aws-lc-sys` is in the lockfile but
-not in this build's graph. The `store` feature (`ikigai-store` persistent) was not built.
+tools AND an LLVM install (`LIBCLANG_PATH` if it is not found). `aws-lc-sys` is in this build's graph
+since ledger #2014 (`ikigai-quic` moved to rustls's aws-lc-rs provider for the post-quantum
+hybrid key exchange); it builds with `cc` and prebuilt NASM objects, no cmake or nasm install. The `store` feature (`ikigai-store` persistent) was not built.
 
 ### Blocks or degrades `ikigai -c` against a QUIC server
 

@@ -14,11 +14,18 @@ async-trait = "0.1"
 ikigai-core = { workspace = true }
 ikigai-resolve = { workspace = true }
 ikigai-wire = { workspace = true }
-# The `ring` crypto provider everywhere — no cmake/nasm toolchain needed, so it
-# builds portably in CI (unlike the default `aws-lc-rs`).
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] } # tls12: the HTTPS face (`https_server_tls`) also speaks TLS 1.2; QUIC stays 1.3-only
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# ONE crypto provider, aws-lc-rs, everywhere in this crate (ledger #2014): rustls's ring
+# provider has no ML-KEM, so a door on it negotiates classical X25519 only and a recorded
+# session is open to harvest-now-decrypt-later. aws-lc-rs offers the X25519MLKEM768 hybrid
+# first (see `provider()` in src/lib.rs) and still accepts a client that offers only X25519.
+# Its C library (aws-lc-sys) builds with the `cc` crate and the platform's C compiler alone:
+# no cmake, and no nasm on Windows (`prebuilt-nasm`, which quinn-proto's `aws-lc-rs` feature
+# enables too). `ring` was chosen here once to avoid a cmake/nasm toolchain that recent
+# aws-lc-sys no longer needs. Nothing in this crate links ring any more; rcgen and the
+# stateless-reset HMAC use aws-lc-rs as well, so the tree carries one C crypto library.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] } # tls12: the HTTPS face (`https_server_tls`) also speaks TLS 1.2; QUIC stays 1.3-only
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls-pemfile = "2"
 # A pinned client certificate's validity window (notBefore, notAfter), honored at the
 # handshake (ledger #1826): rustls hands a custom verifier the DER and the time, never the
@@ -39,8 +46,10 @@ socket2 = "0.6"
 # The server's STATELESS-RESET key as an HMAC key (ledger #1092): derived from the server's
 # own identity, so a restarted server resets the connections its predecessor held and a
 # client heals at once instead of waiting out the idle timeout. Already in the tree through
-# quinn's and rustls's `ring` features; declared directly to construct `hmac::Key`.
-ring = "0.17"
+# quinn's and rustls's `aws-lc-rs` features; declared directly for `hmac` (HMAC-SHA256, the
+# same bytes ring computed, so a restarted server on this release resets an older one's
+# connections). The features are quinn-proto's own.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # quinn does not re-export `HashedConnectionIdGenerator`: the server's connection IDs must be
 # keyed on its identity too, or a restarted server REJECTS the old IDs as not its own and
 # drops their packets without resetting (ledger #1092). `from_key` is the API used; the floor

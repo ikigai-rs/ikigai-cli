@@ -54,7 +54,7 @@
 //!   strict page CSP and its companion headers ([`SecurityHeaders::html_door`]) and refuses a
 //!   write another origin started ([`OriginCheck`]).
 //! - **server push**: with [`EdgeConfig::push`] set, one `GET` of the push path holds an
-//!   event stream open and tells the page when a golden thread its reads rest on is cut —
+//!   event stream open and tells the page when a thread its reads depend on is cut —
 //!   see [`push`].
 //! - **streams** (ledger #2244): an answer is read through the kernel's body path and written
 //!   as it is read, framed by `Content-Length` when its length is known and chunked when not,
@@ -538,8 +538,8 @@ pub struct EdgeConfig {
     /// Connections served at once; one past it is answered `503`. Default
     /// [`DEFAULT_MAX_CONNECTIONS`]. `0` refuses every connection.
     pub max_connections: usize,
-    /// Server push: an event stream at [`PushConfig::path`] that tells a page when a golden
-    /// thread its reads rest on is cut. `None` (the default) serves no stream, and the path is
+    /// Server push: an event stream at [`PushConfig::path`] that tells a page when a thread
+    /// its reads depend on is cut. `None` (the default) serves no stream, and the path is
     /// routed like any other. See [`push`].
     pub push: Option<PushConfig>,
     /// Send credential-shaped reads as `private, no-store`, preserving kernel caching,
@@ -2813,8 +2813,8 @@ const CREDENTIAL_HEADERS: [(&str, &str); 2] =
 /// facts [`cache_control_of`] needs and the representation does not carry on its own.
 #[derive(Clone, Copy, Debug)]
 struct Freshness {
-    /// Nothing but the passage of time can change this answer: every golden thread it hangs
-    /// from is its OWN target, and the resource declares verbs, none of them mutating — so no
+    /// Nothing but the passage of time can change this answer: every member of its dependency
+    /// set is its OWN target, and the resource declares verbs, none of them mutating — so no
     /// write can cut it, here or through a sibling. See [`self_contained`].
     self_contained: bool,
     /// Any caller would have been handed this answer: the request's capability is the one it
@@ -2836,9 +2836,10 @@ struct Freshness {
 /// each cacheable one prefixed `public` when any caller would get the same answer and
 /// `private` when the request's credentials shaped it.
 ///
-/// ★ **`Never` is `no-cache`, never `immutable`.** Kernel `Never` means "valid until a golden
-/// thread is cut, for as long as this kernel runs". HTTP `immutable` means "the bytes at this
-/// URL never change: do not revalidate, ever, across every restart and upgrade of the server".
+/// ★ **`Never` is `no-cache`, never `immutable`.** Kernel `Never` means "valid until a member
+/// of its dependency set is cut, for as long as this kernel runs". HTTP `immutable` means "the
+/// bytes at this URL never change: do not revalidate, ever, across every restart and upgrade of
+/// the server".
 /// Three things in the kernel make the first strictly weaker than the second:
 /// - since core 0.1.73 every cacheable answer hangs from its own target's thread, so a
 ///   `Never` answer with NO threads does not reach this function at all;
