@@ -21,7 +21,20 @@ fn scratch(case: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("iki-ka-{}-{case}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(config_home(&dir)).unwrap();
+    // The door refuses authority from anything group- or world-writable, so the test sets its
+    // own modes rather than depend on the umask it runs under.
+    for d in [dir.clone(), dir.join("config"), config_home(&dir)] {
+        private(&d, 0o700);
+    }
     dir
+}
+fn private(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+fn write_private(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    private(path, 0o600);
 }
 fn config_home(home: &Path) -> PathBuf {
     home.join("config").join("ikigai")
@@ -128,28 +141,46 @@ fn the_flagless_command_writes_p256_and_the_flag_chooses_p384() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The refusal of another value: a usage error, so exit 2 with the `ikigai:` line FIRST, naming
+/// both accepted values, and the usage text after it (as every usage error prints it).
+fn assert_refused(out: &Output, what: &str) {
+    assert_eq!(out.status.code(), Some(2), "{what}: a usage error exits 2");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first = err.lines().next().unwrap_or_default();
+    assert_eq!(
+        first,
+        "ikigai: unknown key algorithm \"rsa\": the accepted values are `ecdsa-p256` and `ecdsa-p384`",
+        "{what}: the first stderr line"
+    );
+    assert!(err.contains("usage:"), "{what}: the usage text follows");
+}
+
 #[test]
 fn another_value_is_refused_before_anything_is_written() {
     let home = scratch("bad");
     let dir = home.join("x");
+    let d = dir.to_str().unwrap();
+    let out = run(
+        &home,
+        &["cert", "generate", "--dir", d, "--key-algorithm", "rsa"],
+    );
+    assert_refused(&out, "cert generate");
+    assert!(!dir.exists(), "nothing was written, not even the directory");
+
     let out = run(
         &home,
         &[
             "cert",
-            "generate",
-            "--dir",
-            dir.to_str().unwrap(),
+            "add-client",
+            "alice",
+            "--cert-dir",
+            d,
             "--key-algorithm",
             "rsa",
         ],
     );
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("ecdsa-p256") && err.contains("ecdsa-p384"),
-        "{err}"
-    );
-    assert!(!dir.exists(), "nothing was written, not even the directory");
+    assert_refused(&out, "cert add-client");
+    assert!(!dir.exists(), "add-client wrote nothing either");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -308,22 +339,20 @@ fn a_p384_identity_is_enrolled_beside_the_old_one_for_the_same_principal() {
         fingerprint(&certs.join("clients/old.crt")),
         fingerprint(&certs.join("clients/new.crt")),
     );
-    std::fs::write(
-        config_home(&home).join("grants.json"),
+    write_private(
+        &config_home(&home).join("grants.json"),
         r#"{"reader": ["urn:cap:space:read"]}"#,
-    )
-    .unwrap();
-    let enrol = |entries: &str| {
-        std::fs::write(
-            config_home(&home).join("clients.json"),
-            format!(r#"{{"clients": {{{entries}}}}}"#),
-        )
-        .unwrap();
+    );
+    let enroll = |entries: &str| {
+        write_private(
+            &config_home(&home).join("clients.json"),
+            &format!(r#"{{"clients": {{{entries}}}}}"#),
+        );
     };
     let entry = |fp: &str| {
         format!(r#""{fp}": {{"grant": "reader", "principal": "urn:collab:participant:alice"}}"#)
     };
-    enrol(&format!("{},{}", entry(&old), entry(&new)));
+    enroll(&format!("{},{}", entry(&old), entry(&new)));
     let (_door, target) = serve(&home, &certs);
 
     let want = Some("urn:collab:participant:alice".to_string());
@@ -345,9 +374,17 @@ fn a_p384_identity_is_enrolled_beside_the_old_one_for_the_same_principal() {
     assert_eq!(t256, t384, "same refusal text");
 
     // Retire the old identity: only the new one connects.
-    enrol(&entry(&new));
+    enroll(&entry(&new));
     let out = ask_as(&home, &certs, "old", &target);
-    assert!(principal_of(&out).is_none(), "the old identity is retired");
+    assert!(!out.status.success(), "the old identity is retired");
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).to_string()
+        ),
+        (c256, t256),
+        "the retired identity gets exactly the refusal an unenrolled client gets"
+    );
     assert_eq!(principal_of(&ask_as(&home, &certs, "new", &target)), want);
     let _ = std::fs::remove_dir_all(&home);
 }

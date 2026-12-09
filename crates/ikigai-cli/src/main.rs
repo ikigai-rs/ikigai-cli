@@ -8950,3 +8950,29 @@ fn private_socket_dir(case: &str) -> std::path::PathBuf {
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
     dir
 }
+
+/// The cli checks `--key-algorithm` by spelling (a build without `quic` must word the refusal
+/// too), and `ikigai_quic::KeyAlgorithm`'s `FromStr` words the same refusal. One sentence,
+/// held equal here (ledger #4709).
+#[cfg(all(test, feature = "embedded", feature = "quic"))]
+mod key_algorithm_tests {
+    use super::key_algorithm;
+    use ikigai_quic::KeyAlgorithm;
+
+    #[test]
+    fn the_cli_refusal_is_the_library_refusal() {
+        for bad in ["rsa", "ECDSA-P256", "ecdsa-p521", "", "ml-dsa-65"] {
+            let cli = key_algorithm(Some(bad.to_string())).unwrap_err();
+            let lib = bad.parse::<KeyAlgorithm>().unwrap_err().to_string();
+            assert_eq!(cli, lib, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_cli_accepts_exactly_what_the_library_parses() {
+        for algorithm in [KeyAlgorithm::EcdsaP256, KeyAlgorithm::EcdsaP384] {
+            let spelled = key_algorithm(Some(algorithm.to_string())).unwrap();
+            assert_eq!(spelled.parse::<KeyAlgorithm>(), Ok(algorithm));
+        }
+    }
+}

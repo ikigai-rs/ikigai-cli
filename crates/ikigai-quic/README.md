@@ -27,6 +27,18 @@ the server requires and pins the client's. A wrong pin fails the handshake. The
 subject name is cosmetic; only the certificate identity is pinned (signature
 checking is delegated to the `aws-lc-rs` crypto provider).
 
+`generate()` writes an ECDSA P-256 key, as it always has. `generate_with(KeyAlgorithm)`
+chooses the key: `KeyAlgorithm::EcdsaP256` (the default) or `KeyAlgorithm::EcdsaP384`
+(ECDSA over SHA-384, for a policy that asks for the CNSA classical suite). `KeyAlgorithm`
+parses from and displays as `ecdsa-p256` / `ecdsa-p384`, and is `#[non_exhaustive]` so a
+post-quantum signature can join it later. A door and a client of either key connect in any
+pairing, and the fingerprint a door enrolls (`fingerprint_of_pem`) is the SHA-256 of the
+certificate's DER whatever the key.
+
+```rust
+let id = ikigai_quic::generate_with(ikigai_quic::KeyAlgorithm::EcdsaP384);
+```
+
 ## Capability- and tenant-on-the-wire
 
 The mTLS handshake authenticates *which* client cert connected, so `serve` mints a

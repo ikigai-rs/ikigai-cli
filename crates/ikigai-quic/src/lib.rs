@@ -138,8 +138,8 @@ pub fn generate() -> Identity {
 /// validity window and PEM forms are the same whatever the key.
 pub fn generate_with(algorithm: KeyAlgorithm) -> Identity {
     let alg = match algorithm {
+        KeyAlgorithm::EcdsaP256 => &rcgen::PKCS_ECDSA_P256_SHA256,
         KeyAlgorithm::EcdsaP384 => &rcgen::PKCS_ECDSA_P384_SHA384,
-        _ => &rcgen::PKCS_ECDSA_P256_SHA256,
     };
     let key_pair = rcgen::KeyPair::generate_for(alg).expect("key generation");
     let cert = rcgen::CertificateParams::new(vec!["ikigai".to_string()])
