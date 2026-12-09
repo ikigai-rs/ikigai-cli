@@ -45,7 +45,11 @@ fn default_path(name: &str, certs: &Certs) -> Result<PathBuf, String> {
 /// Generate a server and a client identity into `dir_override` (else the default
 /// quic directory), created `0700`, keys `0600`. Refuses to overwrite unless
 /// `force`. Returns the directory.
-pub fn generate(force: bool, dir_override: Option<PathBuf>) -> Result<PathBuf, String> {
+pub fn generate(
+    force: bool,
+    dir_override: Option<PathBuf>,
+    algorithm: ikigai_quic::KeyAlgorithm,
+) -> Result<PathBuf, String> {
     let dir = match dir_override {
         Some(d) => d,
         None => dir()?,
@@ -78,8 +82,8 @@ pub fn generate(force: bool, dir_override: Option<PathBuf>) -> Result<PathBuf, S
     }
 
     for (name, identity) in [
-        ("server", ikigai_quic::generate()),
-        ("client", ikigai_quic::generate()),
+        ("server", ikigai_quic::generate_with(algorithm)),
+        ("client", ikigai_quic::generate_with(algorithm)),
     ] {
         write(
             &dir.join(format!("{name}.crt")),
@@ -175,14 +179,19 @@ pub fn trusted_client_cert(certs: &Certs) -> Result<String, String> {
 /// Mint an additional client identity into `<certdir>/clients/<name>.{crt,key}`.
 /// The server trusts every `clients/*.crt` (see [`trusted_clients`]), so this
 /// adds a principal without disturbing the existing certs. Returns the `.crt` path.
-pub fn add_client(name: &str, certs: &Certs, force: bool) -> Result<PathBuf, String> {
+pub fn add_client(
+    name: &str,
+    certs: &Certs,
+    force: bool,
+    algorithm: ikigai_quic::KeyAlgorithm,
+) -> Result<PathBuf, String> {
     if name.is_empty() || name.contains('/') || name.contains("..") {
         return Err(format!("invalid client name: {name:?}"));
     }
     let clients = base_dir(certs)?.join("clients");
     std::fs::create_dir_all(&clients).map_err(|e| format!("create {}: {e}", clients.display()))?;
     restrict(&clients, 0o700)?;
-    let identity = ikigai_quic::generate();
+    let identity = ikigai_quic::generate_with(algorithm);
     let crt = clients.join(format!("{name}.crt"));
     write(&crt, &identity.cert_pem, 0o600, force)?;
     write(

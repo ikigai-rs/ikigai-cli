@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+**QUIC identities take a key algorithm** (ledger #4709). `ikigai cert generate --key-algorithm
+ecdsa-p256|ecdsa-p384` (and `cert add-client`, same flag) chooses the key; the default is
+`ecdsa-p256`, unchanged. Another value is refused before anything is written. New in
+`ikigai-quic`: `KeyAlgorithm` (`#[non_exhaustive]`) and `generate_with`; `generate()` still
+writes P-256. The README describes re-enrolling a client with an overlap (two fingerprints, one
+principal) and re-pinning a re-keyed door.
+The upgrade test's fixture (a throwaway 0.7.0 certificate and its private key) and the one test
+that reads it stay in the repository and are not part of the published `ikigai-quic` crate.
+
+**Upgrade:** nothing persisted changes shape and existing P-256 identities keep working (a test
+connects this build, as door and as client, to an identity written by the published 0.7.0). A
+P-384 identity presented to an OLDER door or client works: measured against ikigai-cli 0.7.0 as
+published on crates.io, a 0.7.0 door admits an enrolled P-384 client as its principal, a 0.7.0
+client connects to a P-384 door it pins, and 0.7.0 itself serves and connects with P-384
+certificate files. Releases before 0.7.0 were not measured.
+
 **Layers HTTPS tokens expire, follow their certificate, and can be bound to it** (cli PR 777,
 ledger #4544). A token minted with `ikigai layers-token mint` now has a lifetime:
 `--lifetime <n>d|<n>h`, 90 days by default and 365 at most, and `mint` and `list` show when it

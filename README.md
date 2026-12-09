@@ -105,6 +105,35 @@ trusted certificate without one, start the door with `--allow-unenrolled`: each 
 then served under the one `--cap` ceiling, or, with no `--cap`, in its own writable workspace,
 and the door prints a warning saying so. (Before this release that posture was the default.)
 
+**The identity's key algorithm** (ledger #4709). `ikigai cert generate [--dir DIR] [--force]
+--key-algorithm ecdsa-p256|ecdsa-p384` chooses the key of the identities it writes. The default,
+with the flag absent, is `ecdsa-p256`, as before. `ecdsa-p384` (signed with ECDSA over SHA-384) is
+worth choosing when a policy asks for the CNSA classical suite; it buys nothing against a quantum
+computer, which breaks both. Any other value is refused before anything is written, naming the
+two. The files, modes, name and validity window are the same, and the fingerprint a door enrolls
+is still the SHA-256 of the certificate's DER. `ikigai cert add-client` takes the same flag. A
+door and a client of either key connect in any pairing. In Rust: `ikigai_quic::generate_with`
+and `KeyAlgorithm` (`generate()` still writes P-256).
+
+*Re-enrolling a client on a new key, with an overlap.* One principal can hold two certificates at
+once: `clients.json` keys an entry by fingerprint, and two entries may carry the same `principal`
+and grant.
+
+1. `ikigai cert add-client alice-2026 --key-algorithm ecdsa-p384` and note the fingerprint.
+2. Add a second entry for that fingerprint beside the old one, with the same `grant` and
+   `principal`. The door reads both files at every handshake, so no restart.
+3. Move the client to the new `.crt` and `.key`. Both identities connect as the same principal
+   meanwhile.
+4. When nothing uses the old one, delete its `clients.json` entry (and its `clients/<name>.crt`).
+   Its next connection is refused.
+
+*Re-keying a door.* A client pins the door's certificate exactly, so a door that changes its key
+is refused by every client until each pins the new one. Generate the new set with
+`ikigai cert generate --dir <new> --key-algorithm ecdsa-p384`, give every client the new
+`server.crt`, then switch the door to the new `server.{crt,key}`. There is no overlap for a door:
+a client pins one certificate, so move clients and door in one window, or run the new door on a
+second address first and move clients to it.
+
 A `quic://host:port` target selects QUIC; a plain path stays a Unix socket. Each
 side presents its own self-signed cert and pins the exact peer cert — no CA. On
 the same machine both default to the generated certs; to attach from another

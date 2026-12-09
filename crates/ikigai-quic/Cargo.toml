@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+# A throwaway test key must not ship in the crate: the fixture, and the one test that reads it.
+exclude = ["tests/fixtures/", "tests/published_identity.rs"]
 
 [dependencies]
 # `Resolver` is an `async_trait`, so overriding its async methods (`issue_as_async`,

@@ -269,7 +269,12 @@ usage:
   ikigai --react               run the space reactor in this session — claims and executes tuples
                                dropped in the workspace. OFF by default; the daemon is the worker
   ikigai cert generate         create the pinned QUIC certificates (--dir <d> for a dedicated set)
+                               --key-algorithm ecdsa-p256|ecdsa-p384: the identities' key (default
+                               ecdsa-p256; ecdsa-p384 for a CNSA-aligned classical key, signed
+                               with SHA-384). The fingerprint is the SHA-256 of the DER either way
   ikigai cert add-client <n>   mint an extra client identity into clients/<n>.{crt,key}
+                               (--key-algorithm as above; a new one enrolled beside the old is the
+                               re-enrollment overlap, see README)
   ikigai serve <q> --layers-https <addr>
                                a door hosting layers also serves participant verbs over HTTPS
                                at <addr> (or `layers.https`, instance-scoped as
@@ -563,6 +568,8 @@ enum Mode {
     },
     CertGenerate {
         force: bool,
+        /// `--key-algorithm ecdsa-p256|ecdsa-p384`; absent, ecdsa-p256.
+        algorithm: String,
         /// `--dir <d>`: write the pair into `<d>` instead of the default quic dir, so a
         /// dedicated identity (a calendar server, say) doesn't clobber the default pair.
         dir: Option<String>,
@@ -576,6 +583,7 @@ enum Mode {
         name: String,
         cert_dir: Option<String>,
         force: bool,
+        algorithm: String,
     },
     /// `layers-token mint|list|revoke`: the bearer tokens of a layer door's HTTPS front (see
     /// `ikigai_embedded::tokens`).
@@ -1543,9 +1551,11 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
             Some("generate") => {
                 let mut force = false;
                 let mut dir = None;
+                let mut algorithm = "ecdsa-p256".to_string();
                 while let Some(arg) = argv.next() {
                     match arg.as_str() {
                         "--force" => force = true,
+                        "--key-algorithm" => algorithm = key_algorithm(argv.next())?,
                         "--dir" => {
                             dir = Some(
                                 argv.next()
@@ -1557,15 +1567,21 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                         }
                     }
                 }
-                Ok(Some(Mode::CertGenerate { force, dir }))
+                Ok(Some(Mode::CertGenerate {
+                    force,
+                    algorithm,
+                    dir,
+                }))
             }
             Some("add-client") => {
                 let mut name = None;
                 let mut cert_dir = None;
                 let mut force = false;
+                let mut algorithm = "ecdsa-p256".to_string();
                 while let Some(arg) = argv.next() {
                     match arg.as_str() {
                         "--force" => force = true,
+                        "--key-algorithm" => algorithm = key_algorithm(argv.next())?,
                         "--cert-dir" => {
                             cert_dir = Some(
                                 argv.next()
@@ -1591,6 +1607,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
                     name,
                     cert_dir,
                     force,
+                    algorithm,
                 }))
             }
             Some(other) => Err(format!("unknown `cert` subcommand: {other}")),
@@ -2403,12 +2420,17 @@ fn main() {
                 mounts,
             )
         }
-        Mode::CertGenerate { force, dir } => cert_generate(force, dir),
+        Mode::CertGenerate {
+            force,
+            algorithm,
+            dir,
+        } => cert_generate(force, dir, algorithm),
         Mode::CertAddClient {
             name,
             cert_dir,
             force,
-        } => cert_add_client(&name, cert_dir, force),
+            algorithm,
+        } => cert_add_client(&name, cert_dir, force, algorithm),
         Mode::LayersToken(command) => layers_token(command),
         Mode::InquiryImport { from, days } => inquiry_import(&from, days),
         Mode::Serve {
@@ -4397,11 +4419,28 @@ fn stdin_ended_empty() -> bool {
     false
 }
 
+/// The value of `--key-algorithm`, refused before anything is written unless it is one of the
+/// two spellings every face shares. Checked here by spelling so a build without `quic` words
+/// the refusal the same way.
+fn key_algorithm(value: Option<String>) -> Result<String, String> {
+    match value.as_deref() {
+        Some(v @ ("ecdsa-p256" | "ecdsa-p384")) => Ok(v.to_string()),
+        Some(other) => Err(format!(
+            "unknown key algorithm {other:?}: the accepted values are `ecdsa-p256` and `ecdsa-p384`"
+        )),
+        None => Err("--key-algorithm needs a value: `ecdsa-p256` or `ecdsa-p384`".to_string()),
+    }
+}
+
 // --- `cert generate` --------------------------------------------------------
 
 #[cfg(all(feature = "embedded", feature = "quic"))]
-fn cert_generate(force: bool, dir: Option<String>) -> ! {
-    match quic::generate(force, dir.map(std::path::PathBuf::from)) {
+fn cert_generate(force: bool, dir: Option<String>, algorithm: String) -> ! {
+    match quic::generate(
+        force,
+        dir.map(std::path::PathBuf::from),
+        algorithm.parse().expect("validated at parse"),
+    ) {
         Ok(dir) => {
             println!(
                 "wrote server.{{crt,key}} and client.{{crt,key}} to {}",
@@ -4421,12 +4460,17 @@ fn cert_generate(force: bool, dir: Option<String>) -> ! {
 }
 
 #[cfg(all(feature = "embedded", feature = "quic"))]
-fn cert_add_client(name: &str, cert_dir: Option<String>, force: bool) -> ! {
+fn cert_add_client(name: &str, cert_dir: Option<String>, force: bool, algorithm: String) -> ! {
     let certs = Certs {
         cert_dir,
         ..Default::default()
     };
-    match quic::add_client(name, &certs, force) {
+    match quic::add_client(
+        name,
+        &certs,
+        force,
+        algorithm.parse().expect("validated at parse"),
+    ) {
         Ok(path) => {
             println!("wrote a new client identity to {}", path.display());
             println!(
@@ -4460,13 +4504,13 @@ fn cert_add_client(name: &str, cert_dir: Option<String>, force: bool) -> ! {
 }
 
 #[cfg(all(feature = "embedded", not(feature = "quic")))]
-fn cert_generate(_force: bool, _dir: Option<String>) -> ! {
+fn cert_generate(_force: bool, _dir: Option<String>, _algorithm: String) -> ! {
     eprintln!("ikigai: `cert generate` needs the `quic` feature");
     std::process::exit(1);
 }
 
 #[cfg(all(feature = "embedded", not(feature = "quic")))]
-fn cert_add_client(_name: &str, _cert_dir: Option<String>, _force: bool) -> ! {
+fn cert_add_client(_name: &str, _cert_dir: Option<String>, _force: bool, _algorithm: String) -> ! {
     eprintln!("ikigai: `cert add-client` needs the `quic` feature");
     std::process::exit(1);
 }
@@ -8905,4 +8949,30 @@ fn private_socket_dir(case: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("iks-{}-{case}", std::process::id()));
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
     dir
+}
+
+/// The cli checks `--key-algorithm` by spelling (a build without `quic` must word the refusal
+/// too), and `ikigai_quic::KeyAlgorithm`'s `FromStr` words the same refusal. One sentence,
+/// held equal here (ledger #4709).
+#[cfg(all(test, feature = "embedded", feature = "quic"))]
+mod key_algorithm_tests {
+    use super::key_algorithm;
+    use ikigai_quic::KeyAlgorithm;
+
+    #[test]
+    fn the_cli_refusal_is_the_library_refusal() {
+        for bad in ["rsa", "ECDSA-P256", "ecdsa-p521", "", "ml-dsa-65"] {
+            let cli = key_algorithm(Some(bad.to_string())).unwrap_err();
+            let lib = bad.parse::<KeyAlgorithm>().unwrap_err().to_string();
+            assert_eq!(cli, lib, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_cli_accepts_exactly_what_the_library_parses() {
+        for algorithm in [KeyAlgorithm::EcdsaP256, KeyAlgorithm::EcdsaP384] {
+            let spelled = key_algorithm(Some(algorithm.to_string())).unwrap();
+            assert_eq!(spelled.parse::<KeyAlgorithm>(), Ok(algorithm));
+        }
+    }
 }

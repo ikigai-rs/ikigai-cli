@@ -3167,12 +3167,14 @@ dependencies = [
  "oxttl",
  "ratatui",
  "rcgen",
+ "rustls-pemfile",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
  "toml 0.8.23",
+ "x509-parser",
 ]
 
 [[package]]
