@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**Wire v10 pipe design** (ledger #4833). The [design note](docs/design/wire-v10-pipes.md)
+reproduces the existing frame-limit refusal and records the forwarding API work needed
+before large bodies can travel through connected CLI pipes. Runtime behavior is unchanged.
+
 **QUIC identities take a key algorithm** (ledger #4709). `ikigai cert generate --key-algorithm
 ecdsa-p256|ecdsa-p384` (and `cert add-client`, same flag) chooses the key; the default is
 `ecdsa-p256`, unchanged. Another value is refused before anything is written. New in
