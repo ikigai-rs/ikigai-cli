@@ -8,6 +8,8 @@ ecdsa-p256|ecdsa-p384` (and `cert add-client`, same flag) chooses the key; the d
 `ikigai-quic`: `KeyAlgorithm` (`#[non_exhaustive]`) and `generate_with`; `generate()` still
 writes P-256. The README describes re-enrolling a client with an overlap (two fingerprints, one
 principal) and re-pinning a re-keyed door.
+The upgrade test's fixture (a throwaway 0.7.0 certificate and its private key) and the one test
+that reads it stay in the repository and are not part of the published `ikigai-quic` crate.
 
 **Upgrade:** nothing persisted changes shape and existing P-256 identities keep working (a test
 connects this build, as door and as client, to an identity written by the published 0.7.0). A
