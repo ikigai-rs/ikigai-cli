@@ -332,7 +332,8 @@ impl<L: Fn(&str) + Send + Sync> Endpoint for Shadow<L> {
             .input(
                 ArgSpec::new("min-age")
                     .summary("Minimum tuple age in seconds, defaulting to the host setting.")
-                    .optional(),
+                    .optional()
+                    .class("http://www.w3.org/2001/XMLSchema#nonNegativeInteger"),
             )
             .output("text/plain")
     }
