@@ -323,6 +323,7 @@ pub fn check() -> Result<(), String> {
     crate::booking::check()?;
     // After the intakes: `inquiry.json`'s key file must agree with theirs.
     crate::inquiry::check()?;
+    crate::inquiry_holding::check()?;
     // The retry policy's values are read here too, so an unusable one stops the host
     // before it dials anything (ledger #3383).
     crate::retry::RetryPolicy::from_config().map(|_| ())

@@ -116,6 +116,9 @@ example `urn:iki:foaf`'s HTML face, from the operator's `urn:file:foaf.xsl`).
   the full usage text after it, as every other usage error prints it. No color is added.
 - A refused `intakes.json` stops startup with exit 2 and a plain `ikigai:` sentence naming
   the file, the row's position and ID (when available), and the reason. No color is added.
+- A refused `inquiry-holding.json` stops startup with exit 2 and a plain `ikigai:` diagnostic
+  naming the file and the invalid setting when it can be identified. Holding shadow logs use
+  the words `would-be-class`, `score` and `reason`, with no color or terminal control sequences.
 - A refused `[secret]` section in `config.toml` stops startup with exit 2: one `ikigai:` line
   naming the file, then ikigai-secret's sentence, with one `- ` line per problem, each naming
   the setting or route it is about. A section TOML cannot read names the file's line number. A

@@ -5104,7 +5104,7 @@ fn serve_quic(
         let kernel = std::sync::Arc::new(ikigai_embedded::served_kernel_hosting(
             "Remote (QUIC)",
             surface,
-            resolved,
+            resolved.clone(),
             layers.as_ref().map(|hosted| &hosted.host),
         ));
         // And ONE workspace watch for that kernel, started before the banner, so a file
@@ -5182,6 +5182,7 @@ fn serve_quic(
         let bound = socket
             .local_addr()
             .map_err(|e| format!("bind {target}: {e}"))?;
+        let _holding = ikigai_embedded::inquiry_holding::start_for_serve(&resolved)?;
         let target = if addr.port() == 0 {
             format!(
                 "quic://{}",
@@ -5873,7 +5874,7 @@ fn serve_ipc(path: Option<String>, mounts: Mounts) -> ! {
     // this door's cached `urn:file:*` reads hang from (ledger #246).
     let kernel = std::sync::Arc::new(ikigai_embedded::trusted_kernel_with_mounts(
         "Remote (IPC)",
-        resolved,
+        resolved.clone(),
     ));
     let _workspace = watch_served_workspace(&kernel);
     // BIND BEFORE THE BANNER (ledger #430, #1224; the QUIC and HTTP doors already do): the
@@ -5917,6 +5918,13 @@ fn serve_ipc(path: Option<String>, mounts: Mounts) -> ! {
                 shared.gid
             );
             shared.admissions.clone()
+        }
+    };
+    let _holding = match ikigai_embedded::inquiry_holding::start_for_serve(&resolved) {
+        Ok(job) => job,
+        Err(e) => {
+            eprintln!("ikigai: {e}");
+            std::process::exit(2);
         }
     };
     // The banner stays LAST: it is the readiness signal, and a reader may stop at it.
@@ -6148,8 +6156,10 @@ fn serve_http(door: HttpDoor<'_>) -> ! {
     // second process and a mount. Bound once the kernel is the `Arc` it serves, below.
     let names = names.map(ikigai_embedded::names::served);
     let kernel = match &names {
-        Some(layer) => ikigai_embedded::kernel_for_with_names("Remote (HTTP)", resolved, layer),
-        None => ikigai_embedded::kernel_for_with_mounts("Remote (HTTP)", resolved),
+        Some(layer) => {
+            ikigai_embedded::kernel_for_with_names("Remote (HTTP)", resolved.clone(), layer)
+        }
+        None => ikigai_embedded::kernel_for_with_mounts("Remote (HTTP)", resolved.clone()),
     };
     // THE SPILL AND THE UPLOAD ROUTES (ledger #2244), from the config home: a file-backed spill
     // facility over a directory of this door's own, so an upload route takes a body larger than
@@ -6354,6 +6364,13 @@ fn serve_http(door: HttpDoor<'_>) -> ! {
         Err(e) => {
             eprintln!("ikigai: HTTP serve error: could not bind {addr}: {e}");
             std::process::exit(1);
+        }
+    };
+    let _holding = match ikigai_embedded::inquiry_holding::start_for_serve(&resolved) {
+        Ok(job) => job,
+        Err(e) => {
+            eprintln!("ikigai: {e}");
+            std::process::exit(2);
         }
     };
     let addr = listener.local_addr().unwrap_or(addr);
