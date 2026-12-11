@@ -7,7 +7,8 @@
 //! an existing file store (`IKIGAI_SECRETS`, or a secret in the data home's `secrets`
 //! directory) is kept, unchanged, and the host says so once at start; an empty home gets an
 //! `age-file` store sealed to a key the host makes; that store's marker keeps it an `age-file`
-//! store at every later start.
+//! store at every later start. Each interactive start on that store says once that it has no
+//! recovery recipient yet and names the key file; an install from before never hears it.
 //!
 //! Linux only: the platform default store is the file store there (`IKIGAI_SECRETS`), and a
 //! scratch `HOME` does not isolate a Mac's Keychain.
@@ -68,6 +69,20 @@ fn run_with(home: &Path, config: &str, args: &[&str], secrets: Option<&Path>) ->
 /// The start-up line ikigai-secret gives an install from before that keeps its store.
 const NOTICE: &str = "ikigai-secret: secrets stay in the file store, as before. New installs now \
                       get an age-file store";
+
+/// The start-up line for an age-file store sealed only to the host's key file (ledger #4548,
+/// until ledger #4495 brings a recovery recipient).
+const NO_RECOVERY: &str =
+    "ikigai: secrets: the age-file secret store `age-file` has no recovery recipient yet";
+
+/// The no-recovery lines `out` said on stderr.
+fn no_recovery_lines(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| l.contains("no recovery recipient"))
+        .map(str::to_string)
+        .collect()
+}
 
 fn shown(out: &Output) -> String {
     format!(
@@ -292,6 +307,7 @@ fn an_existing_file_store_by_variable_is_kept_and_noticed() {
         "{}",
         shown(&out)
     );
+    assert!(no_recovery_lines(&out).is_empty(), "{}", shown(&out));
     assert_eq!(
         std::fs::read(home.join("secrets/api-token")).unwrap(),
         b"plain-token",
@@ -334,6 +350,7 @@ fn an_existing_file_store_in_the_data_home_is_kept_and_noticed() {
         std::fs::read(store.join("api-token")).unwrap(),
         b"plain-token"
     );
+    assert!(no_recovery_lines(&out).is_empty(), "{}", shown(&out));
     assert!(!store.join(".ikigai-age-file").exists());
     assert!(!home.join("config/secret.key").exists());
     let _ = std::fs::remove_dir_all(home);
@@ -345,6 +362,7 @@ fn an_existing_file_store_in_the_data_home_is_kept_and_noticed() {
 #[test]
 fn an_empty_home_gets_an_age_file_store_that_stays_one() {
     let home = scratch("new-install");
+    let key = home.join("config/secret.key");
     let out = run_with(&home, "", &["--plain"], None);
     assert!(out.status.success(), "{}", shown(&out));
     assert!(
@@ -352,6 +370,16 @@ fn an_empty_home_gets_an_age_file_store_that_stays_one() {
         "{}",
         shown(&out)
     );
+    // Said once, naming the key file and what losing it costs.
+    let said = no_recovery_lines(&out);
+    assert_eq!(said.len(), 1, "{}", shown(&out));
+    assert!(said[0].starts_with(NO_RECOVERY), "{}", shown(&out));
+    assert!(
+        said[0].contains(&format!("the key file {}, ", key.display())),
+        "{}",
+        shown(&out)
+    );
+    assert!(said[0].contains("losing that file loses those secrets"));
     let stored = run_with(
         &home,
         "",
@@ -363,6 +391,8 @@ fn an_empty_home_gets_an_age_file_store_that_stays_one() {
         None,
     );
     assert!(stored.status.success(), "{}", shown(&stored));
+    // A `-c` batch with `--quiet` stays quiet, as every other start-up line does.
+    assert!(no_recovery_lines(&stored).is_empty(), "{}", shown(&stored));
     let store = home.join(".ikigai/secrets");
     let item = std::fs::read(store.join("api-token")).unwrap();
     assert!(
@@ -372,7 +402,6 @@ fn an_empty_home_gets_an_age_file_store_that_stays_one() {
     );
     assert!(!String::from_utf8_lossy(&item).contains("sealed-4548"));
     assert!(store.join(".ikigai-age-file").exists());
-    let key = home.join("config/secret.key");
     let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     let out = run_with(
@@ -394,6 +423,10 @@ fn an_empty_home_gets_an_age_file_store_that_stays_one() {
         "{}",
         shown(&out)
     );
+    // The store the marker keeps is still sealed to the key file alone: said again, once.
+    let said = no_recovery_lines(&out);
+    assert_eq!(said.len(), 1, "{}", shown(&out));
+    assert!(said[0].starts_with(NO_RECOVERY), "{}", shown(&out));
     let _ = std::fs::remove_dir_all(home);
 }
 

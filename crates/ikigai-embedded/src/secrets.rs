@@ -52,6 +52,8 @@ struct Stores {
     routing: Arc<RoutingBackend>,
     /// ikigai-secret's line for an install from before that keeps its store ([`notice`]).
     notice: Option<String>,
+    /// The line for an `age-file` store sealed only to the host's key file ([`no_recovery`]).
+    no_recovery: Option<String>,
 }
 
 /// The checked section and the backend built from it, or the sentence that refused it.
@@ -68,15 +70,21 @@ fn stores() -> &'static Result<Stores, String> {
             })?,
         };
         let build_for = chosen(section.is_some(), home.as_deref(), found);
+        let key = host_key_place();
         let routing = routing_from(
             section.as_ref(),
             home.as_deref(),
             build_for,
-            &host_key_place(),
+            &key,
             &crate::config::config_path_shown(),
         )?;
         let notice = notice_for(section.is_some(), found, routing.config());
-        Ok(Stores { routing, notice })
+        let no_recovery = no_recovery_for(routing.config(), &key);
+        Ok(Stores {
+            routing,
+            notice,
+            no_recovery,
+        })
     })
 }
 
@@ -351,6 +359,48 @@ pub fn notice() -> Option<String> {
     stores().as_ref().ok()?.notice.clone()
 }
 
+/// The one start-up line for an `age-file` store sealed to the host's key file and to nothing
+/// else: it has no recovery recipient yet, it names the key file, and it says that losing that
+/// file loses the secrets. `None` when no store is sealed that way, which is every install from
+/// before that keeps its store.
+pub fn no_recovery() -> Option<String> {
+    stores().as_ref().ok()?.no_recovery.clone()
+}
+
+/// [`no_recovery`] for `config`, with the host key at `key`: one line however many such stores
+/// there are. A store with a configured `recipients` entry has a way back and is not named.
+pub(crate) fn no_recovery_for(config: &SecretConfig, key: &KeyPlace) -> Option<String> {
+    let path = key.0.as_deref()?;
+    let names: Vec<String> = config
+        .stores()
+        .iter()
+        .filter_map(|store| match store.kind() {
+            StoreKind::AgeFile {
+                identity,
+                recipients,
+                ..
+            } if identity == HOST_DEFAULT_IDENTITY && recipients.is_empty() => {
+                Some(format!("`{}`", store.name()))
+            }
+            _ => None,
+        })
+        .collect();
+    let (stores, them) = match names.as_slice() {
+        [] => return None,
+        [one] => (format!("the age-file secret store {one} has"), "its"),
+        many => (
+            format!("the age-file secret stores {} have", many.join(", ")),
+            "their",
+        ),
+    };
+    Some(format!(
+        "ikigai: secrets: {stores} no recovery recipient yet: {them} secrets are sealed only to \
+         the key file {}, so losing that file loses those secrets. Keep a copy of it somewhere \
+         safe; real identities and a recovery recipient come next (ledger #4495).",
+        path.display()
+    ))
+}
+
 /// [`announcement`] for `config`.
 pub(crate) fn announcement_for(config: &SecretConfig) -> Option<String> {
     if !config.is_configured() {
@@ -563,6 +613,48 @@ mod tests {
         }
         let again = routing_from(None, Some(&home), Found::AgeFile, &place, "config.toml").unwrap();
         assert_eq!(source(&again, "api-token").unwrap(), b"hunter2");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The no-recovery line: said for a new install's age-file store and for the one an earlier
+    /// start made (both sealed only to the key file), naming the key file; never for an install
+    /// from before that keeps its store, for a store with a recovery recipient, or with no key
+    /// place.
+    #[test]
+    fn only_a_store_sealed_to_the_key_file_alone_says_it_has_no_recovery() {
+        let home = scratch("no-recovery");
+        let key = home.join("config").join(SECRET_KEY_FILE);
+        let place = KeyPlace(Some(key.clone()));
+        for found in [Found::Nothing, Found::AgeFile] {
+            let routing = routing_from(None, Some(&home), found, &place, "config.toml").unwrap();
+            let line = no_recovery_for(routing.config(), &place).expect("said");
+            assert!(line.starts_with("ikigai: secrets: the age-file secret store `age-file` has no recovery recipient yet"), "{line}");
+            assert!(line.contains(&key.display().to_string()), "{line}");
+            assert!(
+                line.contains("losing that file loses those secrets"),
+                "{line}"
+            );
+            assert!(line.contains("ledger #4495"), "{line}");
+            assert!(!line.contains('\n') && !line.contains('\u{1b}'), "{line}");
+            assert_eq!(no_recovery_for(routing.config(), &KeyPlace(None)), None);
+        }
+        let existing =
+            routing_from(None, Some(&home), Found::Existing, &place, "config.toml").unwrap();
+        assert_eq!(no_recovery_for(existing.config(), &place), None);
+        let recovery = ikigai_encrypt::age::Identity::generate().to_public();
+        let text = format!(
+            "[secret]\ndefault = \"enc\"\n[secret.store.enc]\nkind = \"age-file\"\n\
+             path = \"~/enc\"\nidentity = \"default\"\nrecipients = [\"{recovery}\"]\n"
+        );
+        let routed = routing_from(
+            section(&text).as_ref(),
+            Some(&home),
+            Found::Existing,
+            &place,
+            "config.toml",
+        )
+        .unwrap();
+        assert_eq!(no_recovery_for(routed.config(), &place), None);
         let _ = std::fs::remove_dir_all(home);
     }
 

@@ -428,7 +428,7 @@ match = "zoom.*"
 store = "team"
 ```
 
-With no section the store follows what is already on the machine (ikigai-secret 0.5.4's
+With no section the store follows what is already on the machine (ikigai-secret's
 `found_install` and `SecretConfig::for_host`), judged at start without reading any secret, and
 every name is a secret's, as before:
 
@@ -451,6 +451,17 @@ in the store opens (`age -d -i secret.key <file>` opens one at the box). It is n
 store whose key file is gone refuses every read and write, naming the file, until the key is put
 back. A section's `age-file` store may use the same key with `identity = "default"`; the host
 does not make the file for one, and any other `identity` stops startup with exit 2 for now.
+
+Such a store has **no recovery recipient yet**: every secret in it is sealed to that one key file
+and nothing else, so losing the file loses the secrets. While that holds, an interactive start
+says so once on stderr, naming the file:
+
+```
+ikigai: secrets: the age-file secret store `age-file` has no recovery recipient yet: its secrets are sealed only to the key file /home/you/.config/ikigai/secret.key, so losing that file loses those secrets. Keep a copy of it somewhere safe; real identities and a recovery recipient come next (ledger #4495).
+```
+
+A section's store with a `recipients` entry is not named, and an install from before that keeps
+its store never sees the line. A `-c` batch and `--quiet` stay quiet.
 
 With a section, the LLM and meeting key readers read through the same routes, and four
 inspection resources are bound ahead of `urn:secret:{name}`: `urn:secret:store`,

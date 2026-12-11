@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+**A new install's secrets are encrypted at rest** (ledger #4548). With no `[secret]` section,
+the embedded host now chooses its default secret store through ikigai-secret 0.6.0's
+`found_install` and `SecretConfig::for_host`. An install from before (Keychain items, a file
+store holding a secret, or `IKIGAI_SECRETS` set) keeps exactly the store it had, and an
+interactive start prints ikigai-secret's one-line notice saying how to move to an age-file
+store. A config home with nothing in it gets an `age-file` store in `~/.ikigai/secrets`, sealed
+to an X25519 key file `secret.key` (`$CREDENTIALS_DIRECTORY`, else the config home) that the
+host makes `0600` on the first write and never remakes: a store whose key file is gone refuses
+every read and write, naming the file. That store has no recovery recipient yet, so an
+interactive start says once that losing the key file loses the secrets, naming the file; real
+identities and a recovery recipient come next (ledger #4495). A section's `age-file` store may
+use `identity = "default"`; any other identity stops startup with exit 2. fnox is not used.
+
+**Upgrade:** no secret moves, and an existing install keeps its store unchanged. A malformed
+`[secret]` section still stops startup with exit 2. **A new install cannot downgrade past this
+release:** an older release reads the same `~/.ikigai/secrets` directory as a plaintext file
+store and would serve the age ciphertext as raw bytes, not the secrets. Going back means setting
+each secret again in the older release's store.
+
 **The contact-inquiry holding stage can run on a timer in shadow mode** (ledger #4861).
 `<config home>/inquiry-holding.json` mounts `urn:iki:inquiry:stage:name:holding`, and its optional
 `job` runs the stage on a timer in `ikigai serve`. The `mode` defaults to `shadow`, which is read-only
