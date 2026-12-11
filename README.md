@@ -1113,6 +1113,10 @@ the shape a LaunchAgent/systemd unit wants.
 
 ## Startup jobs
 
+The contact inquiry holding stage can also run on a timer in `ikigai serve`,
+with a read-only shadow mode by default. See the
+[holding stage configuration](docs/inquiry-holding.md).
+
 The time transport's registry is in memory. `persistent` exempts a job from cancel-all;
 by itself it does not restore the job after a restart. To declare recurring host jobs,
 put a `jobs` file in the config home (`--config-home <dir>`, else `$XDG_CONFIG_HOME/ikigai` or `~/.config/ikigai`): one JSON object per line, with blank

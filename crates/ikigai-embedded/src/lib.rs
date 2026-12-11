@@ -68,6 +68,7 @@ pub mod decide;
 pub mod decisions;
 pub mod foaf;
 pub mod inquiry;
+pub mod inquiry_holding;
 mod intakes;
 pub mod jsonl;
 pub mod layers;
@@ -5494,6 +5495,9 @@ fn root_members(nature: &'static str) -> Vec<Arc<dyn Space>> {
     if let Some(space) = inquiry::local_space() {
         spaces.push(space);
     }
+    if let Some(space) = inquiry_holding::local_space() {
+        spaces.push(space);
+    }
     // The stored programs (`PROGRAMS`): each bound as an endpoint — the program IS the
     // endpoint — IF the workspace provides its file. Absent the file, the endpoint simply
     // isn't bound. One space per program, in table order, as they always were.
@@ -5984,6 +5988,7 @@ impl ikigai_resolve::Resolver for AliasUnresolved {
 
 /// One remote mount: where it binds, a label for the catalog, the connected
 /// resolver, and whether it OVERRIDES the local namespace.
+#[derive(Clone)]
 pub struct MountSpec {
     /// The IRI prefix this mount claims.
     pub prefix: String,

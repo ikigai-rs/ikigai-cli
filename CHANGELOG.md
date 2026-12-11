@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+**The contact-inquiry holding stage can run on a timer in shadow mode** (ledger #4861).
+`<config home>/inquiry-holding.json` mounts `urn:iki:inquiry:stage:name:holding`, and its optional
+`job` runs the stage on a timer in `ikigai serve`. The `mode` defaults to `shadow`, which is read-only
+and writes one stderr line per eligible tuple with its ID, would-be class, score, and reason.
+Shadow never takes or moves a tuple. Set `mode` to `live` explicitly to allow moves. Invalid settings
+stop startup with exit 2 and name the key. New in `ikigai-embedded` are the public `inquiry_holding`
+module with `start_for_serve` and `Clone` on `MountSpec`.
+
+**Upgrade:** new configuration only. A config home without `inquiry-holding.json` runs exactly as before.
+
 **QUIC identities take a key algorithm** (ledger #4709). `ikigai cert generate --key-algorithm
 ecdsa-p256|ecdsa-p384` (and `cert add-client`, same flag) chooses the key; the default is
 `ecdsa-p256`, unchanged. Another value is refused before anything is written. New in
