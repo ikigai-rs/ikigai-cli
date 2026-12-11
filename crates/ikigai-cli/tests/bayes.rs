@@ -321,11 +321,10 @@ fn with_no_setting_nothing_is_bound_and_startup_is_unchanged() {
         .output()
         .expect("the binary runs");
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        !stderr(&out).contains("bayes"),
-        "no bayes line: {}",
-        stderr(&out)
-    );
+    // The scratch home's own path holds "bayes", and a line may name a file under it (the
+    // secret store's key file, ledger #4548): only the words outside that path count.
+    let said = stderr(&out).replace(home.to_str().unwrap(), "<home>");
+    assert!(!said.contains("bayes"), "no bayes line: {said}");
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -1123,6 +1123,16 @@ fn arm_bayes(announce: bool) {
         if let Some(line) = ikigai_embedded::secrets::announcement() {
             eprintln!("{line}");
         }
+        // An install from before with no section keeps its store, and is told once that new
+        // installs now get an age-file store and how to move to one (ledger #4548).
+        if let Some(line) = ikigai_embedded::secrets::notice() {
+            eprintln!("{line}");
+        }
+        // An age-file store sealed only to the host's key file has no way back if that file is
+        // lost, and is said once until a recovery recipient exists (ledger #4495).
+        if let Some(line) = ikigai_embedded::secrets::no_recovery() {
+            eprintln!("{line}");
+        }
     }
     match ikigai_embedded::bayes::arm() {
         Ok(Some(line)) if announce => eprintln!("{line}"),
