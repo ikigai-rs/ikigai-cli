@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+**The release binary is signed and notarized** (ledger #4983). From this release on, the `ikigai`
+binary attached to an `ikigai-cli-v*` release is signed with a Developer ID Application
+certificate under the hardened runtime, with a secure timestamp, and notarized by Apple, so a copy
+saved by a browser passes Gatekeeper (online, since a bare binary cannot carry a stapled ticket).
+It holds one entitlement, calendars, which the hardened runtime requires for `urn:personal:*`'s
+EventKit reads. `codesign -dv --verbose=2 ikigai` shows the Developer ID authority. The release
+workflow also takes `publish=false` on a manual run: a dry run that keeps the signed archive as a
+run artifact and touches no release.
+
+**Upgrade:** nothing persisted changes. macOS asks once more for calendar access and for any
+Keychain item an unsigned or self-built `ikigai` was allowed to use, because a different signer is
+a different applicant; allow it again.
+
 **A new install's secrets are encrypted at rest** (ledger #4548). With no `[secret]` section,
 the embedded host now chooses its default secret store through ikigai-secret 0.6.0's
 `found_install` and `SecretConfig::for_host`. An install from before (Keychain items, a file
