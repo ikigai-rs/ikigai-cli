@@ -2,7 +2,7 @@
 
 Design proposal, 2026-12-16. No HTTP behavior changes in this spike.
 
-Start with a published script's **source** on a host that binds scripts. A publication
+Start with a published script's **source** on **ikigai-gonk**. A publication
 already pairs a time with a recoverable version. A browser can follow a link to that
 version, and a crawler can discover every readable capture without speaking ikigai.
 Use RFC 7089 pattern 2.1, with a distinct TimeGate that redirects to a stable version
@@ -19,7 +19,12 @@ retrieve the overwritten triples. A repeatable historical read requires both a d
 index and a way to recover the state at each entry.
 
 [Cargo.lock](../../Cargo.lock) pins store 0.7.1 and ledger 0.27.0. Log and script
-below describe sibling libraries, neither linked into this host at that revision.
+below describe sibling libraries, neither linked into this CLI at that revision.
+The [gonk manifest](https://github.com/ikigai-rs/ikigai-gonk/blob/0b760b53d08788f6f282b721aed0abf8d1d7d3b8/Cargo.toml#L391)
+declares ikigai-script and [ikigai-web](https://github.com/ikigai-rs/ikigai-gonk/blob/0b760b53d08788f6f282b721aed0abf8d1d7d3b8/Cargo.toml#L1233)
+at 0.7.0. Both script 0.5.0 and 0.7.0 expose `Head.history`, `Event.action`,
+`Event.at`, `Event.version` and `VersionDocument.source`. No upgrade is needed
+for those fields.
 
 | Source | Evidence available today | Honest unit of replay and missing work |
 |---|---|---|
@@ -40,13 +45,13 @@ canonical origin.
 
 | Kind | Proposed ikigai name | Definition and HTTP view |
 |---|---|---|
-| Set | `urn:iki:original` | Configured originals visible to this caller. No public enumeration route. |
-| Original composition (URI-R) | `urn:iki:original:id:{K}` | Current source projection at `/original/{K}`, with discovery links. |
-| Set | `urn:iki:capture:original:{K}` | Ordered, currently readable capture descriptors for one original. |
-| Atom or projection | `urn:iki:capture:original:{K}:datetime:{T}:revision:{R}` | Immutable binding of instant and stable source revision to bytes or a verified content reference. Derive it from script events and versions. Persist it where the source lacks that binding. |
-| TimeGate composition (URI-G) | `urn:iki:timegate:original:{K}` | Select from the set with a typed instant argument at `/timegate/{K}`. |
-| Memento composition (URI-M) | `urn:iki:memento:original:{K}:datetime:{T}:revision:{R}` | Exact capture read at `/memento/{K}/{T}/{R}`. No search on a miss. |
-| TimeMap composition (URI-T) | `urn:iki:timemap:original:{K}` | Ordered link-format view of the set at `/timemap/{K}`. |
+| Set | `urn:memento:original` | Configured originals visible to this caller. No public enumeration route. |
+| Original composition (URI-R) | `urn:memento:original:id:{K}` | Current source projection at `/original/id/{K}`, with discovery links. |
+| Set | `urn:memento:capture:original:{K}` | Ordered, currently readable capture descriptors for one original. |
+| Atom or projection | `urn:memento:capture:original:{K}:datetime:{T}:revision:{R}` | Immutable binding of instant and stable source revision to bytes or a verified content reference. Derive it from script events and versions. Persist it where the source lacks that binding. |
+| TimeGate composition (URI-G) | `urn:memento:timegate:original:{K}` | Select from the set with a typed instant argument at `/timegate/original/{K}`. |
+| Memento composition (URI-M) | `urn:memento:memento:original:{K}:datetime:{T}:revision:{R}` | Exact capture read at `/memento/original/{K}/datetime/{T}/revision/{R}`. No search on a miss. |
+| TimeMap composition (URI-T) | `urn:memento:timemap:original:{K}` | Ordered link-format view of the set at `/timemap/original/{K}`. |
 
 `T` is UTC epoch milliseconds in canonical decimal. `R` is a stable opaque revision
 key, for example a hex digest of the original key and permanent publication event
@@ -58,16 +63,15 @@ source order for ties. No additional atom is needed for a redirect, neighbor or 
 ### Selection and the corridor
 
 Take one consistent, authorized index view per request. Order by full instant then
-source sequence. Interpret a requested HTTP second as its **last millisecond**.
-Choose the last visible capture at or before that cutoff. This makes all captures
-in one second addressable through the map while negotiation picks the last one.
-For example, captures at 12:00:00.100 and 12:00:00.900 both report 12:00:00 GMT.
-A request for 12:00:00 selects the second. A request for 11:59:59 cannot see either.
-This is a choice of granularity. Clients needing subsecond precision follow URI-M.
+source sequence. Return 404 only if the caller sees no captures. RFC 7089 §4.5.3
+requires the first visible capture for a date before the range and the last for
+a date after it. With no date, choose the latest visible capture.
 
-With no date, choose the latest visible capture. Before the first capture or with
-no visible history, return 404. After the last, return the last. This answers
-“latest recorded by then,” with no guarantee of continuous coverage between captures.
+Within the range, interpret a requested HTTP second as its **last millisecond**.
+Choose the last visible capture at or before that cutoff. For example, with only
+12:00:00.100 and 12:00:00.900 available, 11:59:59 selects the first and 12:00:00
+selects the second. Both report 12:00:00 GMT. Follow the map's distinct URI-M
+links for subsecond precision. The returned date identifies the actual capture.
 If a chosen reference fails verification, fail closed with 503 and no redirect.
 Never substitute the live resource.
 
@@ -84,14 +88,16 @@ the captured state. Keep authentication, expiration and revocation on the live c
 Add an opt-in read handler after route checks and capability minting. Inspect all
 `HttpRequest.headers` entries at the gate. Parse exactly one supplied
 `Accept-Datetime` using RFC 7089 §2.1.1 (case-sensitive English date in GMT).
-Reject malformed or duplicate fields with 400. Ignore this field on other routes.
+Reject malformed or duplicate fields with 400. Pass the parsed instant as a typed
+argument to URI-G, so different dates have distinct kernel request keys. Ignore
+this field on other routes.
 Select time before media type. Use one fixed media type per original in the pilot.
 HEAD returns GET's status and headers without the body.
 
 | Request | Successful response | Link relations |
 |---|---|---|
 | Original | 200 live source, no `Memento-Datetime` | `timegate`, `timemap` when history is accessible |
-| TimeGate | 302 Found, empty body, `Location` set to URI-M, `Vary: Accept-Datetime`, **no** `Memento-Datetime` | Exactly one `original`, plus `timemap` |
+| TimeGate | 302 Found, body not asserted, `Location` set to URI-M, `Vary: Accept-Datetime`, **no** `Memento-Datetime` | Exactly one `original`, plus `timemap` |
 | Memento | 200 fixed bytes, `Memento-Datetime` set to the capture second in GMT, no datetime variation | Exactly one `original`, plus `timegate`, `timemap`, and available `prev memento` and `next memento` |
 | TimeMap | 200 `application/link-format`, no datetime variation | Body lists `original`, `timegate`, typed `self` and each visible `memento` in order |
 
@@ -101,18 +107,30 @@ and `last` alongside `memento`. Omit missing neighbors. Use a bounded pilot set
 (at most 1,000 captures and 1 MiB of serialized map). Refuse an oversized map
 with 503 instead of silently truncating it.
 
-Build these fields from typed results in the door. [Static read redirects](../../crates/ikigai-web/src/read_redirect.rs)
-run before resource dispatch. [Endpoint Location](../../crates/ikigai-web/src/lib.rs#L2662)
-selects a write-side 303. Neither can select an authorized capture. Reuse
-`Resp::add_vary` to merge names including any existing Accept, Origin, Authorization
-and Cookie dimensions. Keep the endpoint header allowlist intact. Generate Location
-and Link from validated keys and the configured origin, never raw Host or archived
-headers. Serve script text as `text/plain; charset=utf-8` with sniffing disabled.
+URI-G is a Source composition. It selects the authorized URI-M and returns
+`ikigai_core::Representation::redirect` with status 302 and that absolute target.
+Use the [existing read dispatch](../../crates/ikigai-web/src/lib.rs#L2090) and
+[redirect writer](../../crates/ikigai-web/src/redirect_answer.rs#L30). They supply
+Location, a short HTML or text response, an ETag over the sent bytes and expiry-based
+Cache-Control. Keep the [redirect tests](../../crates/ikigai-web/tests/redirect_answers.rs).
+
+Adding Link and Memento-Datetime to the [endpoint allowlist](../../crates/ikigai-web/src/entity.rs#L61)
+would let endpoints format them directly, but would also let unrelated endpoints
+assert archival relationships. Instead, have the door render both from typed
+capture metadata on these routes only, including updated links on revalidation.
+Reuse `Resp::add_vary` to merge Accept-Datetime at URI-G with existing Accept,
+Origin, Authorization and Cookie dimensions. Build targets and links from validated
+keys and the configured origin, never raw Host or archived headers. Serve script
+text as `text/plain; charset=utf-8` with sniffing disabled.
 
 ### Authority and caches
 
-On **every** request, require current read access to the original, explicit history
-access for that key and current permission to read each disclosed revision.
+Declare `urn:cap:memento:read:original:{K}` on the TimeGate, TimeMap and Memento
+read actions. Also require current read access to the original. For each candidate,
+resolve URI-M through the kernel under the caller's current capability. Its exact
+read delegates to `urn:script:{name}:version:{digest}`, whose own `readable_head`
+and `sight` checks decide visibility. Do not duplicate that policy in the composition.
+Use the exact read without neighbor expansion when computing links to avoid recursion.
 Filter before selection, counts, links, validators and map serialization. Use the
 same checks for direct URLs, HEAD and conditional requests. Return an indistinguishable
 404 without discovery metadata for denied or missing historical resources.
@@ -120,27 +138,33 @@ A revoked reader could otherwise recover deleted secrets by choosing a date befo
 revocation. Old publisher grants and logged capabilities are data. A URL confers
 no authority. Recheck after a redirect even on the same connection.
 
-Use `private, no-store` for protected reads including discovery, redirects and
-errors. Disable shared internal reuse of caller-filtered results. For explicitly
-public material, use `no-store` on the gate and `no-cache` with an ETag over the
-serialized map on URI-T. Invalidate the set on publication, withdrawal or retention
-changes. A Memento's bytes stay fixed even as its neighbors change. Revalidate
-public URI-M with a byte validator and refresh links on 304. Reserve long-lived
-`public, max-age=31536000, immutable` for irrevocably public bytes with stable
-metadata. Never reuse a withdrawn URL for different content.
+Keep the kernel cache partitioned by the caller's capability fingerprint. Like the
+script version endpoint, record `inv.depends_on(name::script_iri(&name))` on the
+gate, map and Memento, including misses. This is a recorded dependency on the
+`urn:script:{name}` golden thread, cut on every publish and retire. Also track any
+separate retention or access policy changes so withdrawal takes effect immediately.
+
+URI-M is cacheable. Its bytes stay fixed, but the newest capture gains a next link
+on publication. Follow the [door's expiry mapping](../../crates/ikigai-web/src/lib.rs#L2839)
+for gate, map and capture. A never-expiring kernel answer maps to HTTP `no-cache`
+with an ETag. Revalidate before reuse, refresh links on 304 and change the map's
+validator when its serialized bytes grow. Non-shared answers are private. Enable
+[private_read_policy](../../crates/ikigai-web/src/lib.rs#L2603) via `private_no_store`
+for protected reads and use `private, no-store` for denial responses. Never reuse
+a withdrawn URL for different content.
 
 ## Bounded build items and interoperability check
 
 Each row can ship behind a disabled route independently of later rows.
 
 1. Define a capture provider with ordered listing and exact read. Test a memory
-   fixture for empty, exact, between, future, same-second and repeated-content cases.
-2. Implement one script-source adapter on a script host. Test publish, draft,
+   fixture for empty, before-first, exact, between, future, same-second and repeated-content cases.
+2. Implement one script-source adapter in ikigai-gonk. Test publish, draft,
    republish, missing clock, corrupted content and restart-stable URLs. No execution.
-3. Add the four read compositions and current-authority filter. With two principals,
+3. Add the four read compositions with kernel authorization. With two principals,
    prove that a hidden middle capture disappears from selection and both neighbors.
    Revoke between gate and fetch and assert 404 even with a matching validator.
-4. Add the opt-in web routes, date parser and typed response writer. Test duplicate
+4. Add the opt-in web routes, date parser and Memento headers. Test duplicate
    fields, HEAD parity, Vary merging, map bounds, growth and cache revalidation.
 5. Add a loopback integration test in `crates/ikigai-web/tests/memento.rs` under
    `cargo test -p ikigai-web --test memento` and the workspace CI suite. Use a
@@ -150,11 +174,15 @@ Each row can ship behind a disabled route independently of later rows.
 For item 5, adapt RFC 7089 figures 10–14 and 27–28. Seed captures at 20:34,
 20:35 and 20:36 GMT on March 20, 2001. HEAD the original, discover the gate,
 then send figure 11's `Accept-Datetime: Tue, 20 Mar 2001 20:35:00 GMT`.
-Assert the table's 302 headers and absence of a body. Follow Location with GET,
+Assert the table's 302 headers (body not asserted). Follow Location with GET,
 retaining the request header. Check the middle bytes, capture date, original and
 both adjacent links. Repeat at 20:35:30 and expect the same URL and **20:35:00**
 response date. The RFC illustrates a later match. Our floor policy deliberately
-differs. Parse the discovered map as link-format, respecting quoted commas, and
+differs. Send 20:33:59 and verify a 302 to the first visible capture at 20:34:00.
+Hide that capture in the fixture and expect 20:35:00 instead. Hide all three and
+expect 404 without links. Restore the fixture before checking the map.
+
+Parse the discovered map as link-format, respecting quoted commas, and
 compare the three URLs and dates with the responses. Append a fourth capture and
 confirm that the map validator changes while the middle bytes stay fixed.
 This is a proposed test, with no interoperability run claimed.
@@ -165,17 +193,19 @@ Revisit on the trigger or by the date shown, whichever comes first.
 
 | Deferred work | Trigger | Check by |
 |---|---|---|
-| Store and full ledger replay | A writer can atomically retain graph or item revisions and demonstrate purge propagation | 2027-03-31 |
-| Log prefix and ledger status views | Verified checkpoint times or a bounded interval of exact status events becomes available on a participating host | 2027-03-31 |
-| Paged maps (RFC 7089 §5) | A pilot set approaches either map limit | 2027-02-28 |
-| Derived queries across resources | A provider can pin all inputs across a concurrent write | 2027-04-30 |
+| Store and full ledger replay | A writer test recovers two committed revisions and proves a purge removes both from discovery and direct reads | 2027-03-31 |
+| Log prefix and ledger status views | A host verifies a timestamped prefix against a seal or replays a close/reopen pair with exact timestamps | 2027-03-31 |
+| Paged maps (RFC 7089 §5) | A pilot map exceeds 500 captures or 512 KiB serialized | 2027-02-28 |
+| Derived queries across resources | A two-input replay test returns identical bytes across a concurrent write to either input | 2027-04-30 |
+| Interoperability with an existing Memento client | Build item 5 merges. Run the LDF Memento client against the loopback fixture and compare selected URLs and dates | 2027-03-31 |
 
 ## Decisions for Brian
 
-- Approve a published-source pilot on a script host? It exercises real version
-  recovery without adding an archive writer to this CLI.
-- Accept the end-of-second floor rule and 404 before the first capture? It favors
-  reproducible past reads over a closer capture from a later second.
+- Approve ikigai-gonk for the published-source pilot? It already links both libraries.
+- Use the end-of-second floor rule within the visible range? It favors recorded
+  state by that second over a closer capture from a later second.
+- Render Link and Memento-Datetime in the door? Recommended to keep archival
+  metadata scoped to the four routes without expanding the endpoint allowlist.
 - Require explicit history access in addition to live read access? Recommended,
   because a newly granted reader may have no business seeing withdrawn content.
 
@@ -184,7 +214,7 @@ Revisit on the trigger or by the date shown, whichever comes first.
 All read 2026-12-16. Host links above refer to the
 [reviewed revision](https://github.com/ikigai-rs/ikigai-cli/tree/88c7bc21cbdf3cd243e3ecd4691982172a213e18).
 
-- [RFC 7089](https://www.rfc-editor.org/rfc/rfc7089), §§2–3, 4.2.1 and 5 for
+- [RFC 7089](https://www.rfc-editor.org/rfc/rfc7089), §§2–3, 4.2.1, 4.5.3 and 5 for
   dates, selection freedom, discovery, redirects and link-format.
 - [Linked Data Fragments client](https://github.com/KNowledgeOnWebScale/ldf-memento-client)
   and [server](https://github.com/KNowledgeOnWebScale/ldf-memento-server) for the
@@ -195,3 +225,7 @@ All read 2026-12-16. Host links above refer to the
 - [Log grammar and segment seals](https://github.com/ikigai-rs/ikigai-log/blob/a20aad9563ecf4368219a2dfe65bddf52ec7b64b/README.md).
 - [Script resources and authority](https://github.com/ikigai-rs/ikigai-script/blob/9f2722aee53f5dbb3926f7038e1403f1fa62fbea/README.md)
   and [version, event and head fields](https://github.com/ikigai-rs/ikigai-script/blob/9f2722aee53f5dbb3926f7038e1403f1fa62fbea/src/model.rs#L114-L276).
+- Script model fields in [0.5.0](https://github.com/ikigai-rs/ikigai-script/blob/v0.5.0/src/model.rs#L209-L275)
+  and [0.7.0](https://github.com/ikigai-rs/ikigai-script/blob/v0.7.0/src/model.rs#L209-L275),
+  [capability cache keys](https://github.com/ikigai-rs/ikigai-script/blob/v0.7.0/src/endpoints.rs#L285-L290)
+  and [version dependencies and visibility](https://github.com/ikigai-rs/ikigai-script/blob/v0.7.0/src/endpoints.rs#L897-L920).
