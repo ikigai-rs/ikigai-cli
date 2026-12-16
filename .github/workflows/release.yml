@@ -7,6 +7,14 @@
 # libraries. An older tag gets its release by hand: run this workflow with `tag` set (Actions →
 # release → Run workflow, or `gh workflow run release.yml -R ikigai-rs/ikigai-cli -f
 # tag=ikigai-cli-v0.7.0`).
+#
+# The binary is signed with the Developer ID Application certificate under the hardened runtime
+# and notarized (ledger #4983), with one entitlement, calendars, because ikigai-personal reads
+# EventKit (crates/ikigai-cli/macos-entitlements.plist says why and what is not granted). A DRY
+# RUN builds, signs and notarizes the branch it is run on and keeps the archive as a run
+# artifact, touching no release:
+#
+#   gh workflow run release.yml -R ikigai-rs/ikigai-cli --ref <branch> -f tag=<label> -f publish=false
 name: release
 
 on:
@@ -15,9 +23,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The existing ikigai-cli tag to build and release (e.g. ikigai-cli-v0.7.0)
+        description: The existing ikigai-cli tag to build and release (e.g. ikigai-cli-v0.7.0); with publish false, only a label for the archive name
         type: string
         required: true
+      publish:
+        description: Attach to the tag's release; false is a dry run that keeps the signed archive as a run artifact
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -36,3 +48,15 @@ jobs:
       package: ikigai-cli
       bins: ikigai
       features: quic
+      # A tag push has no inputs, so it publishes.
+      publish: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+      sign: true
+      entitlements: crates/ikigai-cli/macos-entitlements.plist
+    # Passed one by one, never `inherit`: the signing job is the only one that reads them.
+    secrets:
+      MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+      NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+      NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
