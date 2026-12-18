@@ -312,6 +312,78 @@ pub struct Refusal {
 /// ```
 pub type AdmitFn = Arc<dyn Fn(&HttpRequest) -> Option<Refusal> + Send + Sync>;
 
+/// The door's answer to one admitted request, still to be computed: the future an [`AroundFn`]
+/// is handed and hands back. It is opaque on purpose: a host may run it inside a scope of its
+/// own (a task-local, a span), await it, or time it, but cannot build an answer of its own
+/// through it, so the hook adds context without becoming a second router.
+pub struct Answering<'a>(
+    std::pin::Pin<Box<dyn std::future::Future<Output = Answered> + Send + 'a>>,
+);
+
+/// The door's computed answer to one request, as an [`Answering`] resolves to. Opaque: the
+/// hook hands it back as it came.
+pub struct Answered(Reply);
+
+impl<'a> Answering<'a> {
+    /// Wrap a future that resolves to the door's answer, typically the one the hook was
+    /// handed, run inside the host's scope: `Answering::new(TRACE.scope(value, inner))`.
+    pub fn new(answer: impl std::future::Future<Output = Answered> + Send + 'a) -> Self {
+        Answering(Box::pin(answer))
+    }
+}
+
+impl std::future::Future for Answering<'_> {
+    type Output = Answered;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Answered> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
+/// Scope a per-request value from the HTTP request around everything the door does to answer
+/// it once it is admitted: routing, the redirects, the `?description` face, `OPTIONS`, the
+/// kernel issue and the endpoint it invokes, and the rendering of the answer. The hook is
+/// called with the request and the door's answer still to be computed, and returns that
+/// answer, usually wrapped: `Answering::new(VALUE.scope(from_header(req), answer))`.
+///
+/// ★ **Why a scope and not an argument.** The kernel issue runs on the task that serves the
+/// connection, and the endpoint it invokes runs inline on that task, so a
+/// [`tokio::task_local!`] the hook sets is visible to the endpoint (and to anything else on
+/// the request's path, such as a log line). Nothing is added to the kernel request: the value
+/// is not a request argument, is not part of the cache key, and does not partition the cache.
+/// A cached answer computed under one value is served to a request carrying another, so a
+/// value that changes what an endpoint answers belongs in the request (a route variable, a
+/// query argument, the [`PrincipalFn`]), not here. Trace context is what this is for (the
+/// door tracing design, step 4).
+///
+/// What the scope does not reach: the push stream's events (sent after the answer, from
+/// other tasks), and a sub-request a scheduled kernel's `fan_out` spawns onto another task
+/// (a task-local does not cross a spawn). It runs after [`AdmitFn`] and after intake: a
+/// refused request, a `413` and a request that never arrived whole are answered without it,
+/// so the hook cannot be made to run for a caller the door turned away. For an upload route
+/// it runs once the body is spilled, around the write. `None` (the default) runs the answer
+/// as it is, exactly as before the hook existed.
+///
+/// ```
+/// use ikigai_web::{AroundFn, Answering, EdgeConfig, HttpRequest};
+/// use std::sync::Arc;
+///
+/// tokio::task_local! {
+///     static TRACE: Option<String>;
+/// }
+/// let around: AroundFn = Arc::new(|req: &HttpRequest, answer: Answering<'_>| {
+///     let trace = req.header("traceparent").map(str::to_string);
+///     Answering::new(TRACE.scope(trace, answer))
+/// });
+/// let config = EdgeConfig { around_fn: Some(around), ..EdgeConfig::default() };
+/// # let _ = config;
+/// ```
+pub type AroundFn =
+    Arc<dyn for<'a> Fn(&'a HttpRequest, Answering<'a>) -> Answering<'a> + Send + Sync>;
+
 /// The response a [`Refusal`] is answered with. The reason phrase is a `&'static str` in
 /// [`Resp`], so the status is mapped from a closed list rather than taken on trust.
 fn refusal_resp(refusal: &Refusal) -> Resp {
@@ -571,6 +643,10 @@ pub struct EdgeConfig {
     /// the connection's peer, or the `X-Forwarded-For` hop the proxy appended when
     /// [`trust_proxy`](Self::trust_proxy) is set. `None` (the default) limits nothing.
     pub source_limits: Option<SourceLimits>,
+    /// The around hook — see [`AroundFn`]: a per-request value from the HTTP request, scoped
+    /// around the door's answer and the kernel issue in it. `None` (the default) scopes
+    /// nothing.
+    pub around_fn: Option<AroundFn>,
 }
 
 /// How a typed kernel error is rendered into a response body. See [`EdgeConfig::error_body`].
@@ -712,6 +788,7 @@ impl Default for EdgeConfig {
             error_page: None,
             endpoint_headers: EndpointHeader::DEFAULTS.to_vec(),
             source_limits: None,
+            around_fn: None,
         }
     }
 }
@@ -1783,33 +1860,48 @@ fn refuse_admission(shared: &Shared, req: &HttpRequest) -> Option<Resp> {
 
 /// [`answer`] once admission has passed. `content` is a spilled upload's content id
 /// ([`upload`]): a Sink is issued with `content=b3:…` instead of the request body.
+/// The [`AroundFn`], when the host set one, runs around all of it.
 pub(crate) async fn answer_admitted(
     shared: &Shared,
     req: HttpRequest,
+    content: Option<ikigai_core::ContentId>,
+) -> Reply {
+    let answer = Answering::new(async { Answered(answer_routed(shared, &req, content).await) });
+    match shared.config.around_fn.as_ref() {
+        Some(around) => around(&req, answer).await.0,
+        None => answer.await.0,
+    }
+}
+
+/// [`answer_admitted`] inside the host's scope: the route, the redirects, the push stream and
+/// the dispatch.
+async fn answer_routed(
+    shared: &Shared,
+    req: &HttpRequest,
     content: Option<ikigai_core::ContentId>,
 ) -> Reply {
     // Resolve the route once; it drives the target IRI + per-route cap (in respond) and the
     // per-route CORS/CSP (in the policy layer). No match → the mechanical default throughout.
     let table = route_table(shared);
     let matched = table.match_path(&req.path);
-    if let Some(resp) = read_redirect::response(&shared.config.read_redirects, &req) {
-        let mut resp = finish(resp, &req, &shared.config);
-        apply_edge_policy(&mut resp, &shared.config, &req, matched.as_ref());
+    if let Some(resp) = read_redirect::response(&shared.config.read_redirects, req) {
+        let mut resp = finish(resp, req, &shared.config);
+        apply_edge_policy(&mut resp, &shared.config, req, matched.as_ref());
         return Reply::Whole(resp);
     }
     // The event stream is not a resource read: it holds the answer open and sends cut
     // notices as they arrive, so it leaves the request/response path here, before routing.
     if let Some(push) = shared.config.push.as_ref() {
         if req.path == push.path {
-            return push::open(&req, shared, &table, push);
+            return push::open(req, shared, &table, push);
         }
     }
     let mut resp = finish(
-        respond(shared, &req, matched.as_ref(), &table, content).await,
-        &req,
+        respond(shared, req, matched.as_ref(), &table, content).await,
+        req,
         &shared.config,
     );
-    apply_edge_policy(&mut resp, &shared.config, &req, matched.as_ref());
+    apply_edge_policy(&mut resp, &shared.config, req, matched.as_ref());
     Reply::Whole(resp)
 }
 
