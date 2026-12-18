@@ -116,6 +116,11 @@ continue only after a `-`. `W3cContext::parse_header` takes every value a reques
 and refuses more than one. An invalid value is `None`, meaning no context, never an error.
 `format` writes version `00` with flags `00` or `01`.
 
+A value is an HTTP field value with optional whitespace (OWS: SP and HTAB) already removed
+from both ends, which RFC 9110 section 5.5 says is not part of the value. hyper strips it
+before the door sees the header; a face whose HTTP stack does not must strip it before calling
+either parser. The `whitespace/*` vector cases describe the value after that step.
+
 `tests/vectors/traceparent.json` holds the cases (valid, uppercase, short ids, a `+` prefix,
 whitespace, all-zero ids, version `ff`, a future version with a suffix, oversize,
 duplicates). Unlike the files above, its expectations are written from the specification,

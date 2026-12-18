@@ -1,5 +1,5 @@
 {
-  "about": "W3C Trace Context traceparent vectors (ikigai-wire W3cContext, ledger #5115; door tracing design section 6). Checked by crates/ikigai-wire/tests/traceparent_vectors.rs. Faces copy this file verbatim. `values` are the traceparent header values one request carried, in order (zero, one, or a repeated header); a case is `valid` only if there is exactly one value and it parses. For a valid case, `trace_id` and `parent_id` are lowercase hex, `sampled` is flags bit 0, and `format` is what formatting the parsed context writes (always version 00, flags 00 or 01). Any invalid case is no context, never an error.",
+  "about": "W3C Trace Context traceparent vectors (ikigai-wire W3cContext, ledger #5115; door tracing design section 6). Checked by crates/ikigai-wire/tests/traceparent_vectors.rs. Faces copy this file verbatim. `values` are the traceparent header values one request carried, in order (zero, one, or a repeated header); a case is `valid` only if there is exactly one value and it parses. For a valid case, `trace_id` and `parent_id` are lowercase hex, `sampled` is flags bit 0, and `format` is what formatting the parsed context writes (always version 00, flags 00 or 01). Any invalid case is no context, never an error. A value is an HTTP field value with optional whitespace (OWS: SP and HTAB) already removed from both ends (RFC 9110 section 5.5), so a face whose HTTP stack does not strip it must do so before calling the parser; the `whitespace/*` cases describe the value after that step.",
   "max_len": 256,
   "cases": [
     {
@@ -274,9 +274,9 @@
     },
     {
       "name": "whitespace/around-separator",
-      "why": "No whitespace inside.",
+      "why": "No whitespace inside: every field is its full width, so only the space makes this invalid.",
       "values": [
-        "00 -4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01"
+        "cc -4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
       ],
       "valid": false
     },
@@ -325,6 +325,22 @@
       "why": "Version ff is invalid.",
       "values": [
         "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "version/too-long",
+      "why": "The version is exactly 2 hex digits (W3C test suite).",
+      "values": [
+        "000-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "flags/too-long",
+      "why": "The flags are exactly 2 hex digits (W3C test suite).",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-001"
       ],
       "valid": false
     },

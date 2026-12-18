@@ -9,7 +9,9 @@ Additive, for a patch release (ledger #5115, door tracing step 1).
   context) and `W3cContext::format`, plus `TRACEPARENT_MAX_LEN` (256). An invalid value is
   `None`, never an error. No wire format changes, the type has no serde form yet, and no
   dependency is added.
-- `tests/vectors/traceparent.json`, the shared W3C vectors every face copies verbatim.
+- `tests/vectors/traceparent.json`, the shared W3C vectors every face copies verbatim. A value
+  is an HTTP field value with OWS (SP and HTAB) already removed from both ends (RFC 9110
+  section 5.5); a face whose HTTP stack does not strip it must do so before parsing.
 
 **Upgrade:** nothing persisted changes and nothing on the wire changes; nothing to do.
 

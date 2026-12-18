@@ -27,6 +27,12 @@
 //! Any invalid value is **no context**, never an error: both parsers return `None`, and a
 //! caller serves the request exactly as if the value were absent.
 //!
+//! A **value** is an HTTP field value with its optional whitespace (OWS: SP and HTAB) already
+//! removed from both ends, which RFC 9110 section 5.5 says is not part of the value. hyper
+//! strips it before the door sees the header; a face whose HTTP stack does not must strip it
+//! before calling either parser. The `whitespace/*` vector cases describe the value after that
+//! step, so a space or tab left at either end is still invalid here.
+//!
 //! The cases are the shared fixture `tests/vectors/traceparent.json`, which every face copies
 //! verbatim and `vector-drift` pins.
 
@@ -89,6 +95,10 @@ impl W3cContext {
     /// Parses ONE `traceparent` value strictly (see the [module docs](self)), or `None` if it
     /// is invalid. Takes the value as text or as the raw bytes of a header value.
     ///
+    /// The value is an HTTP field value with OWS (SP and HTAB) already removed from both ends
+    /// (RFC 9110 section 5.5); a caller whose HTTP stack does not strip it must do so first.
+    /// The `whitespace/*` vector cases describe the value after that step.
+    ///
     /// ```
     /// use ikigai_wire::W3cContext;
     ///
@@ -125,6 +135,10 @@ impl W3cContext {
     /// Parses the `traceparent` values a request carried, one per header line: valid only if
     /// there is EXACTLY one and it parses. None, or more than one (even identical copies), is
     /// no context.
+    ///
+    /// Each value is an HTTP field value with OWS (SP and HTAB) already removed from both ends
+    /// (RFC 9110 section 5.5); a caller whose HTTP stack does not strip it must do so first.
+    /// The `whitespace/*` vector cases describe the value after that step.
     ///
     /// ```
     /// use ikigai_wire::W3cContext;
