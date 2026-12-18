@@ -13,20 +13,56 @@ This repository carries the transport dependencies, keeping
 
 ## Install
 
-**From a release** (Apple silicon): a tag that has a [GitHub release](https://github.com/ikigai-rs/ikigai-cli/releases)
-carries the `ikigai` binary built `--locked` from that tag with `--features quic`, with a SHA-256 sum and a
-build-provenance attestation. Check both before you run it:
+### Prebuilt binary for macOS on Apple silicon
+
+The [ikigai-cli releases page](https://github.com/ikigai-rs/ikigai-cli/releases) offers a
+macOS archive built with `--locked --features quic`. On Linux or Intel Macs, skip to
+[Build from source](#build-from-source).
+
+Run these commands in the same terminal. Use the GitHub CLI to download the archive
+and its SHA-256 checksum for the release you want.
 
 ```sh
 T=ikigai-cli-v0.7.0
+```
+
+```sh
 gh release download "$T" -R ikigai-rs/ikigai-cli -p "ikigai-$T-aarch64-apple-darwin.tar.gz*"
+```
+
+Verify the SHA-256 checksum. Continue only if the archive name is followed by `OK`.
+
+```sh
 shasum -a 256 -c "ikigai-$T-aarch64-apple-darwin.tar.gz.sha256"
+```
+
+Verify the build provenance before extracting the binary.
+
+```sh
 gh attestation verify "ikigai-$T-aarch64-apple-darwin.tar.gz" --repo ikigai-rs/ikigai-cli \
   --signer-workflow ikigai-rs/.github/.github/workflows/release-binaries.yml
+```
+
+```sh
 tar -xzf "ikigai-$T-aarch64-apple-darwin.tar.gz"
-codesign -dv --verbose=2 ikigai       # a signed release: Authority=Developer ID Application: Brian Sletten (7SC84AEFBR), flags=0x10000(runtime)
-spctl -a -vvv -t install ikigai       # a signed release: accepted, source=Notarized Developer ID (asks Apple online)
-install -m 755 ikigai ~/.cargo/bin/   # or any directory on your PATH
+```
+
+For signed releases, check the signature and notarization. Look for
+`Authority=Developer ID Application: Brian Sletten (7SC84AEFBR)` and `flags=0x10000(runtime)`
+in the first command's output, then `accepted` and `source=Notarized Developer ID` in the second.
+
+```sh
+codesign -dv --verbose=2 ikigai
+```
+
+```sh
+spctl -a -vvv -t install ikigai
+```
+
+Install `ikigai` in an existing directory on your `PATH`, such as `~/.cargo/bin`.
+
+```sh
+install -m 755 ikigai ~/.cargo/bin/
 ```
 
 Releases after `ikigai-cli-v0.7.0` carry a binary signed with a Developer ID and notarized by
@@ -43,11 +79,31 @@ Moving from an unsigned or self-built binary to a signed one, macOS asks once mo
 access and for any Keychain item the old binary was allowed to use: a different signer is a
 different applicant.
 
-A tag with no release builds from source, and needs `--features quic` to mount a peer over QUIC:
+### Build from source
+
+Along with Rust and Cargo, you need a C++ compiler, its standard library headers,
+and libclang for bindgen.
+The default build compiles RocksDB, a C++ library, so expect it to take several minutes.
+
+- **Debian, Ubuntu, and Pop!_OS** — Run `sudo apt install build-essential libclang-dev`.
+  If `c++` is Clang, run `clang++ -v` and look for `Selected GCC installation`.
+  Install `libstdc++-N-dev` where `N` is the GCC major version at the end of that path.
+  For example, if the path ends in `/14`, run `sudo apt install libstdc++-14-dev`.
+- **Fedora** — Run `sudo dnf install gcc-c++ clang-devel`.
+- **macOS** — Run `xcode-select --install` to install the Xcode Command Line Tools.
+
+Then install `ikigai` with `--features quic` to mount a peer over QUIC.
 
 ```bash
 cargo install --locked ikigai-cli --features quic
 ```
+
+**If the build fails** with `fatal error: 'memory' file not found` or
+`fatal error: 'cstdint' file not found`, the compiler can't find the C++ standard library
+headers. Follow the steps above for your OS to install the missing headers, then retry.
+
+If the error starts with `Unable to find libclang`, libclang is missing or unavailable to
+bindgen. Install the packages or tools listed above for your OS, then retry.
 
 ## Run it
 
