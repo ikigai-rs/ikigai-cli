@@ -81,14 +81,15 @@ different applicant.
 
 ### Build from source
 
-Along with Rust and Cargo, you need a C++ compiler and its standard library headers.
+Along with Rust and Cargo, you need a C++ compiler, its standard library headers,
+and libclang for bindgen.
 The default build compiles RocksDB, a C++ library, so expect it to take several minutes.
 
-- **Debian, Ubuntu, and Pop!_OS** — Run `sudo apt install build-essential` for the compiler
-  and headers. If `c++` is Clang, run `clang++ -v` and look for `Selected GCC installation`.
+- **Debian, Ubuntu, and Pop!_OS** — Run `sudo apt install build-essential libclang-dev`.
+  If `c++` is Clang, run `clang++ -v` and look for `Selected GCC installation`.
   Install `libstdc++-N-dev` where `N` is the GCC major version at the end of that path.
   For example, if the path ends in `/14`, run `sudo apt install libstdc++-14-dev`.
-- **Fedora** — Run `sudo dnf install gcc-c++`.
+- **Fedora** — Run `sudo dnf install gcc-c++ clang-devel`.
 - **macOS** — Run `xcode-select --install` to install the Xcode Command Line Tools.
 
 Then install `ikigai` with `--features quic` to mount a peer over QUIC.
@@ -100,6 +101,9 @@ cargo install --locked ikigai-cli --features quic
 **If the build fails** with `fatal error: 'memory' file not found` or
 `fatal error: 'cstdint' file not found`, the compiler can't find the C++ standard library
 headers. Follow the steps above for your OS to install the missing headers, then retry.
+
+If the error starts with `Unable to find libclang`, libclang is missing or unavailable to
+bindgen. Install the packages or tools listed above for your OS, then retry.
 
 ## Run it
 
