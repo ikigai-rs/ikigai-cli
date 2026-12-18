@@ -102,6 +102,26 @@ downgrades a v8 and a v7 peer receive. `tests/wire_vectors.rs` computes it from 
 fails if the committed file differs (regenerate with `IKIGAI_BLESS=1`). A face copies it, with
 `stream_frames.json`, verbatim instead of copying byte literals out of another face's tests.
 
+## W3C trace context
+
+`W3cContext` is a caller's W3C Trace Context `traceparent`: the 128-bit trace id, the
+64-bit parent id and the `sampled` flag. It sits beside the internal `TraceContext`, never
+inside it, so the internal `u64` ids keep their meaning and a W3C id is never truncated or
+widened. It does not cross the wire yet and has no serde form.
+
+`W3cContext::parse` reads one value strictly (Trace Context Level 1, section 3.2): at most
+256 bytes, lowercase hex only, each field exactly its width, no sign, no whitespace, no
+all-zero id, no version `ff`; version `00` is exactly 55 characters, and a higher version may
+continue only after a `-`. `W3cContext::parse_header` takes every value a request carried
+and refuses more than one. An invalid value is `None`, meaning no context, never an error.
+`format` writes version `00` with flags `00` or `01`.
+
+`tests/vectors/traceparent.json` holds the cases (valid, uppercase, short ids, a `+` prefix,
+whitespace, all-zero ids, version `ff`, a future version with a suffix, oversize,
+duplicates). Unlike the files above, its expectations are written from the specification,
+not computed from the code: `tests/traceparent_vectors.rs` holds the parser to the file. A
+face copies it verbatim.
+
 ## Framing
 
 | function | for transports that… |

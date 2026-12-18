@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Additive, for a patch release (ledger #5115, door tracing step 1).
+
+- `W3cContext`, a caller's W3C `traceparent` (128-bit trace id, 64-bit parent id, `sampled`),
+  with the strict `W3cContext::parse` and `W3cContext::parse_header` (a repeated header is no
+  context) and `W3cContext::format`, plus `TRACEPARENT_MAX_LEN` (256). An invalid value is
+  `None`, never an error. No wire format changes, the type has no serde form yet, and no
+  dependency is added.
+- `tests/vectors/traceparent.json`, the shared W3C vectors every face copies verbatim.
+
+**Upgrade:** nothing persisted changes and nothing on the wire changes; nothing to do.
+
 ## 0.7.0
 
 Moved to ikigai-core 0.5.7 (the core 0.5 cascade, wave 3, ledger #4661), released from the

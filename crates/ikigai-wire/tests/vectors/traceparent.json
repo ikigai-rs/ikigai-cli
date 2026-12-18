@@ -1,0 +1,398 @@
+{
+  "about": "W3C Trace Context traceparent vectors (ikigai-wire W3cContext, ledger #5115; door tracing design section 6). Checked by crates/ikigai-wire/tests/traceparent_vectors.rs. Faces copy this file verbatim. `values` are the traceparent header values one request carried, in order (zero, one, or a repeated header); a case is `valid` only if there is exactly one value and it parses. For a valid case, `trace_id` and `parent_id` are lowercase hex, `sampled` is flags bit 0, and `format` is what formatting the parsed context writes (always version 00, flags 00 or 01). Any invalid case is no context, never an error.",
+  "max_len": 256,
+  "cases": [
+    {
+      "name": "valid/sampled",
+      "why": "The specification's own example.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": true,
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "parent_id": "00f067aa0ba902b7",
+      "sampled": true,
+      "format": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "name": "valid/not-sampled",
+      "why": "Flags 00.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+      ],
+      "valid": true,
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "parent_id": "00f067aa0ba902b7",
+      "sampled": false,
+      "format": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+    },
+    {
+      "name": "valid/other-flag-bits-ignored",
+      "why": "Only bit 0 is read; format never echoes the others.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff"
+      ],
+      "valid": true,
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "parent_id": "00f067aa0ba902b7",
+      "sampled": true,
+      "format": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "name": "valid/other-flag-bits-unsampled",
+      "why": "Bit 0 clear, every other bit set.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fe"
+      ],
+      "valid": true,
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "parent_id": "00f067aa0ba902b7",
+      "sampled": false,
+      "format": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+    },
+    {
+      "name": "valid/flags-09",
+      "why": "Flags 09: bit 0 and bit 3.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-09"
+      ],
+      "valid": true,
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "parent_id": "00f067aa0ba902b7",
+      "sampled": true,
+      "format": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "name": "future-version/no-suffix",
+      "why": "A version above 00 may be exactly 55 characters.",
+      "values": [
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": true,
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "parent_id": "00f067aa0ba902b7",
+      "sampled": true,
+      "format": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "name": "future-version/suffix",
+      "why": "A version above 00 may append fields after a '-'; they are not read.",
+      "values": [
+        "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-what-the-future-will-be-like"
+      ],
+      "valid": true,
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "parent_id": "00f067aa0ba902b7",
+      "sampled": true,
+      "format": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "name": "future-version/at-max-length",
+      "why": "Exactly 256 bytes is still read.",
+      "values": [
+        "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      ],
+      "valid": true,
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "parent_id": "00f067aa0ba902b7",
+      "sampled": true,
+      "format": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "name": "absent",
+      "why": "No value is no context.",
+      "values": [],
+      "valid": false
+    },
+    {
+      "name": "empty",
+      "why": "An empty value.",
+      "values": [
+        ""
+      ],
+      "valid": false
+    },
+    {
+      "name": "uppercase/trace-id",
+      "why": "Hex is lowercase only.",
+      "values": [
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "uppercase/parent-id",
+      "why": "Hex is lowercase only.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "uppercase/flags",
+      "why": "Hex is lowercase only.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A"
+      ],
+      "valid": false
+    },
+    {
+      "name": "uppercase/version",
+      "why": "Hex is lowercase only.",
+      "values": [
+        "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "short/trace-id",
+      "why": "Each field is exactly its width.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "short/parent-id",
+      "why": "Each field is exactly its width.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "short/flags",
+      "why": "Each field is exactly its width.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1"
+      ],
+      "valid": false
+    },
+    {
+      "name": "short/version",
+      "why": "Each field is exactly its width.",
+      "values": [
+        "0-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "short/all-fields",
+      "why": "Short ids, which a radix parse with no length check accepts.",
+      "values": [
+        "00-1-1-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "long/trace-id",
+      "why": "Each field is exactly its width.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e47360-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "long/parent-id",
+      "why": "Each field is exactly its width.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b70-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "plus-prefix/trace-id",
+      "why": "No sign.",
+      "values": [
+        "00-+bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "plus-prefix/parent-id",
+      "why": "No sign.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-+0f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "plus-prefix/flags",
+      "why": "No sign.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-+1"
+      ],
+      "valid": false
+    },
+    {
+      "name": "plus-prefix/version",
+      "why": "No sign.",
+      "values": [
+        "+0-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "minus-prefix/trace-id",
+      "why": "No sign.",
+      "values": [
+        "00--bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "whitespace/leading-space",
+      "why": "No surrounding whitespace.",
+      "values": [
+        " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "whitespace/trailing-space",
+      "why": "No surrounding whitespace.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 "
+      ],
+      "valid": false
+    },
+    {
+      "name": "whitespace/trailing-newline",
+      "why": "No surrounding whitespace.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\n"
+      ],
+      "valid": false
+    },
+    {
+      "name": "whitespace/leading-tab",
+      "why": "No surrounding whitespace.",
+      "values": [
+        "\t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "whitespace/around-separator",
+      "why": "No whitespace inside.",
+      "values": [
+        "00 -4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "separator/underscore",
+      "why": "Only '-' separates fields.",
+      "values": [
+        "00_4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7_01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "non-hex/trace-id",
+      "why": "Only hex digits.",
+      "values": [
+        "00-gbf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "non-ascii/trace-id",
+      "why": "Only hex digits; a multi-byte character is refused, not sliced.",
+      "values": [
+        "00-éf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "all-zero/trace-id",
+      "why": "An all-zero trace id is invalid.",
+      "values": [
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "all-zero/parent-id",
+      "why": "An all-zero parent id is invalid.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "version/ff",
+      "why": "Version ff is invalid.",
+      "values": [
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "version-00/suffix",
+      "why": "Version 00 is exactly 55 characters.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"
+      ],
+      "valid": false
+    },
+    {
+      "name": "future-version/suffix-without-dash",
+      "why": "After 55 characters a higher version continues only with '-'.",
+      "values": [
+        "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x"
+      ],
+      "valid": false
+    },
+    {
+      "name": "future-version/short",
+      "why": "A higher version still starts with the 55-character shape.",
+      "values": [
+        "cc-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "oversize",
+      "why": "Longer than 256 bytes is no context; the rest is not read.",
+      "values": [
+        "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      ],
+      "valid": false
+    },
+    {
+      "name": "duplicates/identical",
+      "why": "More than one traceparent header is invalid, even identical copies.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "duplicates/different",
+      "why": "More than one traceparent header is invalid.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "duplicates/folded",
+      "why": "Two headers folded into one comma-joined value.",
+      "values": [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01,00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    },
+    {
+      "name": "duplicates/folded-future-version",
+      "why": "Folded future-version headers: ',' is not '-' after 55 characters.",
+      "values": [
+        "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01,cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      ],
+      "valid": false
+    }
+  ]
+}
