@@ -17,7 +17,7 @@ files and keeps every RocksDB store, behind a `rocksdb` feature that `store` tur
   `g++` or `clang` on it. The result is 16% smaller and does not link `libstdc++`
   (section 4).
 - **It still needs a C compiler.** On Linux, rustc needs `cc` to link anyway, and
-  `aws-lc-sys`, `ring`, `psm`, `stacker` and `blake3` compile C or assembly. A fresh Ubuntu
+  `aws-lc-sys`, `ring`, `psm` and `stacker` compile C or assembly, and so does `blake3` on aarch64 (on x86 and x86_64 it falls back to Rust without a C compiler). A fresh Ubuntu
   needs `build-essential`, but no longer `clang libclang-dev` (section 3).
 - The Book's CLI tour gives the same results on the default build with and without RocksDB
   (section 4).
@@ -223,13 +223,17 @@ not recommend either:
 
   And `ring` is **already in the default graph**, through `reqwest`'s rustls, so `ring`
   needs a C compiler in every build anyway.
-- **blake3's `pure` feature.** blake3 1.8.7's build script already falls back to Rust
-  intrinsics when it finds no C compiler (`support == NoCompiler`). So blake3 is not what
-  makes a C compiler necessary, and `pure` would only make the build ignore one that is
-  there. What `pure` loses: on x86_64, the AVX-512 code and the assembly SSE4.1/AVX2 paths
-  (Rust intrinsics stand in for them). On aarch64 it loses the NEON implementation, which
-  is the larger loss on Apple silicon and ARM Linux. It saves under 2 s of build time
-  (build script 0.6 s, crate 0.8 s). Not worth it.
+- **blake3's `pure` feature.** What blake3 1.8.7 needs depends on the architecture. On x86
+  and x86_64 its build script (`build.rs`, the `NoCompiler` check inside the x86 branch,
+  about lines 343-359) falls back to Rust intrinsics when it finds no C compiler, so there
+  blake3 is not what makes a C compiler necessary. On little-endian aarch64 (about lines
+  366-370) it always compiles `c/blake3_neon.c` with `cc`, unless the `pure` or `no_neon`
+  feature is set. So on aarch64 Linux and Apple silicon blake3 **does** need a C compiler,
+  and `pure` would remove that need, at the cost of the NEON path (Rust code stands in,
+  and it is slower). On x86_64, `pure` loses the AVX-512 code and the assembly SSE4.1/AVX2
+  paths, and would only make the build ignore a compiler that is there. It saves under 2 s
+  of build time (build script 0.6 s, crate 0.8 s). Not worth it: the recommendation stands
+  because `ring` compiles C on every target, so `pure` alone would not drop the C compiler.
 
 ## 4. Measurements
 
@@ -333,8 +337,8 @@ a user whose config asks for nothing durable, because that is noise for the newc
   cannot open. The prototype kept that, and its refusal exited **101**, with `thread 'main'
   … panicked at crates/ikigai-embedded/src/browse.rs:121:9:` before the message. The
   implementation returns an error from `setup`. The cli prints one line on stderr and exits
-  **2**, like every other configuration refusal at startup (ACCESSIBILITY.md's log: #3684,
-  #3836, #4709). For example:
+  **2**, like every other configuration refusal at startup (ACCESSIBILITY.md's log: ledger #3684,
+  ledger #3836, ledger #4709). For example:
 
   ```text
   ikigai: browse.store `/home/you/.ikigai/browse-store` needs RocksDB, and this build does not have it; nothing in that directory was opened or changed. Reinstall with: cargo install --locked ikigai-cli --features quic,web,rocksdb
@@ -392,8 +396,9 @@ not create parent directories. The implementation should create them.
 In the implementation PR, these run in CI. Each test name says what it holds.
 
 1. **`a_default_build_refuses_a_browse_store_0_7_0_wrote`** (`crates/ikigai-cli/tests/upgrade.rs`,
-   `#![cfg(not(feature = "rocksdb"))]`, so it runs in the lone default build that section 3
-   adds). It copies a fixture into a temporary directory: a config home with `browse.root`
+   `#![cfg(not(feature = "rocksdb"))]`, so it compiles only without the feature. The job that
+   runs it is the ordinary test job on default features, which the `cargo test` step already
+   uses; section 3's extra default-feature step is a `cargo build`, which runs no tests). It copies a fixture into a temporary directory: a config home with `browse.root`
    and a `browse-store` written by 0.7.0. It runs the binary with `-c 'source
    urn:kernel:threads'` and checks four things:
    - the exit status is 2, not 101;
@@ -521,7 +526,10 @@ It is not part of this PR. The lock does not change, because `oxrocksdb-sys` sta
 
 - `cargo tree -p ikigai-cli -i oxrocksdb-sys` reports "did not match any packages", for the
   default, `quic` and `quic,web`;
-- `-F rocksdb` and `-F store` bring RocksDB back.
+- `-F rocksdb` and `-F store` bring RocksDB back. The cli's `store` lists the cli's own
+  `rocksdb`, so a `-F store` build also satisfies the `cfg(not(feature = "rocksdb"))` gate:
+  test 1 is compiled out there instead of failing against a RocksDB-enabled
+  `ikigai-embedded`.
 
 The prototype's `open_store` error goes through the existing `panic!` in `browse::setup`.
 That is why the prototype exits 101. The implementation replaces the panic, as the section
@@ -530,7 +538,8 @@ on upgrades says.
 ```diff
 --- a/crates/ikigai-cli/Cargo.toml
 +++ b/crates/ikigai-cli/Cargo.toml
- store = ["embedded", "ikigai-embedded/store"]
+-store = ["embedded", "ikigai-embedded/store"]
++store = ["rocksdb", "embedded", "ikigai-embedded/store"]
 +rocksdb = ["embedded", "ikigai-embedded/rocksdb"]
 --- a/crates/ikigai-embedded/Cargo.toml
 +++ b/crates/ikigai-embedded/Cargo.toml
