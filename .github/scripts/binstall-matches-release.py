@@ -99,7 +99,10 @@ def main():
     crate_bins = [b["name"] for b in crate.get("bin", [])]
 
     ref = one(r"^\s*uses:\s*" + re.escape(REUSABLE) + r"@(\S+)\s*$", release, "release-binaries.yml `uses:`")
-    targets = one(r"^\s*targets:\s*(.+?)\s*$", release, "`targets:`").split()
+    # No `targets:` means the reusable workflow's default, read below.
+    listed = re.findall(r"^\s*targets:\s*(.+?)\s*$", release, re.MULTILINE)
+    if len(listed) > 1:
+        sys.exit(f"error: expected at most one `targets:` in {RELEASE_YML}, found {len(listed)}")
     bins = one(r"^\s*bins:\s*(.+?)\s*$", release, "`bins:`").split()
     called_package = one(r"^\s*package:\s*(\S+)\s*$", release, "`package:`")
     tag_glob = one(r"^\s*tags:\s*\[\s*\"([^\"]+)\"\s*\]\s*$", release, "tag trigger")
@@ -116,6 +119,15 @@ def main():
         print(f"reusable workflow: {args.reusable}")
         with open(args.reusable) as f:
             reusable = f.read()
+
+    if listed:
+        targets = listed[0].split()
+    else:
+        m = re.search(r"^      targets:\n(?:        .*\n)*?        default:\s*\"([^\"]*)\"", reusable, re.MULTILINE)
+        if not m:
+            sys.exit("error: release.yml sets no targets, and release-binaries.yml's `targets` default was not found")
+        targets = m.group(1).split()
+        print(f"release.yml sets no targets; release-binaries.yml's default: {' '.join(targets)}")
 
     if called_package != name:
         fail(f"release.yml builds package {called_package!r}, but the binstall metadata is in {name!r}")
