@@ -43,7 +43,39 @@ Moving from an unsigned or self-built binary to a signed one, macOS asks once mo
 access and for any Keychain item the old binary was allowed to use: a different signer is a
 different applicant.
 
-A tag with no release builds from source, and needs `--features quic` to mount a peer over QUIC:
+**From a release on Linux** (x86_64 and aarch64, releases after `ikigai-cli-v0.7.0`): the
+archives are `ikigai-<tag>-x86_64-unknown-linux-gnu.tar.gz` and
+`ikigai-<tag>-aarch64-unknown-linux-gnu.tar.gz`. They need glibc 2.28 or newer: RHEL, Rocky and
+Alma 8 and 9, Amazon Linux 2023, Debian 10 or newer, Ubuntu 20.04 or newer, and Fedora.
+`ldd --version` prints your glibc. The binary needs no Rust toolchain and no C or C++ compiler.
+The Linux archives are not signed; check the sum and the attestation as above. Each archive holds
+the `ikigai` binary and a `README.txt` that names its target and glibc floor:
+
+```sh
+T=ikigai-cli-vX.Y.Z                   # a release after ikigai-cli-v0.7.0
+A="ikigai-$T-$(uname -m)-unknown-linux-gnu.tar.gz"
+gh release download "$T" -R ikigai-rs/ikigai-cli -p "$A*"
+sha256sum -c "$A.sha256"
+gh attestation verify "$A" --repo ikigai-rs/ikigai-cli \
+  --signer-workflow ikigai-rs/.github/.github/workflows/release-binaries.yml
+tar -xzf "$A"
+install -m 755 ikigai ~/.local/bin/   # or any directory on your PATH
+```
+
+**With cargo binstall**, releases after `ikigai-cli-v0.7.0` download the same archive for
+Apple silicon and for Linux on x86_64 or aarch64 instead of compiling:
+
+```bash
+cargo binstall ikigai-cli --features quic
+```
+
+The downloaded binary already has `quic`; `--features quic` applies only when binstall finds no
+archive for your platform and compiles from source, which needs what `cargo install` below
+needs. Without the flag, a build from source cannot mount a peer over QUIC.
+
+**From source**, a tag with no release builds with `cargo install`. It needs `--features quic` to
+mount a peer over QUIC. Until 0.8.0, the build compiles RocksDB, which needs a C and C++ compiler
+and libclang (`clang-devel` on RHEL and Fedora, `libclang-dev` on Debian and Ubuntu):
 
 ```bash
 cargo install --locked ikigai-cli --features quic

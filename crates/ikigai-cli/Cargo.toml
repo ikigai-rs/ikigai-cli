@@ -11,6 +11,19 @@ repository.workspace = true
 name = "ikigai"
 path = "src/main.rs"
 
+# `cargo binstall ikigai-cli` fetches the release archive instead of compiling (ledger #5157).
+# .github/workflows/release.yml builds it through ikigai-rs/.github's release-binaries.yml,
+# which names each archive `<bin>-<tag>-<target>.tar.gz` (tag `ikigai-cli-v<version>`) and puts
+# the binary at the archive's root; a Linux archive also holds a README.txt. Built for
+# aarch64-apple-darwin, x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu; on any other
+# target binstall finds no archive. .github/scripts/binstall-matches-release.py, run by CI's
+# `binstall template` job, renders this template for each target in release.yml and fails if it
+# differs from the name the reusable workflow would give the archive.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/ikigai-cli-v{ version }/ikigai-ikigai-cli-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
 [features]
 default = ["embedded", "ipc"]
 embedded = ["dep:ikigai-embedded"]
