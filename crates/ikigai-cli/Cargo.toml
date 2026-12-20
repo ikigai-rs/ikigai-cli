@@ -151,6 +151,7 @@ dirs = "6.0"
 toml = "0.8"
 
 [dev-dependencies]
+ikigai-lisp = { workspace = true }
 # `src/front.rs`'s tests mint client certificates with a real validity window (one past its
 # `notAfter`), as ikigai-quic's own tests do. Already in the graph through ikigai-quic, with
 # the same requirement and features, so no second copy (ledger #4544).

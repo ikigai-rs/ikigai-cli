@@ -27,6 +27,11 @@ line, every file's SHA-256 unchanged), and `a_rocksdb_build_reopens_the_store_0_
 reads back; 0.8.0 migrates nothing, and only RocksDB's own files change). Going back to 0.7.0
 after 0.8.0 has opened the store also works; that was checked by hand with the 0.7.0 binary.
 
+**Full-screen Lisp programs are no longer altered by TUI reads** (ledger #5169). The
+clock, Control tab, runbook and docs loads, and runbook steps no longer enter an open
+`:lisp` buffer, so a multi-line program evaluates as typed. The build requires
+ikigai-engine, ikigai-resolve, and ikigai-intray 0.8.1.
+
 **The release binary is signed and notarized** (ledger #4983). From this release on, the `ikigai`
 binary attached to an `ikigai-cli-v*` release is signed with a Developer ID Application
 certificate under the hardened runtime, with a secure timestamp, and notarized by Apple, so a copy
