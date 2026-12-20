@@ -11,6 +11,10 @@
 //!
 //! ⚠ `cfg(test)` does not reach a `tests/` binary, so the hermetic redirect is a CALL, and
 //! the browse store is opened once per PROCESS, hence the `OnceLock` kernel.
+//!
+//! Opens a RocksDB browse store, so it is built only with the `rocksdb` feature (ledger
+//! #5146); CI's all-features job runs it.
+#![cfg(feature = "rocksdb")]
 
 #[path = "support/egress_stub.rs"]
 mod egress_stub;

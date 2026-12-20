@@ -371,6 +371,18 @@ fn build_transports() -> String {
         "--layers-https",
         "needs `quic` and `web`",
     );
+    // The durable stores (ledger #5146): RocksDB is opt-in since 0.8.0, so a build says
+    // whether the browse archive (`browse.root`) and `store = true` can open here.
+    note(
+        cfg!(feature = "rocksdb"),
+        "browse.store",
+        "needs the `rocksdb` feature",
+    );
+    note(
+        cfg!(feature = "store"),
+        "store = true",
+        "needs the `store` feature",
+    );
     let list = |items: &[String]| {
         if items.is_empty() {
             "nothing".to_string()
@@ -408,6 +420,13 @@ const LINKED_CRATES: &str = include_str!(concat!(env!("OUT_DIR"), "/linked-ikiga
 /// unresolved name, the error people hit first on a host older than the docs they follow.
 #[cfg(feature = "embedded")]
 fn upgrade_command() -> String {
+    upgrade_command_adding(None)
+}
+
+/// [`upgrade_command`] with one more feature, for the refusal that names what this build
+/// lacks (ledger #5146): a `quic,web` build told to add `rocksdb` keeps `quic` and `web`.
+#[cfg(feature = "embedded")]
+fn upgrade_command_adding(extra: Option<&'static str>) -> String {
     let defaults = cfg!(feature = "embedded") && cfg!(feature = "ipc");
     let mut features: Vec<&str> = Vec::new();
     for (on, name) in [
@@ -417,11 +436,28 @@ fn upgrade_command() -> String {
         (!defaults && cfg!(feature = "ipc"), "ipc"),
         (cfg!(feature = "quic"), "quic"),
         (cfg!(feature = "web"), "web"),
+        // `store` implies `rocksdb`, so a `store` build names only `store`.
+        (
+            cfg!(feature = "rocksdb") && !cfg!(feature = "store"),
+            "rocksdb",
+        ),
         (cfg!(feature = "store"), "store"),
     ] {
         if on {
             features.push(name);
         }
+    }
+    // `store` implies `rocksdb`: name it once.
+    match extra {
+        Some("rocksdb") if cfg!(feature = "store") => {}
+        Some("store") => {
+            features.retain(|f| *f != "rocksdb");
+            if !features.contains(&"store") {
+                features.push("store");
+            }
+        }
+        Some(extra) if !features.contains(&extra) => features.push(extra),
+        _ => {}
     }
     let mut command = "cargo install --locked ikigai-cli".to_string();
     if !defaults {
@@ -1056,6 +1092,7 @@ fn arrangement_flag(arg: &str, argv: &mut impl Iterator<Item = String>) -> Resul
 /// stops the process where the root is built, with core's message naming the node.)
 #[cfg(feature = "embedded")]
 fn arm_local_root() {
+    arm_durable_stores();
     // Success says nothing here: the root is not built yet, and the line that says it was
     // arranged from the declaration is printed where it is (see `root_space_with_mounts`).
     match ikigai_embedded::arrangement::arm() {
@@ -1064,6 +1101,53 @@ fn arm_local_root() {
             eprintln!("ikigai: {e}");
             std::process::exit(2);
         }
+    }
+}
+
+/// The durable stores the config home asks for, checked against what this build can open
+/// (ledger #5133, #5146), before the first local kernel is built. Every mode that builds the
+/// local root comes through [`arm_local_root`], so every one of them refuses alike.
+///
+/// - A `browse.root` that applies to this instance, in a build without `rocksdb`, stops the
+///   start with exit 2 and one line naming the store and the reinstall command. Nothing in
+///   the store directory is opened or changed, and there is no in-memory archive instead.
+/// - In a build with `rocksdb`, the store directory and its missing parents are created
+///   first: RocksDB makes the last component only, and a missing `~/.ikigai` used to panic
+///   (`While mkdir if missing`). A directory that cannot be made stops the start, exit 2.
+/// - `store = true` naming this instance, in a build without `store`, prints one line on
+///   stderr and carries on: the ledger is bound by nothing else, so the dataset cannot be
+///   lost. Printed under `--quiet` and in a `-c` batch too, because it is about a missing
+///   function, not chatter. Before 0.8.0 this was silent.
+#[cfg(feature = "embedded")]
+fn arm_durable_stores() {
+    use ikigai_embedded::durable::BrowseRefusal;
+    match ikigai_embedded::durable::arm_browse_store() {
+        Ok(()) => {}
+        Err(BrowseRefusal::NeedsRocksdb { store }) => {
+            eprintln!(
+                "ikigai: browse.store `{}` needs RocksDB, and this build does not have it; \
+                 nothing in that directory was opened or changed. Reinstall with: {}",
+                store.display(),
+                upgrade_command_adding(Some("rocksdb"))
+            );
+            std::process::exit(2);
+        }
+        Err(BrowseRefusal::Uncreatable { store, reason }) => {
+            eprintln!(
+                "ikigai: browse.store `{}` does not exist and cannot be created ({reason}); \
+                 create it, or set browse.store to a directory this account can write.",
+                store.display()
+            );
+            std::process::exit(2);
+        }
+    }
+    if let Some(dataset) = ikigai_embedded::durable::unbuilt_store_switch() {
+        eprintln!(
+            "ikigai: store = true, but this build has no durable store; the dataset at `{}` \
+             was not opened. Reinstall with: {}",
+            dataset.display(),
+            upgrade_command_adding(Some("store"))
+        );
     }
 }
 
@@ -8352,6 +8436,10 @@ mod version_flag_tests {
         for (on, feature) in [
             (cfg!(feature = "quic"), "quic"),
             (cfg!(feature = "web"), "web"),
+            (
+                cfg!(feature = "rocksdb") && !cfg!(feature = "store"),
+                "rocksdb",
+            ),
             (cfg!(feature = "store"), "store"),
         ] {
             let named = command
@@ -8364,6 +8452,38 @@ mod version_flag_tests {
             !cfg!(feature = "ipc"),
             "{command}"
         );
+    }
+
+    /// The refusals add the feature they need to THIS build's own (ledger #5146): a
+    /// `quic,web` build told to add `rocksdb` keeps `quic` and `web`, and a feature already
+    /// on is not named twice.
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn the_upgrade_command_adds_the_missing_feature() {
+        let base = upgrade_command();
+        let with = upgrade_command_adding(Some("rocksdb"));
+        let list = |command: &str| -> Vec<String> {
+            command
+                .split_once(" --features ")
+                .map(|(_, list)| list.split(',').map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        let (base_list, with_list) = (list(&base), list(&with));
+        for feature in &base_list {
+            assert!(with_list.contains(feature), "`{feature}` kept in {with}");
+        }
+        assert_eq!(
+            with_list.iter().filter(|f| *f == "rocksdb").count(),
+            usize::from(!cfg!(feature = "store")),
+            "{with}"
+        );
+        if !cfg!(feature = "rocksdb") {
+            assert_eq!(
+                with_list.last().map(String::as_str),
+                Some("rocksdb"),
+                "{with}"
+            );
+        }
     }
 
     /// …and the scan changes nothing else: argv without the flag still parses to the

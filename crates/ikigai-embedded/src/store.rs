@@ -97,6 +97,11 @@ use ikigai_core::{Error, Fallback, Space};
 use ikigai_store::DurableStore;
 
 use crate::config;
+// The switch is read in every build (a build without `store` warns that it was not
+// honoured), so its rule lives in `durable`.
+use crate::durable::enabled_in;
+#[cfg(test)]
+use crate::durable::truthy;
 
 /// The one open, memoized for the life of the process. `None` = not configured for this
 /// instance, or configured and held by somebody else. See the module note.
@@ -142,6 +147,10 @@ pub(crate) fn setup() -> Option<Arc<dyn Space>> {
 /// Read the configuration and open, once.
 fn build() -> Option<DurableStore> {
     let path = path()?;
+    // RocksDB makes the last component only; a data home that does not exist yet would
+    // abort here with `While mkdir if missing` (ledger #5146). A directory that cannot be
+    // made falls through to the open, whose error names the path.
+    let _ = crate::durable::create_store_dir(&path);
     match DurableStore::open(&path) {
         Ok(store) => Some(store),
         // The typed transient: somebody else holds the directory. The binding is left out
@@ -336,49 +345,6 @@ fn enabled() -> bool {
         config::get("store"),
         &config::scoping_instances("store"),
     )
-}
-
-/// Which `store` spelling governs this instance: scoped lines when ANY instance scopes
-/// the key — and then an unscoped line is refused loud, because every process honours one
-/// and two processes cannot hold one directory — unscoped otherwise (the single-process
-/// setup).
-///
-/// The twin of `browse::root_lines`, deliberately: one machine, one rule for "who holds
-/// the lock", whichever exclusive resource is being held.
-fn enabled_in(scoped: Option<String>, unscoped: Option<String>, scoping: &[String]) -> bool {
-    if scoping.is_empty() {
-        return truthy("store", unscoped.as_deref());
-    }
-    assert!(
-        unscoped.is_none(),
-        "ikigai: `store` is scoped to {} but the config also has an unscoped `store` \
-         line — every process honours an unscoped line, so this would put a second \
-         process on the dataset's exclusive lock. Scope ALL of them \
-         (`<instance>.store = true`), designate ONE serving instance, and point every \
-         other process at it: mount = \"prefer urn:iki:store:=<serve socket>\".",
-        scoping
-            .iter()
-            .map(|i| format!("`{i}.store`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    truthy("store", scoped.as_deref())
-}
-
-/// A boolean switch, with **no third answer**: a value that is neither `true` nor `false`
-/// is a typo, and a typo that silently means "off" looks exactly like a configuration
-/// that is in effect.
-fn truthy(key: &str, value: Option<&str>) -> bool {
-    match value {
-        None => false,
-        Some("true") => true,
-        Some("false") => false,
-        Some(other) => panic!(
-            "ikigai: `{key} = {other}` is neither true nor false — fix the config (a \
-             value nobody can read would silently mean off, which looks the same as a \
-             setting that is working)"
-        ),
-    }
 }
 
 /// The `mount` lines this config home carries, verbatim.

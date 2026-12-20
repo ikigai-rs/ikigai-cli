@@ -2093,11 +2093,10 @@ ikigai-meeting = "0.10.0" # Core 0.5 cascade; previously: 0.9.0 = core 0.4.0 cas
 # required-features check — would report its absence. Without it `DurableStore::open` does
 # not exist and this host would compile against a store that forgets.
 #
-# ⚠ And the RocksDB it enables is ALREADY in this workspace's graph unconditionally:
-# `ikigai-embedded` turns on `oxigraph/rocksdb` for the browse/sparql shared store, so
-# `oxrocksdb-sys` compiles on every default build here whatever this line says. Cargo
-# feature unification is global, so the two cannot disagree. (Measured 2026-09-13:
-# `oxrocksdb-sys` is in this repo's Cargo.lock on main, before this dependency existed.)
+# ⚠ Since 0.8.0 (ledger #5146) RocksDB is OFF in a default build: `ikigai-embedded` turns
+# on `oxigraph/rocksdb` only under its `rocksdb` feature, which `store` implies, and only
+# `store` reaches this dependency. `oxrocksdb-sys` stays in Cargo.lock as an optional
+# dependency; CI's `cargo tree -i oxrocksdb-sys` check holds it out of the default graph.
 #
 # 0.2.0 is the floor AND the first version that exists to depend on: 0.1.70 was the
 # in-memory placeholder a lockstep sweep published by accident and Brian yanked.

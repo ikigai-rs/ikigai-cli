@@ -43,6 +43,9 @@ fn help_names_the_transports_this_build_has_and_lacks() {
             cfg!(all(feature = "quic", feature = "web")),
             "--layers-https",
         ),
+        // The durable stores (ledger #5146): RocksDB is opt-in since 0.8.0.
+        (cfg!(feature = "rocksdb"), "browse.store"),
+        (cfg!(feature = "store"), "store = true"),
     ];
     for (built, what) in cases {
         if built {
@@ -59,6 +62,12 @@ fn help_names_the_transports_this_build_has_and_lacks() {
     if !cfg!(feature = "quic") {
         assert!(
             lacks.contains("quic:// (needs the `quic` feature)"),
+            "the missing feature is named: {lacks}"
+        );
+    }
+    if !cfg!(feature = "rocksdb") {
+        assert!(
+            lacks.contains("browse.store (needs the `rocksdb` feature)"),
             "the missing feature is named: {lacks}"
         );
     }

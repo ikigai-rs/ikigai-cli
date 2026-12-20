@@ -28,7 +28,15 @@ ipc = ["dep:ikigai-ipc"]
 # a set of resources that resolve and then fail. A `ledger` feature that could be enabled
 # without `store` would be a switch whose only reachable off-nominal state is a host that
 # is broken in a way no test of either crate alone can see.
-store = ["dep:ikigai-store", "dep:ikigai-ledger"]
+#
+# `store` implies `rocksdb`: the dataset is a RocksDB directory (ledger #5146).
+store = ["rocksdb", "dep:ikigai-store", "dep:ikigai-ledger"]
+# RocksDB, and with it a C++ compiler, libclang and a few minutes of build: the storage
+# engine under the browse archive (`browse.root`) and the durable store (`store`). OFF by
+# default since 0.8.0 (ledger #5133, #5146), so a default build compiles no C++. Without
+# it, a `browse.root` that applies to this instance is refused at startup (see
+# `durable::browse_store_refusal`) and never falls back to memory.
+rocksdb = ["oxigraph/rocksdb"]
 
 [dependencies]
 # `declare` = `Topology::from_turtle`: this host reads a declared arrangement for its local root
@@ -75,10 +83,12 @@ ikigai-sparql = { workspace = true }
 ikigai-browse = { workspace = true }
 # The persistence switch for the browse/sparql shared store: ikigai-browse and
 # ikigai-sparql both keep oxigraph at default-features = false (wasm-clean, no
-# storage engine), and THIS host enables rocksdb — feature unification turns
-# `Store::open` on for the one shared Store type (re-exported as
-# ikigai_sparql::Store, which is what src/browse.rs names). Not imported directly.
-oxigraph = { version = "0.5", default-features = false, features = ["rocksdb"] }
+# storage engine), and THIS host's `rocksdb` feature turns on `oxigraph/rocksdb` —
+# feature unification turns `Store::open` on for the one shared Store type (re-exported
+# as ikigai_sparql::Store, which is what src/browse.rs names). Not imported directly.
+# ⚠ Keep `features` empty here: an unconditional `rocksdb` puts C++ back in every
+# default build, and CI's `cargo tree -i oxrocksdb-sys` check fails the PR that does it.
+oxigraph = { version = "0.5", default-features = false }
 ikigai-sniff = { workspace = true }
 ikigai-compress = { workspace = true }
 ikigai-reason = { workspace = true }

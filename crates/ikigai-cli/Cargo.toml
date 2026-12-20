@@ -27,7 +27,14 @@ web = ["dep:ikigai-web", "dep:tokio", "dep:serde_yaml", "dep:tokio-rustls", "dep
 # home has to name this instance as well, because the directory can only be held by one
 # process at a time — `ikigai-embedded/src/store.rs` and `docs/durable-store.md` argue it.
 # Install it with: cargo install --locked --features store --path crates/ikigai-cli
-store = ["embedded", "ikigai-embedded/store"]
+#
+# `store` lists this crate's own `rocksdb` so that `cfg(feature = "rocksdb")` here is true
+# whenever ikigai-embedded has RocksDB (ledger #5146).
+store = ["rocksdb", "embedded", "ikigai-embedded/store"]
+# RocksDB under the browse archive (`browse.root`). Off by default since 0.8.0 (ledger
+# #5133, #5146): it is the only C++ in the build. A default build with `browse.root`
+# configured refuses at startup, exit 2, naming the reinstall command.
+rocksdb = ["embedded", "ikigai-embedded/rocksdb"]
 
 [dependencies]
 async-trait = "0.1"
