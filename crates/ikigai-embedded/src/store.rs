@@ -34,7 +34,7 @@
 //! ```
 //!
 //! Mixing the two spellings is refused loud: a scoped line for instance A plus an
-//! unscoped line every other process still honours re-creates precisely the collision
+//! unscoped line every other process still honors re-creates precisely the collision
 //! the scoping exists to prevent.
 //!
 //! **The switch lives here; the DIRECTORY lives in `store.toml`.** `ikigai-store` reads
@@ -98,7 +98,7 @@ use ikigai_store::DurableStore;
 
 use crate::config;
 // The switch is read in every build (a build without `store` warns that it was not
-// honoured), so its rule lives in `durable`.
+// honored), so its rule lives in `durable`.
 use crate::durable::enabled_in;
 #[cfg(test)]
 use crate::durable::truthy;

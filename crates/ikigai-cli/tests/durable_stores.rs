@@ -235,3 +235,78 @@ fn store_true_with_the_store_feature_opens_and_says_nothing() {
     assert!(dir.join("home/.ikigai/store/CURRENT").is_file());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `serve --http … --routes` builds the full local root without `arm_local_root`, so it makes
+/// the same check: exit 2, one `ikigai: browse.store` line, no panic, nothing created.
+#[cfg(all(not(feature = "rocksdb"), feature = "web"))]
+#[test]
+fn serve_http_routes_without_rocksdb_refuses_browse_root() {
+    let dir = scratch("routes");
+    let store = dir.join("home/.ikigai/browse-store");
+    let routes = dir.join("routes.ttl");
+    std::fs::write(&routes, "").unwrap();
+    std::fs::write(
+        dir.join("config/config.toml"),
+        format!("browse.root = \"{}\"\n", dir.join("repos/demo").display()),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ikigai"))
+        .arg("--config-home")
+        .arg(dir.join("config"))
+        .args(["serve", "--http", "127.0.0.1:0", "--routes"])
+        .arg(format!("urn:file:{}", routes.display()))
+        .env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", dir.join("decoy"))
+        .env_remove("IKIGAI_FILES")
+        .env_remove("IKIGAI_GRANTS")
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary under test runs");
+    let text = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!text.contains("panicked at"), "{text}");
+    assert_eq!(text.lines().count(), 1, "one line: {text}");
+    // `serve` prints its own posture lines first; the refusal is the one browse.store line.
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("ikigai: browse.store"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one refusal line: {text}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "ikigai: browse.store `{}` needs RocksDB",
+            store.display()
+        )),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store path that cannot be created (a parent is a regular file, so this holds even as
+/// root) stops the start: exit 2, one line, no panic.
+#[cfg(feature = "rocksdb")]
+#[test]
+fn an_uncreatable_browse_store_is_refused_in_one_line() {
+    let dir = scratch("uncreatable");
+    std::fs::write(dir.join("afile"), "not a directory\n").unwrap();
+    let store = dir.join("afile/store");
+    let config = format!(
+        "browse.root = \"{}\"\nbrowse.store = \"{}\"\n",
+        dir.join("repos/demo").display(),
+        store.display()
+    );
+    let out = run(&dir, &config, &["--quiet"], "source urn:kernel:threads");
+    let text = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!text.contains("panicked at"), "{text}");
+    assert_eq!(text.lines().count(), 1, "one line: {text}");
+    assert!(
+        text.starts_with(&format!(
+            "ikigai: browse.store `{}` does not exist and cannot be created",
+            store.display()
+        )),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

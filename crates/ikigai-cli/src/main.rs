@@ -1106,7 +1106,8 @@ fn arm_local_root() {
 
 /// The durable stores the config home asks for, checked against what this build can open
 /// (ledger #5133, #5146), before the first local kernel is built. Every mode that builds the
-/// local root comes through [`arm_local_root`], so every one of them refuses alike.
+/// local root comes through [`arm_local_root`] except `serve --http --routes`, whose loader
+/// kernel is the full root and which calls this itself, so every one of them refuses alike.
 ///
 /// - A `browse.root` that applies to this instance, in a build without `rocksdb`, stops the
 ///   start with exit 2 and one line naming the store and the reinstall command. Nothing in
@@ -6358,6 +6359,9 @@ fn serve_http(door: HttpDoor<'_>) -> ! {
     let mut routes_watched = false;
     let route_note = match routes {
         Some(iri) => {
+            // This loader kernel is the full local root and does not come through
+            // `arm_local_root`, so it makes the durable-store check itself (ledger #5146).
+            arm_durable_stores();
             let loader = ikigai_embedded::kernel();
             let table = match runtime.block_on(route_load::load_route_table(
                 &loader,

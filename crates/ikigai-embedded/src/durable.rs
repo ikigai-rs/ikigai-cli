@@ -136,13 +136,13 @@ fn dataset_path_in(config_home: &Path, data_home: &Path, instance: &str) -> Path
 }
 
 /// Which `store` spelling governs this instance: scoped lines when ANY instance scopes
-/// the key — and then an unscoped line is refused loud, because every process honours one
+/// the key — and then an unscoped line is refused loud, because every process honors one
 /// and two processes cannot hold one directory — unscoped otherwise (the single-process
 /// setup).
 ///
 /// The twin of `browse::root_lines`, deliberately: one machine, one rule for "who holds
 /// the lock", whichever exclusive resource is being held. Every build reads the switch, so a
-/// build without `store` can say that it was not honoured.
+/// build without `store` can say that it was not honored.
 pub(crate) fn enabled_in(
     scoped: Option<String>,
     unscoped: Option<String>,
@@ -154,7 +154,7 @@ pub(crate) fn enabled_in(
     assert!(
         unscoped.is_none(),
         "ikigai: `store` is scoped to {} but the config also has an unscoped `store` \
-         line — every process honours an unscoped line, so this would put a second \
+         line — every process honors an unscoped line, so this would put a second \
          process on the dataset's exclusive lock. Scope ALL of them \
          (`<instance>.store = true`), designate ONE serving instance, and point every \
          other process at it: mount = \"prefer urn:iki:store:=<serve socket>\".",

@@ -35,7 +35,7 @@ store = ["rocksdb", "dep:ikigai-store", "dep:ikigai-ledger"]
 # engine under the browse archive (`browse.root`) and the durable store (`store`). OFF by
 # default since 0.8.0 (ledger #5133, #5146), so a default build compiles no C++. Without
 # it, a `browse.root` that applies to this instance is refused at startup (see
-# `durable::browse_store_refusal`) and never falls back to memory.
+# `durable::arm_browse_store`) and never falls back to memory.
 rocksdb = ["oxigraph/rocksdb"]
 
 [dependencies]
