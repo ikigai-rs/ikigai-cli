@@ -49,6 +49,21 @@ A tag with no release builds from source, and needs `--features quic` to mount a
 cargo install --locked ikigai-cli --features quic
 ```
 
+Building from source needs a C compiler (`build-essential` on Debian and Ubuntu, `gcc` on Fedora
+and RHEL), which every Rust build on Linux needs to link. Since 0.8.0 the default, `quic` and
+`quic,web` builds need nothing more: no C++ compiler, no libclang and no `cmake`. RocksDB is the
+opt-in `rocksdb` feature, which `store` turns on too, and those builds also need a C++ compiler
+and libclang (`clang libclang-dev` on Debian and Ubuntu). The browse archive (`browse.root` in the
+config home) and the durable store (`store = true`) open only in such a build:
+
+```bash
+cargo install --locked ikigai-cli --features quic,rocksdb
+```
+
+A build without `rocksdb` refuses to start when `browse.root` is configured, exits with status 2
+and prints the command to reinstall with. It does not open or change the store directory, so an
+archive an older release wrote is used again after that reinstall.
+
 ## Run it
 
 ```bash

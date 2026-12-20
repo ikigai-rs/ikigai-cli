@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+**0.8.0: a default build has no C++ in it; RocksDB is opt-in** (ledger #5133, #5146). RocksDB is
+now the `rocksdb` feature of `ikigai-cli` and `ikigai-embedded`, off by default, and `store`
+implies it. The default, `quic` and `quic,web` builds compile no C++: they need a C compiler,
+and no longer a C++ compiler, libclang or `cmake`. Every workspace member moves to 0.8.0 in
+lockstep, a minor because a default capability is removed. `--help` says whether this build
+has `browse.store` and `store = true`. A start under a `HOME` with no `~/.ikigai` yet now creates
+the store directory and its parents, where RocksDB used to abort with `While mkdir if missing`.
+
+**Upgrade:** if you configured the browse archive (`browse.root`), reinstall with `rocksdb`
+added to the features you use, for example
+`cargo install --locked ikigai-cli --features quic,web,rocksdb`. A build without it refuses to
+start when `browse.root` applies to the instance: exit 2 and one line naming the store and that
+command. Nothing in the store directory is opened or changed, so the archive 0.7.0 wrote is used
+again after the reinstall. A `store` build is unchanged, since `store` implies `rocksdb`.
+`store = true` in a build without `store` was silently ignored; it now prints one line on stderr
+naming the dataset that was not opened and the reinstall command, and the run carries on.
+
 **The release binary is signed and notarized** (ledger #4983). From this release on, the `ikigai`
 binary attached to an `ikigai-cli-v*` release is signed with a Developer ID Application
 certificate under the hardened runtime, with a secure timestamp, and notarized by Apple, so a copy
