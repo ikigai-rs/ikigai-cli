@@ -3,16 +3,31 @@
 # cli built without it cannot mount a peer over QUIC), archived with a SHA-256 sum and a
 # build-provenance attestation, and attached to the tag's GitHub release.
 #
+# Three targets (ledger #5157): aarch64-apple-darwin, x86_64-unknown-linux-gnu and
+# aarch64-unknown-linux-gnu. Each Linux target builds natively inside the manylinux_2_28 image
+# (AlmaLinux 8), so its binary needs glibc 2.28 or newer: RHEL, Rocky and Alma 8 and 9, Amazon
+# Linux 2023, Debian 10+, Ubuntu 20.04+ and Fedora. The reusable workflow checks that floor
+# twice before archiving (no `GLIBC_` symbol version newer than 2.28, and `ikigai --version` run
+# in a bare almalinux:8), and puts a README.txt beside the binary in each Linux archive. The
+# release builds with `rocksdb` (C++, through oxrocksdb-sys, which runs bindgen), so the
+# Linux build installs `clang-devel` for libclang first; the binary needs none of it at run
+# time. Every archive is `ikigai-<tag>-<target>.tar.gz` with the binary at its root, which
+# `[package.metadata.binstall]` in crates/ikigai-cli/Cargo.toml names for `cargo binstall`;
+# .github/scripts/binstall-matches-release.py (CI's `binstall template` job) keeps the two in
+# step.
+#
 # Only the cli's own tag releases a binary; the sibling crates' tags (ikigai-wire-v*, …) are
 # libraries. An older tag gets its release by hand: run this workflow with `tag` set (Actions →
 # release → Run workflow, or `gh workflow run release.yml -R ikigai-rs/ikigai-cli -f
 # tag=ikigai-cli-v0.7.0`).
 #
-# The binary is signed with the Developer ID Application certificate under the hardened runtime
-# and notarized (ledger #4983), with one entitlement, calendars, because ikigai-personal reads
-# EventKit (crates/ikigai-cli/macos-entitlements.plist says why and what is not granted). A DRY
-# RUN builds, signs and notarizes the branch it is run on and keeps the archive as a run
-# artifact, touching no release:
+# The darwin binary is signed with the Developer ID Application certificate under the hardened
+# runtime and notarized (ledger #4983), with one entitlement, calendars, because ikigai-personal
+# reads EventKit (crates/ikigai-cli/macos-entitlements.plist says why and what is not granted).
+# Signing applies to darwin only: the Linux archives are unsigned, and are checked with their
+# `.sha256` and build-provenance attestation like every archive. A DRY RUN builds the branch it
+# is run on (signing and notarizing the darwin binary) and keeps the archives as run artifacts,
+# touching no release:
 #
 #   gh workflow run release.yml -R ikigai-rs/ikigai-cli --ref <branch> -f tag=<label> -f publish=false
 name: release
@@ -47,7 +62,15 @@ jobs:
       tag: ${{ inputs.tag || github.ref_name }}
       package: ikigai-cli
       bins: ikigai
-      features: quic
+      # The darwin target is the reusable workflow's default; naming targets replaces that
+      # default, so it is listed again. Keep this list and the binstall drift check in step.
+      targets: aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+      # libclang, for the bindgen run by oxrocksdb-sys (RocksDB). Linux build jobs only.
+      linux-packages: clang-devel
+      # RocksDB is opt-in since ikigai-cli 0.8.0 (ledger #5146), so the release binaries name
+      # `rocksdb` beside `quic`; without it they could not open a browse archive or a
+      # `store = true` dataset.
+      features: quic,rocksdb
       # A tag push has no inputs, so it publishes.
       publish: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
       sign: true

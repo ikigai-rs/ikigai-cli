@@ -304,7 +304,7 @@ fn event_loop(
             state.clock = clock_text(engine);
             if state.tab == TAB_CONTROL {
                 if let Action::Output(out) =
-                    engine.eval("source urn:iki:fn:compose src=urn:data:control")
+                    engine.eval_background("source urn:iki:fn:compose src=urn:data:control")
                 {
                     state.control = out.result.unwrap_or_else(|e| format!("error: {e}"));
                 }
@@ -418,7 +418,7 @@ fn load_demos(state: &mut State, engine: &Session) {
             continue;
         };
         let Action::Output(out) =
-            engine.eval(&format!("source urn:runbook:{id} as=application/json"))
+            engine.eval_background(&format!("source urn:runbook:{id} as=application/json"))
         else {
             continue;
         };
@@ -447,7 +447,7 @@ fn load_demos(state: &mut State, engine: &Session) {
     // The Docs tab: the kernel's own catalog rendered as text "cards" — every bound
     // endpoint, transrepted to RDF/XML and styled by the same XSLT the browser demo uses
     // for HTML cards (here with `method="text"`). Turtle all the way down, in the terminal.
-    state.docs = match engine.eval(
+    state.docs = match engine.eval_background(
         "source urn:kernel:catalog | urn:rdf:transrept as=application/rdf+xml \
          | urn:xslt:transform stylesheet=urn:style:catalog as=text/plain",
     ) {
@@ -457,7 +457,7 @@ fn load_demos(state: &mut State, engine: &Session) {
     // The Control tab: the kernel control plane (scheduler + cache) as one composed
     // resource — `urn:data:control` is a compose shape whose two `$a{}` markers are the
     // sub-requests. The same resource the browser demo's Control page composes.
-    state.control = match engine.eval("source urn:iki:fn:compose src=urn:data:control") {
+    state.control = match engine.eval_background("source urn:iki:fn:compose src=urn:data:control") {
         Action::Output(out) => out.result.unwrap_or_else(|e| format!("error: {e}")),
         _ => String::new(),
     };
@@ -549,7 +549,7 @@ fn run_step(state: &mut State, engine: &Session, idx: usize) {
         return;
     };
     let cmd = step.cmd.clone();
-    let out = match engine.eval(&cmd) {
+    let out = match engine.eval_background(&cmd) {
         // Append the cache outcome (computed / cached / …) after the output, so the
         // demo tab shows the caching story inline — parity with the web runbook.
         Action::Output(entry) => match entry.result {
@@ -1290,7 +1290,7 @@ fn recall(state: &mut State, dir: i32) {
 /// error. Sourced through the engine so the tab-bar clock is a real resolved resource
 /// (cached within the minute), not a direct clock read.
 fn clock_text(engine: &Session) -> String {
-    match engine.eval("source urn:time:now") {
+    match engine.eval_background("source urn:time:now") {
         Action::Output(out) => out.result.unwrap_or_default().trim().to_string(),
         _ => String::new(),
     }
@@ -2644,6 +2644,53 @@ mod tests {
     }
 
     #[test]
+    fn clock_tick_does_not_enter_lisp_buffer() {
+        let engine = echo_lisp_engine();
+        engine.eval(":lisp");
+        engine.eval("(define (twice n) (+ n n))");
+        clock_text(&engine);
+        engine.eval("(twice 3)");
+        let Action::Output(entry) = engine.eval("") else {
+            panic!("expected output")
+        };
+        assert_eq!(
+            entry.result.unwrap(),
+            "ok: (define (twice n) (+ n n))\n(twice 3)"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // internal: this fixture routes no user requests
+    fn clock_and_runbook_step_preserve_real_lisp_program() {
+        use ikigai_core::Kernel;
+        let engine = Session::new(Engine::new(Kernel::new(std::sync::Arc::new(
+            ikigai_lisp::space(),
+        ))));
+        engine.eval(":lisp");
+        engine.eval("(define (twice n) (+ n n))");
+        clock_text(&engine);
+        let mut state = State {
+            tab: TAB_DEMO_BASE,
+            demos: vec![DemoData {
+                label: "demo".into(),
+                intro: String::new(),
+                steps: vec![StepData {
+                    label: "step".into(),
+                    cmd: "source urn:time:now".into(),
+                    note: String::new(),
+                }],
+            }],
+            ..State::default()
+        };
+        run_step(&mut state, &engine, 0);
+        engine.eval("(twice 3)");
+        let Action::Output(entry) = engine.eval("") else {
+            panic!("expected output")
+        };
+        assert_eq!(entry.result.unwrap().trim(), "6");
+    }
+
+    #[test]
     fn scratch_f5_triggers_an_eval() {
         // F5 in the Scratch tab evaluates the buffer via `urn:lisp:eval` on either
         // scheme — the reliable, terminal-independent eval key.
@@ -2676,6 +2723,13 @@ mod tests {
         };
         assert!(!submit(&mut state, &engine));
         assert!(state.transcript.last().unwrap().result.is_err());
+        let Action::Output(background) = engine.eval_background("source urn:time:now") else {
+            panic!("expected refusal");
+        };
+        assert!(background
+            .result
+            .unwrap_err()
+            .contains("session is refusing"));
         eval_scratch(&mut state, &engine);
         assert!(state
             .scratch_result

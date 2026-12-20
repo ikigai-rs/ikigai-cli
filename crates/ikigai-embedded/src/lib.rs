@@ -66,6 +66,9 @@ pub mod config;
 pub mod contactblock;
 pub mod decide;
 pub mod decisions;
+// Which durable stores this build can open, and what it found when the config asks for one
+// it cannot (ledger #5146).
+pub mod durable;
 pub mod foaf;
 pub mod inquiry;
 pub mod inquiry_holding;

@@ -29,6 +29,10 @@
 //! `HOME`, `XDG_CONFIG_HOME` and `set_file_root` before the first kernel is built.
 //! Without it this would open the developer's own `~/.ikigai/browse-store` and fail for a
 //! reason that has nothing to do with the code.
+//!
+//! Opens a RocksDB browse store, so it is built only with the `rocksdb` feature (ledger
+//! #5146); CI's all-features job runs it.
+#![cfg(feature = "rocksdb")]
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

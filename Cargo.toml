@@ -1265,7 +1265,14 @@ members = ["crates/*"]
 # link (PR 776, ledger #4545: decision-claims.json and the passkey-required marker are new persisted
 # state; an enrolled host gets the marker on first read); ikigai-runbook 0.6.1's iriref.org demo URLs.
 # A deploy change: rebuild --locked.
-version = "0.7.0"
+# 0.8.0: RocksDB is opt-in (ledger #5133, #5146). `ikigai-embedded` and `ikigai-cli` have a
+# `rocksdb` feature, off by default, which `store` implies; a default build compiles no C++.
+# Minor in lockstep: a default capability (the browse archive) is removed. A host with
+# `browse.root` configured refuses to start on a default build, exit 2, naming the reinstall
+# command (`--features rocksdb`, plus the features it had); `store = true` without `store` now
+# says so on stderr instead of nothing. A deploy change for a browse host: reinstall with
+# `rocksdb`.
+version = "0.8.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
@@ -2093,11 +2100,10 @@ ikigai-meeting = "0.10.0" # Core 0.5 cascade; previously: 0.9.0 = core 0.4.0 cas
 # required-features check — would report its absence. Without it `DurableStore::open` does
 # not exist and this host would compile against a store that forgets.
 #
-# ⚠ And the RocksDB it enables is ALREADY in this workspace's graph unconditionally:
-# `ikigai-embedded` turns on `oxigraph/rocksdb` for the browse/sparql shared store, so
-# `oxrocksdb-sys` compiles on every default build here whatever this line says. Cargo
-# feature unification is global, so the two cannot disagree. (Measured 2026-09-13:
-# `oxrocksdb-sys` is in this repo's Cargo.lock on main, before this dependency existed.)
+# ⚠ Since 0.8.0 (ledger #5146) RocksDB is OFF in a default build: `ikigai-embedded` turns
+# on `oxigraph/rocksdb` only under its `rocksdb` feature, which `store` implies, and only
+# `store` reaches this dependency. `oxrocksdb-sys` stays in Cargo.lock as an optional
+# dependency; CI's `cargo tree -i oxrocksdb-sys` check holds it out of the default graph.
 #
 # 0.2.0 is the floor AND the first version that exists to depend on: 0.1.70 was the
 # in-memory placeholder a lockstep sweep published by accident and Brian yanked.
@@ -2297,8 +2303,8 @@ ikigai-bayes = "0.6.0" # Core 0.5 cascade; previously: 0.5.0 = core 0.4.0 cascad
 # - ikigai-engine: `plan-reader` is the `execute <spec>` half of the plan face. It is off by
 #   default so the engine still compiles to wasm32, and both hosts here (ikigai-cli and
 #   ikigai-embedded) are native and want it.
-ikigai-resolve = "0.8.0" # 0.8.0 = core 0.5.7 cascade (ledger #4661, wave 3): the published ikigai-resolve on ikigai-core 0.5, never an in-workspace copy. `"0.8.0"` is `<0.9.0`. Beneath it: 0.7.1 = core 0.4.0 cascade (ledger #4088): on ikigai-core 0.4.2, and a mount answers Meta with its transport error (ikigai-engine PR 62). 0.6.0 has the same public API, but `"0.6.0"` is `<0.7.0` and would keep a second ikigai-resolve beside the 0.7.1 that engine 0.7.1 takes; 0.7.0 was never published. `"0.7.1"` is `<0.8.0`. Previously: 0.5.0 = store 0.5.0 lockstep with engine/intray; refuses relative or empty config homes; ^0.5.0 stays below 0.6.0. Previously: 0.4.0 = additive Engine::with_scope release (ledger #3081), with resolve and intray released in lockstep; ^0.3.0 excludes every 0.4 release. Previously: 0.3.0 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.3.0"` is `<0.4.0`. Beneath it: 0.2.12 = lockstep with the engine floor below, released with it. Beneath it: 0.2.11 = lockstep with the engine floor below, released with it. Beneath it: 0.2.8 = lockstep with the engine floor below, released with it. Beneath it: 0.2.6 = lockstep with the engine floor below, which asks for `^0.2.6`. Beneath it: 0.2.5 = lockstep with the engine floor below. Beneath it: 0.2.3 = released in lockstep with the engine floor below. 0.2.1 = core 0.2.0 sweep (ledger #2356): the newest release, on ikigai-core 0.2.x. `"0.2.1"` is `<0.3.0`. Beneath it: 0.1.70.
-ikigai-intray = "0.8.0" # Core 0.5 cascade; previously: 0.7.1 = core 0.4.0 cascade (ledger #4088): on ikigai-core 0.4.2, in lockstep with engine/resolve 0.7.1. `"0.7.1"` is `<0.8.0`. Beneath it: 0.5.0 = store 0.5.0 lockstep with engine/resolve; refuses relative or empty config homes; ^0.5.0 stays below 0.6.0. Previously: 0.4.0 = additive Engine::with_scope release (ledger #3081), with resolve and intray released in lockstep; ^0.3.0 excludes every 0.4 release. Previously: 0.3.0 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.3.0"` is `<0.4.0`. Beneath it: 0.2.12 = the intray race fixes (ledger #2786, #2812, #2813): a dead letter per failed pass, a retry that keeps a newer note, a stalled take that never delivers twice; a BEHAVIOR floor for the binary. Beneath it: 0.2.1 = core 0.2.0 sweep (ledger #2356): the newest release, on ikigai-core 0.2.x. `"0.2.1"` is `<0.3.0`. Beneath it: 0.1.70.
+ikigai-resolve = "0.8.1" # 0.8.1 = lockstep with the engine background-evaluation API. Previously: 0.8.0 = core 0.5.7 cascade (ledger #4661, wave 3): the published ikigai-resolve on ikigai-core 0.5, never an in-workspace copy. `"0.8.0"` is `<0.9.0`. Beneath it: 0.7.1 = core 0.4.0 cascade (ledger #4088): on ikigai-core 0.4.2, and a mount answers Meta with its transport error (ikigai-engine PR 62). 0.6.0 has the same public API, but `"0.6.0"` is `<0.7.0` and would keep a second ikigai-resolve beside the 0.7.1 that engine 0.7.1 takes; 0.7.0 was never published. `"0.7.1"` is `<0.8.0`. Previously: 0.5.0 = store 0.5.0 lockstep with engine/intray; refuses relative or empty config homes; ^0.5.0 stays below 0.6.0. Previously: 0.4.0 = additive Engine::with_scope release (ledger #3081), with resolve and intray released in lockstep; ^0.3.0 excludes every 0.4 release. Previously: 0.3.0 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.3.0"` is `<0.4.0`. Beneath it: 0.2.12 = lockstep with the engine floor below, released with it. Beneath it: 0.2.11 = lockstep with the engine floor below, released with it. Beneath it: 0.2.8 = lockstep with the engine floor below, released with it. Beneath it: 0.2.6 = lockstep with the engine floor below, which asks for `^0.2.6`. Beneath it: 0.2.5 = lockstep with the engine floor below. Beneath it: 0.2.3 = released in lockstep with the engine floor below. 0.2.1 = core 0.2.0 sweep (ledger #2356): the newest release, on ikigai-core 0.2.x. `"0.2.1"` is `<0.3.0`. Beneath it: 0.1.70.
+ikigai-intray = "0.8.1" # 0.8.1 = lockstep with the engine background-evaluation API. Previously: Core 0.5 cascade; previously: 0.7.1 = core 0.4.0 cascade (ledger #4088): on ikigai-core 0.4.2, in lockstep with engine/resolve 0.7.1. `"0.7.1"` is `<0.8.0`. Beneath it: 0.5.0 = store 0.5.0 lockstep with engine/resolve; refuses relative or empty config homes; ^0.5.0 stays below 0.6.0. Previously: 0.4.0 = additive Engine::with_scope release (ledger #3081), with resolve and intray released in lockstep; ^0.3.0 excludes every 0.4 release. Previously: 0.3.0 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.3.0"` is `<0.4.0`. Beneath it: 0.2.12 = the intray race fixes (ledger #2786, #2812, #2813): a dead letter per failed pass, a retry that keeps a newer note, a stalled take that never delivers twice; a BEHAVIOR floor for the binary. Beneath it: 0.2.1 = core 0.2.0 sweep (ledger #2356): the newest release, on ikigai-core 0.2.x. `"0.2.1"` is `<0.3.0`. Beneath it: 0.1.70.
 # 0.2.12 = the fixed vocabulary shapes for a fork's join bindings (engine PR 24), which `bind urn:river:all`
 # (ledger #2659, #2824) needs, a BEHAVIOR floor; also captures inside fixed references (engine PR 26). Beneath it,
 # 0.2.11 = the mapped fork, the fork as a branch and a fork that binds a name (ledger #2654), and an
@@ -2314,7 +2320,7 @@ ikigai-intray = "0.8.0" # Core 0.5 cascade; previously: 0.7.1 = core 0.4.0 casca
 # arguments, instead of being sent as positional text (ledger #2502); a BEHAVIOR floor, so the binary
 # this book-taught front door ships cannot regress to the silent fallback. 0.2.1 = core 0.2.0 sweep
 # (ledger #2356); 0.1.70.
-ikigai-engine = { version = "0.8.0", features = ["plan-reader"] } # Core 0.5 cascade; previously: 0.7.1 = core 0.4.0 cascade (ledger #4088): on ikigai-core 0.4.2, and a mount answers Meta with its transport error (ikigai-engine PR 62); in lockstep with resolve/intray 0.7.1. `"0.7.1"` is `<0.8.0`. Beneath it: 0.5.0 = store 0.5.0 lockstep with resolve/intray; refuses relative or empty config homes; ^0.5.0 stays below 0.6.0. Previously: 0.4.0 = additive Engine::with_scope release (ledger #3081), with resolve and intray released in lockstep; ^0.3.0 excludes every 0.4 release. Previously: 0.3.0 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.3.0"` is `<0.4.0`. Beneath it: 0.2.12.
+ikigai-engine = { version = "0.8.1", features = ["plan-reader"] } # 0.8.1 = background evaluation bypasses the Lisp buffer (ledger #5169). Previously: Core 0.5 cascade; previously: 0.7.1 = core 0.4.0 cascade (ledger #4088): on ikigai-core 0.4.2, and a mount answers Meta with its transport error (ikigai-engine PR 62); in lockstep with resolve/intray 0.7.1. `"0.7.1"` is `<0.8.0`. Beneath it: 0.5.0 = store 0.5.0 lockstep with resolve/intray; refuses relative or empty config homes; ^0.5.0 stays below 0.6.0. Previously: 0.4.0 = additive Engine::with_scope release (ledger #3081), with resolve and intray released in lockstep; ^0.3.0 excludes every 0.4 release. Previously: 0.3.0 = core 0.3.0 cascade (ledger #2975): the newest release, on ikigai-core 0.3.x. `"0.3.0"` is `<0.4.0`. Beneath it: 0.2.12.
 # ── Intra-workspace siblings: LOCKSTEP pins, not floors ───────────────────────
 # The fifteen members that take `version.workspace = true` are released TOGETHER, at one
 # version, always. So every sibling pin below states the CURRENT workspace version rather
@@ -2348,14 +2354,14 @@ ikigai-engine = { version = "0.8.0", features = ["plan-reader"] } # Core 0.5 cas
 # that reconciles personal/org/rdf THROUGH the kernel. Published since 0.1.14 (#296):
 # ikigai-embedded depends on it, and a path-only dependency makes every crate above it
 # in this workspace unpublishable, the `ikigai` binary included.
-ikigai-view = { path = "crates/ikigai-view", version = "0.7.0" }
+ikigai-view = { path = "crates/ikigai-view", version = "0.8.0" }
 # Timezone conversion (urn:tz:convert, IANA/DST-correct) + a zoned clock (urn:tz:now).
 # Published since 0.1.14 (#296); keeps the tzdata dependency out of the lean modules.
-ikigai-tz = { path = "crates/ikigai-tz", version = "0.7.0" }
+ikigai-tz = { path = "crates/ikigai-tz", version = "0.8.0" }
 # Outbound email (urn:email:send): a cap-gated Sink submitting over SMTP to a local MTA
 # that relays onward. Published since 0.1.14 (#296); the contact service and the
 # scheduling confirm-link both need it.
-ikigai-email = { path = "crates/ikigai-email", version = "0.7.0" }
+ikigai-email = { path = "crates/ikigai-email", version = "0.8.0" }
 # Public form intake (urn:*:submit): parse an untrusted urlencoded/JSON body, validate
 # declared fields, drop an escaped s-expr tuple into a space. Contact + booking share it.
 # API history — 0.1.17 = `IntakeField::max_len` and `IntakeField::legacy` (#300, the bounded
@@ -2367,9 +2373,9 @@ ikigai-email = { path = "crates/ikigai-email", version = "0.7.0" }
 # the caret resolves against the registry — `^0.1.14` picked the live 0.1.16, which
 # predates both methods, and ikigai-embedded failed to verify with four E0599s. Nothing
 # else catches this: the gates pass, CI passes, and the break waits for release day.
-ikigai-intake = { path = "crates/ikigai-intake", version = "0.7.0" }
+ikigai-intake = { path = "crates/ikigai-intake", version = "0.8.0" }
 # WebAuthn (ES256) assertion verifier: the second factor gating the edge decision links.
-ikigai-passkey = { path = "crates/ikigai-passkey", version = "0.7.0" }
+ikigai-passkey = { path = "crates/ikigai-passkey", version = "0.8.0" }
 # Sibling workspace crates pinned to the current release: a published crate requires
 # its siblings at this version too, so ANY subset of the workspace can publish in
 # dependency order (wire → ipc → … → cli) and a crate never builds against an
@@ -2377,14 +2383,14 @@ ikigai-passkey = { path = "crates/ikigai-passkey", version = "0.7.0" }
 # — `crates/ikigai-cli/tests/lockstep_pins.rs` enforces it here — and says nothing
 # about the REGISTRY, which only matches the tree after a full wave. The two parted for
 # weeks without anything saying so (ledger #494); `registry-drift` is what says so now.
-ikigai-wire = { path = "crates/ikigai-wire", version = "0.7.0" } # v6 hello + ErrorTyped/WireError
+ikigai-wire = { path = "crates/ikigai-wire", version = "0.8.0" } # v6 hello + ErrorTyped/WireError
 # API history — 0.1.16 = `Spawner::width()`: the scheduler answers how many tasks make progress AT ONCE
 # (1 for `single`), which is what the engine's fan-out routing sizes itself by. Core
 # defaults that method to `None` = unknown, and a caller reading unknown as "wide" is the
 # ~1.8x-slower case — so below this floor the routing is silently inert, not merely older.
 # API history — 0.1.15 = SchedulerSpec: a spec parsed WITHOUT building, so `--scheduler pool:xyz` is
 # rejected while argv is read instead of by spawning a threadpool to find out.
-ikigai-scheduler = { path = "crates/ikigai-scheduler", version = "0.7.0" }
+ikigai-scheduler = { path = "crates/ikigai-scheduler", version = "0.8.0" }
 # ⚠⚠ EXEMPT from the lockstep above — deliberately, and this pin must NOT be raised to the
 # workspace version. ikigai-time is the sixteenth member and the only one that does not take
 # `version.workspace = true`: it declares its own `version` in its own manifest and is
@@ -2422,7 +2428,7 @@ ikigai-scheduler = { path = "crates/ikigai-scheduler", version = "0.7.0" }
 ikigai-time = { path = "crates/ikigai-time", version = "0.10.0" }
 # Inbound HTTP transport (method↔verb, path↔iri, cap-per-request). A published
 # transport like ipc/quic/mcp; only the `web`-featured CLI pulls it (and Tokio).
-ikigai-web = { path = "crates/ikigai-web", version = "0.7.0" }
+ikigai-web = { path = "crates/ikigai-web", version = "0.8.0" }
 futures = "0.3"
 # Turtle parsing for the engine's plan face — reading a stored `ik:Process` graph back.
 # Default features only: no tokio, so `ikigai-engine` still compiles to wasm. oxttl pins
