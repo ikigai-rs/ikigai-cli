@@ -247,6 +247,14 @@ fn a_rocksdb_build_reopens_the_store_0_7_0_wrote() {
     assert!(before.keys().any(|n| n.ends_with(".sst")), "{before:?}");
     let after = reads_the_annotation(&dir);
     only_rocksdb_bookkeeping_changed(&before, &after);
+    // 0.7.0's data file must survive the open byte for byte: an open that rewrote the data,
+    // rather than only adding logs and a manifest, fails here.
+    assert!(before.contains_key("000010.sst"), "{before:?}");
+    assert_eq!(
+        after.get("000010.sst"),
+        before.get("000010.sst"),
+        "the open rewrote or removed 0.7.0's 000010.sst"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -61,6 +61,9 @@ HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/decoy" "$bin" --config-home "$scr
 rm -rf "$here/browse-store"
 cp -R "$scratch/browse-store" "$here/browse-store"
 # RocksDB's info log names the machine (its host name) and the scratch path. It is not read
-# on open (RocksDB starts a new one), so it is not committed.
+# on open (RocksDB starts a new one), so it is not committed. This does NOT make the fixture
+# anonymous: every .sst file's properties block still records the writing machine's host name
+# (`rocksdb.creating.host.identity`). A regenerated fixture carries the regenerating
+# machine's name; the hub accepts that.
 rm -f "$here/browse-store"/LOG "$here/browse-store"/LOG.old.*
 ls -l "$here/browse-store"
