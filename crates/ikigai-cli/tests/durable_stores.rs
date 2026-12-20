@@ -266,7 +266,6 @@ fn serve_http_routes_without_rocksdb_refuses_browse_root() {
     let text = stderr(&out);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(!text.contains("panicked at"), "{text}");
-    assert_eq!(text.lines().count(), 1, "one line: {text}");
     // `serve` prints its own posture lines first; the refusal is the one browse.store line.
     let lines: Vec<&str> = text
         .lines()
@@ -280,6 +279,7 @@ fn serve_http_routes_without_rocksdb_refuses_browse_root() {
         )),
         "{text}"
     );
+    assert!(!store.exists(), "the store directory was created");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
