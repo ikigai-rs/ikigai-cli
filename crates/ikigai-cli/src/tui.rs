@@ -2660,6 +2660,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // internal: this fixture routes no user requests
     fn clock_and_runbook_step_preserve_real_lisp_program() {
         use ikigai_core::Kernel;
         let engine = Session::new(Engine::new(Kernel::new(std::sync::Arc::new(
