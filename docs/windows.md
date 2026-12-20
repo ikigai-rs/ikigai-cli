@@ -48,8 +48,10 @@ Ordered by what blocks `ikigai --version`, then `ikigai -c` against a QUIC serve
 - size: trivial. It changes shipped code (a cfg and a message), so it rides the next cli release.
 
 **Native dependencies: not a blocker on the runner.** `ring` 0.17.14 and `oxrocksdb-sys`
-0.5.11 (RocksDB, through `oxigraph`'s `rocksdb` feature, which `ikigai-embedded` turns on
-unconditionally) both compiled. `oxrocksdb-sys` runs `bindgen`, so it needs **libclang**, which
+0.5.11 (RocksDB, through `oxigraph`'s `rocksdb` feature) both compiled. Since 0.8.0
+`oxrocksdb-sys` is in the build only with the `rocksdb` feature (or `store`, which implies it):
+`ikigai-embedded` no longer turns it on unconditionally, and the probe's `quic,web` build does
+not have it. `oxrocksdb-sys` runs `bindgen`, so a `rocksdb` build needs **libclang**, which
 the runner image ships; a person building on their own machine needs the Visual Studio C++ build
 tools AND an LLVM install (`LIBCLANG_PATH` if it is not found). `aws-lc-sys` is in this build's graph
 since ledger #2014 (`ikigai-quic` moved to rustls's aws-lc-rs provider for the post-quantum

@@ -35,6 +35,12 @@ Two switches, both deliberate.
 cargo install --locked --features store --path crates/ikigai-cli
 ```
 
+`store` brings RocksDB with it (it implies the `rocksdb` feature), and with RocksDB its C++
+toolchain: a C++ compiler and libclang, besides the C compiler every build needs. A build
+without `store` that finds `store = true` for its instance prints one line on stderr naming the
+dataset it did not open and the command to reinstall with, then carries on (since 0.8.0; before,
+it said nothing).
+
 **2. Name the process that holds the dataset**, in `~/.config/ikigai/config.toml`:
 
 ```toml

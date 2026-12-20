@@ -25,6 +25,48 @@ jobs:
       # that build (the stub binary, alone or with `quic`, `web` or `ipc`) went 43 errors deep
       # with every check green: `features: "*"` only ever ADDS to the defaults.
       no-default-features: true
+  # A default build has no C++ in it (ledger #5133, #5146). RocksDB is the opt-in `rocksdb`
+  # feature (`store` implies it), and nothing else may turn `oxigraph/rocksdb` back on: the
+  # shared caller's jobs never build `ikigai-cli`'s own default alone (`cargo test --workspace`
+  # unifies features across members, and `features: "*"` adds them all). Two steps:
+  # - `cargo tree -i oxrocksdb-sys` prints nothing for the default and for `quic,web`, so a
+  #   dependency that later turns RocksDB on (`ikigai-browse/migrate`, say) fails the PR that
+  #   adds it. cargo answers a package that is not in the graph with exit 101 and "did not
+  #   match any packages"; any other failure is a failure, never "absent".
+  # - `cargo build -p ikigai-cli --locked`, alone, with the default features.
+  default-build:
+    name: default build, no RocksDB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: default-build
+      - name: cargo tree -i oxrocksdb-sys is empty (default, quic,web)
+        shell: bash
+        run: |
+          fail=0
+          for features in "" "quic,web"; do
+            label="${features:-default}"
+            rc=0
+            out="$(cargo tree --locked -p ikigai-cli ${features:+--features "$features"} -e normal,build -i oxrocksdb-sys 2>err.txt)" || rc=$?
+            if [ "$rc" -eq 0 ] && [ -z "$out" ]; then
+              echo "$label: empty"
+            elif [ "$rc" -ne 0 ] && grep -q 'did not match any packages' err.txt; then
+              echo "$label: empty ($(cat err.txt))"
+            else
+              echo "::error title=RocksDB in the default graph::ikigai-cli ($label) reaches oxrocksdb-sys:"
+              printf '%s\n' "$out"
+              cat err.txt
+              fail=1
+            fi
+          done
+          exit "$fail"
+      - name: cargo build -p ikigai-cli --locked (default features, alone)
+        run: cargo build -p ikigai-cli --locked
   # The native Windows PROBE (ledger #1162): what breaks when the whole workspace is built and
   # tested on Windows, and what the built binary does there. It REPORTS and does not gate:
   # every probe step carries `continue-on-error: true`, so a red step leaves the job (and the

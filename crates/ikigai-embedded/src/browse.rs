@@ -64,8 +64,11 @@
 //!
 //! Persistence itself is switched on HERE: `ikigai-browse` and `ikigai-sparql`
 //! both keep `oxigraph` at `default-features = false` (wasm-clean, no storage
-//! engine), and this crate's `oxigraph`/`rocksdb` dependency feature-unifies
-//! `Store::open` onto the one shared `Store` type they all use.
+//! engine), and this crate's `rocksdb` feature turns on `oxigraph/rocksdb`, which
+//! feature-unifies `Store::open` onto the one shared `Store` type they all use.
+//! Since 0.8.0 that feature is OFF by default (ledger #5146): a build without it
+//! refuses a configured `browse.root` at startup ([`crate::durable`]), and never
+//! opens an in-memory archive in its place.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,18 +109,8 @@ pub(crate) fn setup() -> Option<Browse> {
         return None;
     }
 
-    let store_path = scoped("browse.store")
-        .map(|p| expand_home("browse.store", &p))
-        .unwrap_or_else(|| {
-            let home = crate::config::user_home().unwrap_or_else(|| {
-                panic!(
-                    "ikigai: HOME is not an absolute path, so browse.store has no default — \
-                     set browse.store in the config home"
-                )
-            });
-            home.join(".ikigai").join("browse-store")
-        });
-    let store = Arc::new(Store::open(&store_path).unwrap_or_else(|e| {
+    let store_path = store_path();
+    let store = Arc::new(open_store(&store_path).unwrap_or_else(|e| {
         panic!(
             "ikigai: browse.store `{}` cannot open: {e} — refusing to run with an \
              in-memory archive (explanations and annotations would be silently lost). \
@@ -164,6 +157,55 @@ pub(crate) fn setup() -> Option<Browse> {
         space: browse_space(roots, explain),
         store,
     })
+}
+
+/// The `browse.store` directory a `browse.root` that applies to THIS instance would open,
+/// or `None` when no root line applies (no browse family, nothing to open). Reads the root
+/// LINES only: whether each root is a directory is checked where the family is built, after
+/// [`crate::durable::arm_browse_store`] has decided this build can open the store at all.
+pub(crate) fn configured_store() -> Option<PathBuf> {
+    let lines = root_lines(
+        config::all(&format!("{}.browse.root", crate::instance_name())),
+        config::all("browse.root"),
+        &config::scoping_instances("browse.root"),
+    );
+    (!lines.is_empty()).then(store_path)
+}
+
+/// `browse.store` (scoped first), else `~/.ikigai/browse-store`.
+fn store_path() -> PathBuf {
+    scoped("browse.store")
+        .map(|p| expand_home("browse.store", &p))
+        .unwrap_or_else(|| {
+            let home = crate::config::user_home().unwrap_or_else(|| {
+                panic!(
+                    "ikigai: HOME is not an absolute path, so browse.store has no default — \
+                     set browse.store in the config home"
+                )
+            });
+            home.join(".ikigai").join("browse-store")
+        })
+}
+
+/// Open the persistent store at `path`, creating it and its missing parents first (RocksDB
+/// makes only the last component; ledger #5146).
+#[cfg(feature = "rocksdb")]
+fn open_store(path: &std::path::Path) -> Result<Store, String> {
+    crate::durable::create_store_dir(path)?;
+    Store::open(path).map_err(|e| e.to_string())
+}
+
+/// A build without RocksDB has no persistent store to open, and never falls back to memory.
+/// A host refuses before it gets here ([`crate::durable::arm_browse_store`]); this is the
+/// backstop for one that did not ask.
+#[cfg(not(feature = "rocksdb"))]
+fn open_store(_path: &std::path::Path) -> Result<Store, String> {
+    Err(
+        "this build has no RocksDB (the `rocksdb` feature of ikigai-embedded, and of \
+         ikigai-cli), so it cannot open a browse archive; nothing in the directory was \
+         opened or changed"
+            .to_string(),
+    )
 }
 
 /// The browse mount over `roots`. Its `urn:browse:style` reads `a11y.toml` layers from a
