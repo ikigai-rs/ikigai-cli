@@ -26,6 +26,15 @@ impl Session {
     }
 
     pub fn eval(&self, line: &str) -> Action {
+        self.eval_with(line, |engine, line| engine.eval(line))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn eval_background(&self, line: &str) -> Action {
+        self.eval_with(line, |engine, line| engine.eval_background(line))
+    }
+
+    fn eval_with(&self, line: &str, evaluate: impl FnOnce(&Engine, &str) -> Action) -> Action {
         let line = line.trim();
         let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let rest = rest.trim();
@@ -42,7 +51,7 @@ impl Session {
                 _ => Self::refusal(line),
             };
         }
-        let action = self.engine.eval(line);
+        let action = evaluate(&self.engine, line);
         if cap {
             match &action {
                 Action::Output(entry) if entry.result.is_err() => self.refusing.set(true),

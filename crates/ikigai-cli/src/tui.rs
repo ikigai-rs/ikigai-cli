@@ -304,7 +304,7 @@ fn event_loop(
             state.clock = clock_text(engine);
             if state.tab == TAB_CONTROL {
                 if let Action::Output(out) =
-                    engine.eval("source urn:iki:fn:compose src=urn:data:control")
+                    engine.eval_background("source urn:iki:fn:compose src=urn:data:control")
                 {
                     state.control = out.result.unwrap_or_else(|e| format!("error: {e}"));
                 }
@@ -418,7 +418,7 @@ fn load_demos(state: &mut State, engine: &Session) {
             continue;
         };
         let Action::Output(out) =
-            engine.eval(&format!("source urn:runbook:{id} as=application/json"))
+            engine.eval_background(&format!("source urn:runbook:{id} as=application/json"))
         else {
             continue;
         };
@@ -447,7 +447,7 @@ fn load_demos(state: &mut State, engine: &Session) {
     // The Docs tab: the kernel's own catalog rendered as text "cards" — every bound
     // endpoint, transrepted to RDF/XML and styled by the same XSLT the browser demo uses
     // for HTML cards (here with `method="text"`). Turtle all the way down, in the terminal.
-    state.docs = match engine.eval(
+    state.docs = match engine.eval_background(
         "source urn:kernel:catalog | urn:rdf:transrept as=application/rdf+xml \
          | urn:xslt:transform stylesheet=urn:style:catalog as=text/plain",
     ) {
@@ -457,7 +457,7 @@ fn load_demos(state: &mut State, engine: &Session) {
     // The Control tab: the kernel control plane (scheduler + cache) as one composed
     // resource — `urn:data:control` is a compose shape whose two `$a{}` markers are the
     // sub-requests. The same resource the browser demo's Control page composes.
-    state.control = match engine.eval("source urn:iki:fn:compose src=urn:data:control") {
+    state.control = match engine.eval_background("source urn:iki:fn:compose src=urn:data:control") {
         Action::Output(out) => out.result.unwrap_or_else(|e| format!("error: {e}")),
         _ => String::new(),
     };
@@ -1290,7 +1290,7 @@ fn recall(state: &mut State, dir: i32) {
 /// error. Sourced through the engine so the tab-bar clock is a real resolved resource
 /// (cached within the minute), not a direct clock read.
 fn clock_text(engine: &Session) -> String {
-    match engine.eval("source urn:time:now") {
+    match engine.eval_background("source urn:time:now") {
         Action::Output(out) => out.result.unwrap_or_default().trim().to_string(),
         _ => String::new(),
     }
@@ -2641,6 +2641,54 @@ mod tests {
         });
         let space = EndpointSpace::new().bind(Exact::new("urn:lisp:eval"), eval);
         Session::new(Engine::new(Kernel::new(std::sync::Arc::new(space))))
+    }
+
+    #[test]
+    fn clock_tick_does_not_enter_open_lisp_buffer() {
+        let engine = echo_lisp_engine();
+        engine.eval(":lisp");
+        engine.eval("(define (twice n) (+ n n))");
+        clock_text(&engine);
+        engine.eval("(twice 3)");
+        let Action::Output(out) = engine.eval("") else {
+            panic!("expected Lisp result")
+        };
+        assert_eq!(
+            out.result.unwrap(),
+            "ok: (define (twice n) (+ n n))\n(twice 3)"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test kernel routes only fixed fixture commands.
+    fn clock_tick_preserves_a_real_lisp_program() {
+        use ikigai_core::Kernel;
+        let engine = Session::new(Engine::new(Kernel::new(std::sync::Arc::new(
+            ikigai_lisp::space(),
+        ))));
+        engine.eval(":lisp");
+        engine.eval("(define (twice n) (+ n n))");
+        clock_text(&engine);
+        engine.eval("(twice 3)");
+        let Action::Output(out) = engine.eval("") else {
+            panic!("expected Lisp result");
+        };
+        assert_eq!(out.result.unwrap(), "6");
+    }
+
+    #[test]
+    fn background_reads_obey_cap_refusal_and_recovery() {
+        let engine = echo_lisp_engine();
+        let Action::Output(out) = engine.eval("cap invalid-profile") else {
+            panic!("expected cap refusal");
+        };
+        assert!(out.result.is_err());
+        let Action::Output(out) = engine.eval_background("source urn:time:now") else {
+            panic!("expected session refusal");
+        };
+        assert!(out.result.unwrap_err().contains("session is refusing"));
+        engine.eval_background("cap reset");
+        assert!(!engine.is_refusing());
     }
 
     #[test]

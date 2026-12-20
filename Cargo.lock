@@ -1380,7 +1380,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.5",
 ]
 
 [[package]]
@@ -3154,6 +3154,7 @@ dependencies = [
  "ikigai-intake",
  "ikigai-ipc",
  "ikigai-layers",
+ "ikigai-lisp",
  "ikigai-mcp",
  "ikigai-quic",
  "ikigai-resolve",
@@ -3355,9 +3356,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-engine"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0887fd625262fb4698c2dd89aaf37dbbac860888dec2d8fabac0fa11e97fccc9"
+checksum = "96aa05c8bf410578c4d6ba82b6774d85fd89f796dec1d579f7b672e5b7f17eaa"
 dependencies = [
  "chrono",
  "futures",
@@ -3451,9 +3452,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-intray"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ff399b2e4993c0e47e1b158e6e87ae45e958942d853da864a37fe55e19d2a15"
+checksum = "396594482955d37fb4acf7f54ca0b2b49170c2d741dd419d70952d7f91b2ec77"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3743,9 +3744,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-resolve"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e81adde3ac5e7538bdd6943c83a146864f70887d1a2c8f18505721a3c16189fe"
+checksum = "c21a29f3ea53d99adbe96c7dc3c18992e2d36ad49d315af75e3c598493ab17b1"
 dependencies = [
  "async-trait",
  "futures",
