@@ -2385,7 +2385,11 @@ async fn check_write_precondition(
     // Negotiate as GET would. The write's own action may offer different faces.
     let faces = Faces::declared(described, Verb::Source);
     let Some(read) = faces.request(Verb::Source, iri, explicit, req) else {
-        return Some(not_acceptable(&faces, explicit, req));
+        return if req.header("if-match").is_some() {
+            failed("No readable view matches the request, so its If-Match condition cannot be checked.")
+        } else {
+            None
+        };
     };
     // Current state: `Some(validator)` if it exists and is readable, `None` if absent. The
     // validator is the one a read of it hands out (`None` for a streamed body that has none),
@@ -5665,13 +5669,20 @@ mod tests {
     }
 
     #[allow(clippy::disallowed_methods)] // Internal socket fixtures with fixed bindings.
-    async fn conditional_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    async fn conditional_server() -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let value = std::sync::Mutex::new("v1".to_owned());
+        let view_calls = Arc::new(AtomicUsize::new(0));
+        let view_count = view_calls.clone();
         let views = FnEndpoint::new("views", move |inv: &Invocation<'_>| {
             let mut value = value.lock().unwrap();
             let face = inv.inline_str("as").unwrap_or("text/plain");
             if inv.request.verb == Verb::Sink {
+                view_count.fetch_add(1, Ordering::SeqCst);
                 *value = inv.inline_str("content").unwrap().to_owned();
                 return Ok(Representation::new(
                     ReprType::new("text/plain"),
@@ -5719,7 +5730,7 @@ mod tests {
             listener,
             EdgeConfig::default(),
         ));
-        (addr, calls)
+        (addr, calls, view_calls)
     }
 
     #[tokio::test]
@@ -5728,7 +5739,7 @@ mod tests {
             ("?as=application/json", "Accept: text/plain\r\n"),
             ("", "Accept: application/json\r\n"),
         ] {
-            let (addr, _) = conditional_server().await;
+            let (addr, _, _) = conditional_server().await;
             let json = get(addr, "/test/views", Some("application/json")).await;
             assert!(json.ends_with(r#""v1""#), "{json}");
             let tag = etag_of_response(&json);
@@ -5755,7 +5766,7 @@ mod tests {
 
     #[tokio::test]
     async fn conditional_write_if_none_match_checks_the_json_view() {
-        let (addr, _) = conditional_server().await;
+        let (addr, _, _) = conditional_server().await;
         let tag = etag_of_response(&get(addr, "/test/views?as=application/json", None).await);
         let out = roundtrip(addr, &format!(
             "PUT /test/views HTTP/1.1\r\nHost: x\r\nAccept: application/*\r\nIf-None-Match: W/{tag}\r\nContent-Length: 2\r\n\r\nv2"
@@ -5765,9 +5776,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conditional_write_with_no_matching_readable_view() {
+        use std::sync::atomic::Ordering;
+        let (addr, _, calls) = conditional_server().await;
+        let request = |header: &str| {
+            format!(
+            "PUT /test/views?as=application/xml HTTP/1.1\r\nHost: x\r\n{header}\r\nContent-Length: 2\r\n\r\nv2"
+        )
+        };
+        let out = roundtrip(addr, &request("If-Match: *")).await;
+        assert!(out.starts_with("HTTP/1.1 412 Precondition Failed"), "{out}");
+        assert!(out.ends_with("No readable view matches the request, so its If-Match condition cannot be checked."), "{out}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let out = roundtrip(addr, &request("If-None-Match: *")).await;
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn conditional_write_to_a_sink_only_endpoint() {
         use std::sync::atomic::Ordering;
-        let (addr, calls) = conditional_server().await;
+        let (addr, calls, _) = conditional_server().await;
         let message = "This resource cannot be read, so its If-Match condition cannot be checked.";
         for accept in ["text/plain", "text/html"] {
             let out = roundtrip(addr, &format!(

@@ -7,6 +7,8 @@
 ETag works when you select JSON again on the write. On a write-only resource,
 `If-Match` now returns `412` instead of `500` and explains why the check cannot
 run. `If-None-Match: *` lets the write proceed because there is no readable view.
+When no readable view matches the request, `If-Match` returns `412` and
+`If-None-Match` lets the write proceed.
 
 **0.8.0: a default build has no C++ in it; RocksDB is opt-in** (ledger #5133, #5146). RocksDB is
 now the `rocksdb` feature of `ikigai-cli` and `ikigai-embedded`, off by default, and `store`
