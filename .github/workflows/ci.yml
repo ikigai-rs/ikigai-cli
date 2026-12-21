@@ -170,3 +170,21 @@ jobs:
           report "cargo test --workspace" "${{ steps.test.outcome }}"
           report "the local smoke (--version, -c, no HOME)" "${{ steps.local.outcome }}"
           report "the QUIC smoke (door and -c client)" "${{ steps.quic.outcome }}"
+  # The binstall template names the release archive (ledger #5157). `cargo binstall ikigai-cli`
+  # downloads what `[package.metadata.binstall]` in crates/ikigai-cli/Cargo.toml renders, and
+  # ikigai-rs/.github's release-binaries.yml, called from release.yml, makes the archive. The
+  # release workflow runs only on a tag, so nothing else would notice the two drifting apart. The
+  # script reads release-binaries.yml at the ref release.yml calls it at, renders the template
+  # for each target in release.yml and a few sample tags, and fails on any difference in name,
+  # layout (the binary at the archive's root) or format (a gzip tar). It runs no cargo.
+  binstall-template:
+    name: binstall template
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: the binstall template matches the release archive names
+        run: python3 .github/scripts/binstall-matches-release.py --fetch

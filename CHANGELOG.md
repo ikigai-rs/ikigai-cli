@@ -32,6 +32,17 @@ clock, Control tab, runbook and docs loads, and runbook steps no longer enter an
 `:lisp` buffer, so a multi-line program evaluates as typed. The build requires
 ikigai-engine, ikigai-resolve, and ikigai-intray 0.8.1.
 
+**Linux release binaries, and `cargo binstall`** (ledger #5157). An `ikigai-cli-v*` release now
+carries `ikigai` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` as well as
+`aarch64-apple-darwin`, built with `--features quic,rocksdb`. The Linux builds run in the
+manylinux_2_28 image, so they need glibc 2.28 or newer (RHEL, Rocky and Alma 8 and 9, Amazon
+Linux 2023, Debian 10+, Ubuntu 20.04+, Fedora) and no compiler. They are not signed: check them
+with their `.sha256` and attestation, as for darwin. `cargo binstall ikigai-cli` downloads the
+release archive for those three targets instead of compiling. CI's `binstall template` job
+checks that the binstall template names the archive the release workflow publishes.
+
+**Upgrade:** nothing persisted changes, and existing darwin releases keep their assets.
+
 **The release binary is signed and notarized** (ledger #4983). From this release on, the `ikigai`
 binary attached to an `ikigai-cli-v*` release is signed with a Developer ID Application
 certificate under the hardened runtime, with a secure timestamp, and notarized by Apple, so a copy
