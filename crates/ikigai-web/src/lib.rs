@@ -1925,7 +1925,6 @@ async fn respond(
     // Build the request. Query params are inspectable inputs (filters/data) the
     // composition can read; a write verb carries the body as the piped `content`,
     // with the request Content-Type surfaced as `content-type`.
-    let mut request = Request::new(verb, iri.clone());
     // CONTENT NEGOTIATION, against the faces the resource DECLARES for this verb. A face
     // asked for explicitly (`?as=`) beats `Accept`; nothing acceptable is a 406, never a 400
     // — a client naming the format it can read has not supplied an invalid argument.
@@ -1936,17 +1935,9 @@ async fn respond(
         .find(|(k, _)| k == "as")
         .map(|(_, v)| v.as_str())
         .filter(|v| !v.trim().is_empty());
-    let negotiated = match explicit {
-        Some(asked) => faces.explicit(asked),
-        None => faces.negotiate(req.header("accept")),
+    let Some(mut request) = faces.request(verb, &iri, explicit, req) else {
+        return not_acceptable(&faces, explicit, req);
     };
-    match negotiated {
-        Negotiated::Default => {}
-        Negotiated::Face(face) => {
-            request = request.with_arg("as", ArgRef::Inline(face.into_bytes()));
-        }
-        Negotiated::NotAcceptable => return not_acceptable(&faces, explicit, req),
-    }
     for (k, v) in forwarded {
         request = request.with_arg(k, ArgRef::Inline(v.into_bytes()));
     }
@@ -2017,7 +2008,17 @@ async fn respond(
     // guard for Sink and a conditional guard for Delete. Failing → 412 (or 403 if the cap
     // can't even read to check). Reads carry no precondition here (304 is handled below).
     if verb.is_mutating() && has_precondition(req) {
-        if let Some(resp) = check_write_precondition(config, kernel, &iri, &cap, req).await {
+        if let Some(resp) = check_write_precondition(
+            config,
+            kernel,
+            &iri,
+            &cap,
+            req,
+            described.as_ref(),
+            explicit,
+        )
+        .await
+        {
             return resp;
         }
     }
@@ -2367,14 +2368,29 @@ async fn check_write_precondition(
     iri: &Iri,
     cap: &Capability,
     req: &HttpRequest,
+    described: Option<&ikigai_core::Description>,
+    explicit: Option<&str>,
 ) -> Option<Resp> {
+    let failed = |detail: &str| Some(Resp::text(412, "Precondition Failed", detail));
+    // No Source means no current representation. If-None-Match therefore passes,
+    // even for '*'. An empty verb list says nothing, just as at the 405 gate.
+    if described.is_some_and(|d| !d.verbs.is_empty() && !d.verbs.contains(&Verb::Source)) {
+        return if req.header("if-match").is_some() {
+            failed("This resource cannot be read, so its If-Match condition cannot be checked.")
+        } else {
+            None
+        };
+    }
+
+    // Negotiate as GET would. The write's own action may offer different faces.
+    let faces = Faces::declared(described, Verb::Source);
+    let Some(read) = faces.request(Verb::Source, iri, explicit, req) else {
+        return Some(not_acceptable(&faces, explicit, req));
+    };
     // Current state: `Some(validator)` if it exists and is readable, `None` if absent. The
     // validator is the one a read of it hands out (`None` for a streamed body that has none),
     // so it is read through the body path too and settled the way a read settles it.
-    let current = match kernel
-        .issue_body(Request::new(Verb::Source, iri.clone()), cap)
-        .await
-    {
+    let current = match kernel.issue_body(read, cap).await {
         Ok(repr) => match stream::settle(repr, true).await {
             Ok(stream::Settled::Whole(repr)) => Some(Some(etag_of(&served_content(repr)))),
             Ok(stream::Settled::Streamed(repr)) => Some(stream::validator_etag(&repr)),
@@ -2390,7 +2406,6 @@ async fn check_write_precondition(
         // resource whose store was briefly unavailable.
         Err(e) => return Some(error_resp(config, &e)),
     };
-    let failed = |detail: &str| Some(Resp::text(412, "Precondition Failed", detail));
 
     // If-Match: the resource must exist and (for a list) match. `*` = must exist.
     if let Some(im) = req.header("if-match") {
@@ -3545,6 +3560,28 @@ impl Faces {
             served,
             default,
             default_declared,
+        }
+    }
+
+    /// Build the request for the selected representation, or signal a 406.
+    fn request(
+        &self,
+        verb: Verb,
+        iri: &Iri,
+        explicit: Option<&str>,
+        req: &HttpRequest,
+    ) -> Option<Request> {
+        let negotiated = match explicit {
+            Some(asked) => self.explicit(asked),
+            None => self.negotiate(req.header("accept")),
+        };
+        let request = Request::new(verb, iri.clone());
+        match negotiated {
+            Negotiated::Default => Some(request),
+            Negotiated::Face(face) => {
+                Some(request.with_arg("as", ArgRef::Inline(face.into_bytes())))
+            }
+            Negotiated::NotAcceptable => None,
         }
     }
 
@@ -5625,6 +5662,140 @@ mod tests {
         let addr = start().await;
         let resp = roundtrip(addr, "GET /test/missing HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "got: {resp}");
+    }
+
+    #[allow(clippy::disallowed_methods)] // Internal socket fixtures with fixed bindings.
+    async fn conditional_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let value = std::sync::Mutex::new("v1".to_owned());
+        let views = FnEndpoint::new("views", move |inv: &Invocation<'_>| {
+            let mut value = value.lock().unwrap();
+            let face = inv.inline_str("as").unwrap_or("text/plain");
+            if inv.request.verb == Verb::Sink {
+                *value = inv.inline_str("content").unwrap().to_owned();
+                return Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    face.as_bytes().to_vec(),
+                ));
+            }
+            let body = if face == "application/json" {
+                format!(r#""{}""#, *value)
+            } else {
+                value.clone()
+            };
+            Ok(Representation::new(ReprType::new(face), body.into_bytes()))
+        })
+        .with_description(
+            Description::new("views")
+                .action(
+                    ActionSpec::new(Verb::Source)
+                        .output("text/plain")
+                        .output("application/json"),
+                )
+                .action(ActionSpec::new(Verb::Sink)),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let send = FnEndpoint::new("send", move |inv: &Invocation<'_>| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if inv.request.verb != Verb::Sink {
+                return Err(Error::Endpoint("only writes are supported".into()));
+            }
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b"sent".to_vec(),
+            ))
+        })
+        .with_description(Description::new("send").verb(Verb::Sink));
+        let space = EndpointSpace::new()
+            .bind(Exact::new("urn:test:views"), views)
+            .bind(Exact::new("urn:test:send"), send);
+        let kernel = Arc::new(Kernel::new(Arc::new(space)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_with_listener(
+            kernel,
+            public_cap(),
+            listener,
+            EdgeConfig::default(),
+        ));
+        (addr, calls)
+    }
+
+    #[tokio::test]
+    async fn conditional_write_checks_the_selected_view() {
+        for (query, headers) in [
+            ("?as=application/json", "Accept: text/plain\r\n"),
+            ("", "Accept: application/json\r\n"),
+        ] {
+            let (addr, _) = conditional_server().await;
+            let json = get(addr, "/test/views", Some("application/json")).await;
+            assert!(json.ends_with(r#""v1""#), "{json}");
+            let tag = etag_of_response(&json);
+            let plain = get(addr, "/test/views", None).await;
+            assert_ne!(tag, etag_of_response(&plain));
+            let put = |query: &str, headers: &str| {
+                format!(
+                "PUT /test/views{query} HTTP/1.1\r\nHost: x\r\n{headers}If-Match: {tag}\r\nContent-Length: 2\r\n\r\nv2"
+            )
+            };
+            let wrong = roundtrip(addr, &put("", "")).await;
+            assert!(wrong.starts_with("HTTP/1.1 412"), "{wrong}");
+            let write = put(query, headers);
+            let ok = roundtrip(addr, &write).await;
+            assert!(
+                ok.starts_with("HTTP/1.1 200") && ok.ends_with("application/json"),
+                "{ok}"
+            );
+            assert!(get(addr, "/test/views", None).await.ends_with("v2"));
+            let stale = roundtrip(addr, &write).await;
+            assert!(stale.starts_with("HTTP/1.1 412"), "{stale}");
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_write_if_none_match_checks_the_json_view() {
+        let (addr, _) = conditional_server().await;
+        let tag = etag_of_response(&get(addr, "/test/views?as=application/json", None).await);
+        let out = roundtrip(addr, &format!(
+            "PUT /test/views HTTP/1.1\r\nHost: x\r\nAccept: application/*\r\nIf-None-Match: W/{tag}\r\nContent-Length: 2\r\n\r\nv2"
+        )).await;
+        assert!(out.starts_with("HTTP/1.1 412"), "{out}");
+        assert!(get(addr, "/test/views", None).await.ends_with("v1"));
+    }
+
+    #[tokio::test]
+    async fn conditional_write_to_a_sink_only_endpoint() {
+        use std::sync::atomic::Ordering;
+        let (addr, calls) = conditional_server().await;
+        let message = "This resource cannot be read, so its If-Match condition cannot be checked.";
+        for accept in ["text/plain", "text/html"] {
+            let out = roundtrip(addr, &format!(
+                "POST /test/send HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nIf-Match: *\r\nContent-Length: 2\r\n\r\nhi"
+            )).await;
+            assert!(out.starts_with("HTTP/1.1 412 Precondition Failed"), "{out}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(
+                out.contains("Vary: Accept") && out.contains(message),
+                "{out}"
+            );
+            if accept == "text/html" {
+                assert!(
+                    out.ends_with(&error_page::page(412, "Precondition Failed", message)),
+                    "{out}"
+                );
+            } else {
+                assert!(out.ends_with(message), "{out}");
+            }
+        }
+        let out = roundtrip(addr,
+            "POST /test/send HTTP/1.1\r\nHost: x\r\nIf-None-Match: *\r\nContent-Length: 2\r\n\r\nhi"
+        ).await;
+        assert!(
+            out.starts_with("HTTP/1.1 200") && out.ends_with("sent"),
+            "{out}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
