@@ -2384,13 +2384,27 @@ async fn check_write_precondition(
 
     // Negotiate as GET would. The write's own action may offer different faces.
     let faces = Faces::declared(described, Verb::Source);
-    let Some(read) = faces.request(Verb::Source, iri, explicit, req) else {
+    let Some(mut read) = faces.request(Verb::Source, iri, explicit, req) else {
         return if req.header("if-match").is_some() {
             failed("No readable view matches the request, so its If-Match condition cannot be checked.")
         } else {
             None
         };
     };
+    // Form the same query as GET, including its Source-specific list rules.
+    let forwarded = match joined_query(req, Verb::Source, described) {
+        Ok(forwarded) => forwarded,
+        Err(_) => {
+            return if req.header("if-match").is_some() {
+                failed("The read could not be formed, so its If-Match condition cannot be checked.")
+            } else {
+                None
+            };
+        }
+    };
+    for (k, v) in forwarded {
+        read = read.with_arg(k, ArgRef::Inline(v.into_bytes()));
+    }
     // Current state: `Some(validator)` if it exists and is readable, `None` if absent. The
     // validator is the one a read of it hands out (`None` for a streamed body that has none),
     // so it is read through the body path too and settled the way a read settles it.
@@ -5689,6 +5703,12 @@ mod tests {
                     face.as_bytes().to_vec(),
                 ));
             }
+            if let Ok(id) = inv.inline_str("id") {
+                return Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    id.as_bytes().to_vec(),
+                ));
+            }
             let body = if face == "application/json" {
                 format!(r#""{}""#, *value)
             } else {
@@ -5762,6 +5782,53 @@ mod tests {
             let stale = roundtrip(addr, &write).await;
             assert!(stale.starts_with("HTTP/1.1 412"), "{stale}");
         }
+    }
+
+    #[tokio::test]
+    async fn conditional_write_checks_query_arguments() {
+        use std::sync::atomic::Ordering;
+        let (addr, _, calls) = conditional_server().await;
+        let response = get(addr, "/test/views?id=a", None).await;
+        assert!(response.ends_with("a"), "{response}");
+        let tag = etag_of_response(&response);
+        let put = |id: &str| {
+            format!(
+            "PUT /test/views?id={id} HTTP/1.1\r\nHost: x\r\nIf-Match: {tag}\r\nContent-Length: 2\r\n\r\nv2"
+        )
+        };
+        let ok = roundtrip(addr, &put("a")).await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let wrong = roundtrip(addr, &put("b")).await;
+        assert!(wrong.starts_with("HTTP/1.1 412"), "{wrong}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn conditional_write_when_source_query_cannot_be_formed() {
+        use std::sync::atomic::Ordering;
+        let (addr, _, calls) = conditional_server().await;
+        // The Sink drops provenance arguments, but a Source forwards `received`.
+        let put = |header: &str| {
+            format!(
+            "PUT /test/views?received=a&received=b HTTP/1.1\r\nHost: x\r\n{header}\r\nContent-Length: 2\r\n\r\nv2"
+        )
+        };
+        let refused = roundtrip(addr, &put("If-Match: *")).await;
+        assert!(refused.starts_with("HTTP/1.1 412"), "{refused}");
+        assert!(
+            refused.ends_with(
+                "The read could not be formed, so its If-Match condition cannot be checked."
+            ),
+            "{refused}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let allowed = roundtrip(addr, &put("If-None-Match: *")).await;
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let write_refusal = roundtrip(addr, "PUT /test/views?id=a&id=b HTTP/1.1\r\nHost: x\r\nIf-Match: *\r\nContent-Length: 2\r\n\r\nv2").await;
+        assert!(write_refusal.starts_with("HTTP/1.1 400"), "{write_refusal}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
