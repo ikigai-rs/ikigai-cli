@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.1
 
 **Conditional HTTP writes** (ledger #5184). `ikigai-web` now checks `If-Match` and
 `If-None-Match` against the view selected by `as=` or `Accept`. A current JSON
@@ -11,6 +11,8 @@ When no readable view matches the request, `If-Match` returns `412` and
 `If-None-Match` lets the write proceed.
 The check now carries GET’s query arguments; if its read cannot be formed,
 `If-Match` returns `412` and `If-None-Match` lets the write proceed.
+
+## 0.8.0
 
 **0.8.0: a default build has no C++ in it; RocksDB is opt-in** (ledger #5133, #5146). RocksDB is
 now the `rocksdb` feature of `ikigai-cli` and `ikigai-embedded`, off by default, and `store`
