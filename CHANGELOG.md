@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+In either REPL, `script <iri>` runs without changing an open Lisp buffer. Lisp blocks
+(`:lisp` through `:end`) keep working in stored scripts and shell scripts (`ikigai <file>.iki`
+and `--script`). An unmatched delimiter now reports its line and how to fix it.
+
 ## 0.8.1
 
 **Conditional HTTP writes** (ledger #5184). `ikigai-web` now checks `If-Match` and

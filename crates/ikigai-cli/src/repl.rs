@@ -255,3 +255,21 @@ fn stdin_is_a_terminal() -> bool {
         true
     }
 }
+
+#[cfg(test)]
+mod script_lisp_tests {
+    use super::*;
+
+    #[test]
+    fn stored_script_runs_without_changing_lisp_buffer() {
+        let engine = script::lisp_script_fixture();
+        engine.eval(":lisp");
+        engine.eval("(define (twice n) (+ n n))");
+        let invocation = script::command("script urn:test:script").unwrap();
+        assert!(run_stored_script(&engine, invocation).is_ok());
+        let Action::Output(entry) = engine.eval("") else {
+            panic!("expected output")
+        };
+        assert_eq!(entry.result.unwrap(), "ok: (define (twice n) (+ n n))");
+    }
+}
