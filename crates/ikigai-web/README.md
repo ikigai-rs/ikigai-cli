@@ -314,10 +314,23 @@ any caller would receive keep their usual cache policy. The default is `false`.
 the resource has only one), `Authorization` and `Cookie` (unless a route pins the
 capability), and `Origin` whenever CORS allows any origin.
 
-`If-None-Match` on a read yields `304`, carrying the same `ETag`, `Cache-Control` and `Vary`. Writes
-are conditional: `If-Match` / `If-None-Match` are checked against the resource's
-current ETag before the mutation (optimistic concurrency → `412`; `If-None-Match: *`
-is create-only). `DELETE` is idempotent — a repeat of a delete that succeeded
+`If-None-Match` on a read yields `304`, carrying the same `ETag`, `Cache-Control` and `Vary`.
+
+On a write, `If-Match` and `If-None-Match` check the ETag of the view a GET would
+select. To use a JSON view's tag, send `Accept: application/json` on both the GET
+and the write, and copy the GET's quoted `ETag` into the write's `If-Match`
+header. You can also use `?as=application/json` on both requests. An explicit
+`as` takes precedence over `Accept`. With neither, the default view applies.
+A stale tag or a tag from a different view fails `If-Match` with `412`.
+
+The check and the write are separate requests to the resource. Another writer
+can act between them, so `If-Match` narrows the window for a lost update but
+cannot prevent one. A resource that needs that guarantee must check an expected
+value inside its own write. `If-None-Match: *` allows a write only when there is
+no current representation. A write-only resource has none, so that condition
+passes and `If-Match` fails with `412` without calling the endpoint.
+
+`DELETE` is idempotent — a repeat of a delete that succeeded
 returns `204`, while one that never existed is `404` carrying the endpoint's message.
 "A repeat" means the same path AND the same query arguments (in any order; `as` and the
 provenance names do not count): one path can front many things chosen by an argument,
