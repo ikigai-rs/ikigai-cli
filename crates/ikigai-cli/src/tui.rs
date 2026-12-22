@@ -1240,7 +1240,8 @@ fn run_script(
     invocation: Result<crate::script::Invocation, String>,
 ) {
     let mut entries = Vec::new();
-    let ran = crate::script::run_command(engine, invocation, |_, line, action| {
+    let mut last_entry_line = None;
+    let ran = crate::script::run_command(engine, invocation, |number, line, action| {
         entries.push(match action {
             Action::Output(entry) => entry,
             Action::Help => Entry {
@@ -1251,11 +1252,14 @@ fn run_script(
             },
             Action::Clear | Action::Quit | Action::Noop => return,
         });
+        last_entry_line = Some(number);
     });
     if let Err(error) = ran {
         let message = error.to_string();
         match (error.line, entries.last_mut()) {
-            (Some(_), Some(failed)) => failed.result = Err(message),
+            (Some(number), Some(failed)) if last_entry_line == Some(number) => {
+                failed.result = Err(message);
+            }
             _ => entries.push(Entry {
                 input: command.to_string(),
                 result: Err(message),
@@ -2641,6 +2645,49 @@ mod tests {
         });
         let space = EndpointSpace::new().bind(Exact::new("urn:lisp:eval"), eval);
         Session::new(Engine::new(Kernel::new(std::sync::Arc::new(space))))
+    }
+
+    #[test]
+    fn stored_script_runs_without_changing_lisp_buffer() {
+        let engine = crate::script::lisp_script_fixture();
+        engine.eval(":lisp");
+        engine.eval("(define (twice n) (+ n n))");
+        let mut state = State::default();
+        let command = "script urn:test:script";
+        run_script(
+            &mut state,
+            &engine,
+            command,
+            crate::script::command(command).unwrap(),
+        );
+        assert_eq!(
+            state.transcript.last().unwrap().result.as_deref(),
+            Ok("script ran")
+        );
+        let Action::Output(entry) = engine.eval("") else {
+            panic!("expected output")
+        };
+        assert_eq!(entry.result.unwrap(), "ok: (define (twice n) (+ n n))");
+    }
+
+    #[test]
+    fn refused_script_mode_command_keeps_previous_output() {
+        let engine = crate::script::lisp_script_fixture();
+        let mut state = State::default();
+        let command = "script urn:test:mode-script";
+        run_script(
+            &mut state,
+            &engine,
+            command,
+            crate::script::command(command).unwrap(),
+        );
+        assert_eq!(state.transcript.len(), 2);
+        assert_eq!(state.transcript[0].result.as_deref(), Ok("script ran"));
+        let error = state.transcript[1].result.as_ref().unwrap_err();
+        assert!(
+            error.contains("line 2") && error.contains(":end"),
+            "{error}"
+        );
     }
 
     #[test]
