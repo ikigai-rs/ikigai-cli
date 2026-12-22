@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-Stored scripts run without changing an open Lisp buffer in either REPL. Script lines
-`:lisp` and `:end` are refused with their line number.
+In either REPL, `script <iri>` runs without changing an open Lisp buffer. Lisp blocks
+(`:lisp` through `:end`) keep working in stored scripts and shell scripts (`ikigai <file>.iki`
+and `--script`). An unmatched delimiter now reports its line and how to fix it.
 
 ## 0.8.1
 

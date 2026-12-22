@@ -3,11 +3,10 @@
 //!
 //! The script format is the engine's ([`ikigai_engine::script`], ledger #2485): REPL lines in
 //! file order, `#` comments (so a `#!` shebang is one), `# @param <name> [= <default>]`
-//! declarations used as `{name}`, and stop at the first failing line. [`run`] parses and binds
-//! with the engine's [`Script`] and then evaluates each line itself rather than calling
-//! [`ikigai_engine::Engine::run_script`], so each answer is shown as its line finishes,
-//! with that line's fan-out and contract notes, instead of all at once at the end. It stops where
-//! `run_script` stops: at the first line whose answer is an error, or at `quit`.
+//! declarations used as `{name}`, and stop at the first failure or `quit`. [`run`] parses and
+//! binds with [`Script`], then shows each answer with its fan-out and contract notes as it
+//! finishes. Ordinary commands bypass the REPL's Lisp buffer. A script collects its own
+//! `:lisp` … `:end` blocks and evaluates each as one program through [`Session::eval_lisp`].
 //!
 //! The REPL command is `script`, not `run`: the engine still reads `run` as the old name of
 //! `execute` (ledger #104), so `run urn:file:plan.ttl` keeps running a stored plan.
@@ -117,9 +116,10 @@ pub fn params(args: impl IntoIterator<Item = String>) -> Result<BTreeMap<String,
 }
 
 /// Run `text` as a script with `supplied` for its parameters. A script that does not parse,
-/// or that refuses `supplied`, runs no line. Otherwise each line is evaluated in file order and
-/// handed to `each` with its line number and the line as it ran (parameters substituted); the
-/// run stops after the first line whose answer is an error, which is the `Err`, or at `quit`.
+/// or that refuses `supplied`, runs no line. Pass each action to `each` with the substituted
+/// line and its number. A Lisp block produces one action on its `:end` line. Blank lines
+/// inside the block are ignored and a second bare `:lisp` cancels it. An unmatched delimiter,
+/// a failed action or `quit` stops the run.
 pub fn run(
     engine: &Session,
     text: &str,
@@ -127,21 +127,54 @@ pub fn run(
     mut each: impl FnMut(usize, &str, Action),
 ) -> Result<(), ScriptError> {
     let lines = Script::parse(text)?.bind(supplied)?;
-    for (number, line) in lines {
-        let command = line.split_whitespace().next().unwrap_or("");
-        if matches!(command, ":lisp" | ":end") {
-            return Err(ScriptError {
-                line: Some(number),
-                message: format!("`{command}` cannot be used in a script"),
-            });
-        }
-        let action = engine.eval_background(&line);
+    let mut block: Option<(usize, Vec<&str>)> = None;
+    for &(number, ref line) in &lines {
+        let text = line.trim();
+        let action = match (text, &mut block) {
+            (":lisp", None) => {
+                block = Some((number, Vec::new()));
+                continue;
+            }
+            (":lisp", Some(_)) => {
+                block = None;
+                continue;
+            }
+            (":end", None) => {
+                return Err(ScriptError {
+                    line: Some(number),
+                    message: "there is no Lisp block to end with `:end`, so remove this line \
+                              or open a block with `:lisp`"
+                        .into(),
+                });
+            }
+            (":end", Some((_, program))) => {
+                let action = engine.eval_lisp(&program.join("\n"));
+                block = None;
+                action
+            }
+            (_, Some((_, program))) => {
+                if !text.is_empty() {
+                    program.push(text);
+                }
+                continue;
+            }
+            (_, None) => {
+                // Background evaluation silently ignores both commands with arguments.
+                if let Some(command @ (":lisp" | ":end")) = text.split_whitespace().next() {
+                    return Err(ScriptError {
+                        line: Some(number),
+                        message: format!("write `{command}` on a line by itself"),
+                    });
+                }
+                engine.eval_background(line)
+            }
+        };
         let failed = match &action {
             Action::Output(entry) => entry.result.as_ref().err().cloned(),
             _ => None,
         };
         let quit = matches!(action, Action::Quit);
-        each(number, &line, action);
+        each(number, line, action);
         if let Some(message) = failed {
             return Err(ScriptError {
                 line: Some(number),
@@ -151,6 +184,12 @@ pub fn run(
         if quit {
             break;
         }
+    }
+    if let Some((start, _)) = block {
+        return Err(ScriptError {
+            line: Some(start),
+            message: "close the open `:lisp` block with `:end`".into(),
+        });
     }
     Ok(())
 }
@@ -200,6 +239,12 @@ pub(crate) fn lisp_script_fixture() -> Session {
             b"source urn:test:answer".to_vec(),
         ))
     });
+    let block = FnEndpoint::new("block", |_: &Invocation<'_>| {
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            include_bytes!("../tests/fixtures/sum.iki").to_vec(),
+        ))
+    });
     let mode_script = FnEndpoint::new("mode script", |_: &Invocation<'_>| {
         Ok(Representation::new(
             ReprType::new("text/plain"),
@@ -215,6 +260,7 @@ pub(crate) fn lisp_script_fixture() -> Session {
     let space = EndpointSpace::new()
         .bind(Exact::new("urn:lisp:eval"), lisp)
         .bind(Exact::new("urn:test:script"), script)
+        .bind(Exact::new("urn:test:block"), block)
         .bind(Exact::new("urn:test:mode-script"), mode_script)
         .bind(Exact::new("urn:test:answer"), answer);
     Session::new(ikigai_engine::Engine::new(Kernel::new(
@@ -231,8 +277,51 @@ mod tests {
     }
 
     #[test]
-    fn lisp_mode_commands_are_refused_with_their_line_number() {
-        for command in [":lisp", ":end", ":lisp extra", ":end extra"] {
+    fn stored_script_evaluates_one_lisp_block_without_touching_the_user_program() {
+        let engine = lisp_script_fixture();
+        engine.eval(":lisp");
+        engine.eval("(define (twice n) (+ n n))");
+        let mut answers = Vec::new();
+        run_command(
+            &engine,
+            command("script urn:test:block").unwrap(),
+            |number, _, action| {
+                let Action::Output(entry) = action else {
+                    panic!("expected block output")
+                };
+                answers.push((number, entry.result.unwrap()));
+            },
+        )
+        .unwrap();
+        assert_eq!(answers, [(5, "ok: (+ 20\n22)".to_string())]);
+        let Action::Output(entry) = engine.eval("") else {
+            panic!("expected user program")
+        };
+        assert_eq!(entry.result.unwrap(), "ok: (define (twice n) (+ n n))");
+    }
+
+    #[test]
+    fn a_second_lisp_cancels_only_the_script_block() {
+        let engine = lisp_script_fixture();
+        let mut lines = Vec::new();
+        run(
+            &engine,
+            ":lisp\n(discard)\n:lisp\nsource urn:test:answer",
+            &BTreeMap::new(),
+            |number, _, _| lines.push(number),
+        )
+        .unwrap();
+        assert_eq!(lines, [4]);
+    }
+
+    #[test]
+    fn malformed_lisp_blocks_are_refused_with_their_line_number() {
+        for (command, expected) in [
+            (":lisp\n(unfinished)", "close the open `:lisp` block with `:end`"),
+            (":end", "there is no Lisp block to end with `:end`, so remove this line or open a block with `:lisp`"),
+            (":lisp extra", "write `:lisp` on a line by itself"),
+            (":end extra", "write `:end` on a line by itself"),
+        ] {
             let engine = lisp_script_fixture();
             engine.eval(":lisp");
             engine.eval("(original)");
@@ -244,9 +333,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.line, Some(2));
-            assert!(error
-                .message
-                .contains(command.split_whitespace().next().unwrap()));
+            assert_eq!(error.message, expected);
             let Action::Output(entry) = engine.eval("") else {
                 panic!("expected output")
             };

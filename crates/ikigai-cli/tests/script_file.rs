@@ -236,3 +236,51 @@ fn a_c_batch_runs_a_stored_script_too() {
         stderr(&out)
     );
 }
+
+const LISP_BLOCK: &str = include_str!("fixtures/sum.iki");
+
+#[test]
+fn file_script_runs_a_lisp_block() {
+    let home = scratch("lisp");
+    write(&home.join("sum.iki"), LISP_BLOCK);
+    for args in [
+        vec!["--quiet", "sum.iki"],
+        vec!["--quiet", "--script", "sum.iki"],
+    ] {
+        let out = run(ikigai(&home, &args));
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+        assert_eq!(stdout(&out), "42\n");
+    }
+}
+
+#[test]
+fn a_failed_lisp_block_stops_the_script_at_end() {
+    let home = scratch("failed-lisp");
+    write(
+        &home.join("fail.iki"),
+        ":lisp\n(+ 1\n:end\nsource urn:iki:fn:toUpper after\n",
+    );
+    let out = run(ikigai(&home, &["--quiet", "fail.iki"]));
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    assert!(
+        stderr(&out).starts_with("error: line 3: "),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn malformed_lisp_blocks_name_the_line_and_how_to_fix_it() {
+    let home = scratch("malformed-lisp");
+    for (script, expected) in [
+        ("# comment\n:lisp\n(+ 1 2)", "error: line 2: close the open `:lisp` block with `:end`\n"),
+        ("# comment\n:end", "error: line 2: there is no Lisp block to end with `:end`, so remove this line or open a block with `:lisp`\n"),
+    ] {
+        write(&home.join("bad.iki"), script);
+        let out = run(ikigai(&home, &["--quiet", "bad.iki"]));
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stdout(&out), "");
+        assert_eq!(stderr(&out), expected);
+    }
+}

@@ -63,7 +63,6 @@ impl Session {
         action
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub fn eval_lisp(&self, src: &str) -> Action {
         if self.is_refusing() {
             Self::refusal(src)
