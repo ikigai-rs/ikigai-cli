@@ -1272,7 +1272,7 @@ members = ["crates/*"]
 # command (`--features rocksdb`, plus the features it had); `store = true` without `store` now
 # says so on stderr instead of nothing. A deploy change for a browse host: reinstall with
 # `rocksdb`.
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
@@ -2428,7 +2428,7 @@ ikigai-scheduler = { path = "crates/ikigai-scheduler", version = "0.8.0" }
 ikigai-time = { path = "crates/ikigai-time", version = "0.10.0" }
 # Inbound HTTP transport (method↔verb, path↔iri, cap-per-request). A published
 # transport like ipc/quic/mcp; only the `web`-featured CLI pulls it (and Tokio).
-ikigai-web = { path = "crates/ikigai-web", version = "0.8.0" }
+ikigai-web = { path = "crates/ikigai-web", version = "0.8.1" } # 0.8.1 = write preconditions judged against the selected view (ledger #5184, #5186)
 futures = "0.3"
 # Turtle parsing for the engine's plan face — reading a stored `ik:Process` graph back.
 # Default features only: no tokio, so `ikigai-engine` still compiles to wasm. oxttl pins
