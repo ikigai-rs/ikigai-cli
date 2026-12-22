@@ -13,6 +13,134 @@ use ikigai_engine::{Action, CacheStats, Engine, ScriptError, HELP};
 use crate::script;
 use crate::session::Session;
 
+/// The line REPL's prompt.
+const PROMPT: &str = "ikigai> ";
+
+/// Where the line REPL's lines come from (ledger #5191).
+///
+/// A person at a terminal gets a line editor: Up/Down through history, Left/Right/Home/End
+/// along the line, Ctrl-R to search, Ctrl-D at an empty line (or Ctrl-C, as in the full-screen
+/// REPL) to end. Its history is the full-screen REPL's: loaded at start and appended per line
+/// under the same `history on` setting. Anything else (a pipe, a file, a script, `TERM=dumb`,
+/// stdout redirected) reads stdin exactly as before, so a transcript stays byte-identical.
+enum Lines {
+    Plain {
+        stdin: io::Stdin,
+        prompting: bool,
+    },
+    #[cfg(not(target_family = "wasm"))]
+    Editor(Box<rustyline::DefaultEditor>),
+}
+
+impl Lines {
+    fn open(prompting: bool) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use std::io::IsTerminal;
+            let term = std::env::var("TERM").ok();
+            if line_editor_fits(
+                io::stdin().is_terminal(),
+                io::stdout().is_terminal(),
+                term.as_deref(),
+            ) {
+                if let Some(editor) = line_editor() {
+                    return Lines::Editor(Box::new(editor));
+                }
+            }
+        }
+        Lines::Plain {
+            stdin: io::stdin(),
+            prompting,
+        }
+    }
+
+    /// Read the next line into `line`, with its newline as `read_line` keeps it; `false` at
+    /// the end of input (EOF, Ctrl-D, or Ctrl-C in the editor).
+    fn next(&mut self, line: &mut String) -> bool {
+        match self {
+            Lines::Plain { stdin, prompting } => {
+                if *prompting {
+                    print!("{PROMPT}");
+                }
+                if stdin.read_line(line).unwrap_or(0) == 0 {
+                    // End the prompt's line, which EOF (Ctrl-D) left open. No prompt, no line.
+                    if *prompting {
+                        println!();
+                    }
+                    return false;
+                }
+                true
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Lines::Editor(editor) => match editor.readline(PROMPT) {
+                Ok(read) => {
+                    if !read.trim().is_empty() {
+                        let _ = editor.add_history_entry(read.as_str());
+                        // Persist across sessions when history is on (a no-op otherwise),
+                        // as the full-screen REPL does.
+                        #[cfg(feature = "embedded")]
+                        ikigai_embedded::append_history(&read);
+                    }
+                    line.push_str(&read);
+                    line.push('\n');
+                    true
+                }
+                // The editor has already ended the prompt's line.
+                Err(rustyline::error::ReadlineError::Eof)
+                | Err(rustyline::error::ReadlineError::Interrupted) => false,
+                Err(error) => {
+                    eprintln!("ikigai: could not read the line: {error}");
+                    false
+                }
+            },
+        }
+    }
+}
+
+/// Whether the line REPL reads through the line editor: only for a person at a terminal on
+/// both ends, and never for a terminal that cannot take its line redraw (`TERM=dumb`, and the
+/// other names rustyline itself refuses). Those read as a pipe does.
+#[cfg(not(target_family = "wasm"))]
+fn line_editor_fits(stdin_tty: bool, stdout_tty: bool, term: Option<&str>) -> bool {
+    const NO_REDRAW: [&str; 3] = ["dumb", "cons25", "emacs"];
+    stdin_tty
+        && stdout_tty
+        && !term.is_some_and(|term| NO_REDRAW.iter().any(|n| n.eq_ignore_ascii_case(term)))
+}
+
+/// The editor, configured to write nothing beyond the current line: no color, no bracketed
+/// paste or synchronized-output modes (so a pasted block still runs line by line, as before),
+/// and no cursor-position query. Its recall holds the persisted history when history is on.
+/// `None` if the terminal cannot be set up; the caller then reads plainly.
+#[cfg(not(target_family = "wasm"))]
+fn line_editor() -> Option<rustyline::DefaultEditor> {
+    use rustyline::config::Configurer;
+    let config = rustyline::Config::builder()
+        .max_history_size(HISTORY_RECALL)
+        .ok()?
+        .history_ignore_dups(false)
+        .ok()?
+        .history_ignore_space(false)
+        .auto_add_history(false)
+        .color_mode(rustyline::ColorMode::Disabled)
+        .bracketed_paste(false)
+        .check_cursor_position(false)
+        .build();
+    let mut editor = rustyline::DefaultEditor::with_config(config).ok()?;
+    editor.enable_synchronized_output(false);
+    #[cfg(feature = "embedded")]
+    if ikigai_embedded::history_flag().load(std::sync::atomic::Ordering::Relaxed) {
+        for line in ikigai_embedded::load_history() {
+            let _ = editor.add_history_entry(line);
+        }
+    }
+    Some(editor)
+}
+
+/// How many of the most recent lines the editor recalls.
+#[cfg(not(target_family = "wasm"))]
+const HISTORY_RECALL: usize = 10_000;
+
 /// Execute each command non-interactively, then return a process exit code
 /// (`1` if any command errored, else `0`). Output goes to stdout, errors to
 /// stderr, so `ikigai -c '…'` composes in a shell. A refused `cap` stops the batch
@@ -100,18 +228,11 @@ pub fn run(engine: Engine, topology: &[String], quiet: bool) -> i32 {
             eprintln!("ikigai: {line}");
         }
     }
-    let stdin = io::stdin();
+    let mut lines = Lines::open(prompting);
     let mut line = String::new();
     loop {
-        if prompting {
-            print!("ikigai> ");
-        }
         line.clear();
-        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
-            // End the prompt's line, which EOF (Ctrl-D) left open. No prompt, no line.
-            if prompting {
-                println!();
-            }
+        if !lines.next(&mut line) {
             break;
         }
         if let Some(invocation) = script::command(&line) {
@@ -253,5 +374,27 @@ fn stdin_is_a_terminal() -> bool {
     #[cfg(target_family = "wasm")]
     {
         true
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::line_editor_fits;
+
+    #[test]
+    fn the_editor_is_for_a_terminal_on_both_ends() {
+        assert!(line_editor_fits(true, true, Some("xterm-256color")));
+        assert!(line_editor_fits(true, true, None));
+        // A pipe or file on either end reads as before.
+        assert!(!line_editor_fits(false, true, Some("xterm")));
+        assert!(!line_editor_fits(true, false, Some("xterm")));
+        assert!(!line_editor_fits(false, false, None));
+    }
+
+    #[test]
+    fn a_dumb_terminal_reads_plainly() {
+        for term in ["dumb", "DUMB", "cons25", "emacs"] {
+            assert!(!line_editor_fits(true, true, Some(term)), "{term}");
+        }
     }
 }

@@ -144,6 +144,11 @@ icu_properties = { version = "2.3", default-features = false, features = ["compi
 # Count wrapped runbook rows with the same algorithm used to render them.
 ratatui = { version = "0.30.1", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29.0"
+# The line REPL's line editor (ledger #5191): history recall, movement along the line and
+# Ctrl-R search when stdin and stdout are both terminals. Default features off: history is kept
+# by ikigai-embedded's `load_history`/`append_history`, shared with the full-screen REPL, not in
+# rustyline's own file, and no custom bindings are used.
+rustyline = { version = "19", default-features = false }
 
 # `poll` and `FIONREAD` on stdin, so a `-c` batch can tell a stdin that is already at its end
 # with nothing (a closed empty pipe) from one with bytes waiting, WITHOUT reading it (ledger

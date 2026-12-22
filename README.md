@@ -206,6 +206,15 @@ transcript above an input line; when output is piped or `--plain` is passed it
 falls back to a line-oriented REPL (handy for scripting). All drive the same
 engine, whether the kernel is in-process or across a socket.
 
+When stdin and stdout are both terminals, the line REPL (`--plain`, `--quiet`) reads through
+a line editor ([`rustyline`](https://crates.io/crates/rustyline)): `↑`/`↓` step through
+history, `←`/`→`/`Home`/`End` move along the line, `Ctrl-R` searches history, and `Ctrl-D`
+at an empty line (or `Ctrl-C`) ends the session. Its history is the full-screen REPL's: with
+`history on`, both load `~/.ikigai/history` at start and append each line to it, so a line
+typed in one is there in the other. The editor redraws only the line being typed and writes no
+color. With `TERM=dumb`, or with stdin or stdout a pipe or a file (`-c`, a script, a replay),
+lines are read as they always were, byte for byte.
+
 ```
 ikigai> source urn:iki:fn:toUpper resource-oriented computing
 RESOURCE-ORIENTED COMPUTING

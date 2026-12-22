@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+**Line editing in the plain REPL** (ledger #5191). In a terminal, `--plain` and `--quiet` now
+read each line through a line editor ([`rustyline`](https://crates.io/crates/rustyline) 19):
+`↑`/`↓` recall earlier lines, `←`/`→`/`Home`/`End` move along the line, `Ctrl-R` searches, and
+`Ctrl-D` at an empty line or `Ctrl-C` ends the session. Before, the arrow keys put escape codes
+such as `^[[A` into the line, which then failed as an unknown command. History is shared with
+the full-screen REPL: with `history on`, both read `~/.ikigai/history` at start and append
+each line to it. The editor redraws only the current line and writes no color. It is used
+only when stdin and stdout are both terminals and `TERM` is not `dumb`; piped and scripted
+input is read exactly as before, so transcripts and replays are byte-identical
+(`tests/line_editor.rs`).
+
 ## 0.8.1
 
 **Conditional HTTP writes** (ledger #5184). `ikigai-web` now checks `If-Match` and
