@@ -29,7 +29,6 @@ impl Session {
         self.eval_with(line, |engine, line| engine.eval(line))
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub fn eval_background(&self, line: &str) -> Action {
         self.eval_with(line, |engine, line| engine.eval_background(line))
     }

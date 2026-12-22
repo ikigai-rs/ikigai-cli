@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+Stored scripts run without changing an open Lisp buffer in either REPL. Script lines
+`:lisp` and `:end` are refused with their line number.
+
 ## 0.8.1
 
 **Conditional HTTP writes** (ledger #5184). `ikigai-web` now checks `If-Match` and

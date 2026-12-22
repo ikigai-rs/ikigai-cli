@@ -128,7 +128,14 @@ pub fn run(
 ) -> Result<(), ScriptError> {
     let lines = Script::parse(text)?.bind(supplied)?;
     for (number, line) in lines {
-        let action = engine.eval(&line);
+        let command = line.split_whitespace().next().unwrap_or("");
+        if matches!(command, ":lisp" | ":end") {
+            return Err(ScriptError {
+                line: Some(number),
+                message: format!("`{command}` cannot be used in a script"),
+            });
+        }
+        let action = engine.eval_background(&line);
         let failed = match &action {
             Action::Output(entry) => entry.result.as_ref().err().cloned(),
             _ => None,
@@ -151,7 +158,7 @@ pub fn run(
 /// Read the script stored at `iri` through the engine (`source <iri>`), under the session's
 /// capability, as any other read from the REPL is.
 pub fn read(engine: &Session, iri: &str) -> Result<String, String> {
-    match engine.eval(&format!("source {iri}")) {
+    match engine.eval_background(&format!("source {iri}")) {
         Action::Output(entry) => entry
             .result
             .map_err(|e| format!("cannot read the script {iri}: {e}")),
@@ -176,11 +183,74 @@ pub fn run_command(
 }
 
 #[cfg(test)]
+pub(crate) fn lisp_script_fixture() -> Session {
+    use ikigai_core::{
+        EndpointSpace, Exact, FnEndpoint, Invocation, Kernel, ReprType, Representation,
+    };
+    let lisp = FnEndpoint::new("lisp", |inv: &Invocation<'_>| {
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            format!("ok: {}", inv.inline_str("in")?).into_bytes(),
+        ))
+    });
+    let script = FnEndpoint::new("script", |_: &Invocation<'_>| {
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            b"source urn:test:answer".to_vec(),
+        ))
+    });
+    let mode_script = FnEndpoint::new("mode script", |_: &Invocation<'_>| {
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            b"source urn:test:answer\n:end".to_vec(),
+        ))
+    });
+    let answer = FnEndpoint::new("answer", |_: &Invocation<'_>| {
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            b"script ran".to_vec(),
+        ))
+    });
+    let space = EndpointSpace::new()
+        .bind(Exact::new("urn:lisp:eval"), lisp)
+        .bind(Exact::new("urn:test:script"), script)
+        .bind(Exact::new("urn:test:mode-script"), mode_script)
+        .bind(Exact::new("urn:test:answer"), answer);
+    Session::new(ikigai_engine::Engine::new(Kernel::new(
+        std::sync::Arc::new(space),
+    )))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn invoked(line: &str) -> Option<Result<Invocation, String>> {
         command(line)
+    }
+
+    #[test]
+    fn lisp_mode_commands_are_refused_with_their_line_number() {
+        for command in [":lisp", ":end", ":lisp extra", ":end extra"] {
+            let engine = lisp_script_fixture();
+            engine.eval(":lisp");
+            engine.eval("(original)");
+            let error = run(
+                &engine,
+                &format!("# comment\n{command}"),
+                &BTreeMap::new(),
+                |_, _, _| {},
+            )
+            .unwrap_err();
+            assert_eq!(error.line, Some(2));
+            assert!(error
+                .message
+                .contains(command.split_whitespace().next().unwrap()));
+            let Action::Output(entry) = engine.eval("") else {
+                panic!("expected output")
+            };
+            assert_eq!(entry.result.unwrap(), "ok: (original)");
+        }
     }
 
     #[test]
