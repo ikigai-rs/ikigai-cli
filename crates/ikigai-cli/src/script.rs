@@ -183,6 +183,7 @@ pub fn run_command(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // internal: this fixture routes only its own fixed requests
 pub(crate) fn lisp_script_fixture() -> Session {
     use ikigai_core::{
         EndpointSpace, Exact, FnEndpoint, Invocation, Kernel, ReprType, Representation,
