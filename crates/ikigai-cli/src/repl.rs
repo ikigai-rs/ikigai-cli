@@ -108,10 +108,12 @@ fn line_editor_fits(stdin_tty: bool, stdout_tty: bool, term: Option<&str>) -> bo
         && !term.is_some_and(|term| NO_REDRAW.iter().any(|n| n.eq_ignore_ascii_case(term)))
 }
 
-/// The editor, configured to write nothing beyond the current line: no color, no bracketed
-/// paste or synchronized-output modes (so a pasted block still runs line by line, as before),
-/// and no cursor-position query. Its recall holds the persisted history when history is on.
-/// `None` if the terminal cannot be set up; the caller then reads plainly.
+/// The editor, configured to write nothing beyond the current line (and Ctrl-L's clear screen,
+/// when asked): no color, no bracketed-paste or synchronized-output modes, and no
+/// cursor-position query. A pasted block, or lines typed ahead, run line by line as before:
+/// bracketed paste is off, so each Enter ends a line, and the `buffer-redux` feature keeps the
+/// bytes read past one Enter for the next `readline`. Its recall holds the persisted history
+/// when history is on. `None` if the terminal cannot be set up; the caller then reads plainly.
 #[cfg(not(target_family = "wasm"))]
 fn line_editor() -> Option<rustyline::DefaultEditor> {
     use rustyline::config::Configurer;

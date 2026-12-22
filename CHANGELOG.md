@@ -8,7 +8,8 @@ read each line through a line editor ([`rustyline`](https://crates.io/crates/rus
 `Ctrl-D` at an empty line or `Ctrl-C` ends the session. Before, the arrow keys put escape codes
 such as `^[[A` into the line, which then failed as an unknown command. History is shared with
 the full-screen REPL: with `history on`, both read `~/.ikigai/history` at start and append
-each line to it. The editor redraws only the current line and writes no color. It is used
+each line to it. The editor redraws only the current line (and clears the screen on
+`Ctrl-L`), writes no color, and runs each line of a pasted block in turn, as before. It is used
 only when stdin and stdout are both terminals and `TERM` is not `dumb`; piped and scripted
 input is read exactly as before, so transcripts and replays are byte-identical
 (`tests/line_editor.rs`).

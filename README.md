@@ -211,8 +211,8 @@ a line editor ([`rustyline`](https://crates.io/crates/rustyline)): `↑`/`↓` s
 history, `←`/`→`/`Home`/`End` move along the line, `Ctrl-R` searches history, and `Ctrl-D`
 at an empty line (or `Ctrl-C`) ends the session. Its history is the full-screen REPL's: with
 `history on`, both load `~/.ikigai/history` at start and append each line to it, so a line
-typed in one is there in the other. The editor redraws only the line being typed and writes no
-color. With `TERM=dumb`, or with stdin or stdout a pipe or a file (`-c`, a script, a replay),
+typed in one is there in the other. The editor redraws only the line being typed (`Ctrl-L`
+clears the screen when you ask), writes no color, and runs each line of a pasted block in turn. With `TERM=dumb`, or with stdin or stdout a pipe or a file (`-c`, a script, a replay),
 lines are read as they always were, byte for byte.
 
 ```

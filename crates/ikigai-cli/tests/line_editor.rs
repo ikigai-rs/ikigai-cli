@@ -214,30 +214,115 @@ fn a_terminal_recalls_the_shared_history_and_edits_the_line() {
     session.wait_for("error: unknown command `recalled-from-the-tui`", 2);
     session.wait_for("ikigai> ", 4);
 
+    // A line longer than the terminal's 80 columns wraps, typed and then recalled: the redraw
+    // moves the cursor up or down between the rows of that one line.
+    let long = format!("source urn:iki:fn:toUpper{}", " wrap".repeat(20));
+    let answer = "WRAP ".repeat(20);
+    let answer = answer.trim_end();
+    assert!(long.len() + "ikigai> ".len() > 80);
+    session.type_keys(format!("{long}\r").as_bytes());
+    session.wait_for(answer, 1);
+    session.wait_for("ikigai> ", 5);
+    // Recalled, then Home (up to the prompt's row) and End (back down) on the wrapped line.
+    session.type_keys(&[UP, HOME, END, b"\r"].concat());
+    session.wait_for(answer, 2);
+    session.wait_for("ikigai> ", 6);
+
     session.type_keys(CTRL_D);
     let (output, screen) = session.finish();
     // A line failed, so the session's exit code is 1, as before.
     assert_eq!(output.status.code(), Some(1), "{screen}");
     // No escape sequence reached the evaluator.
     assert!(!screen.contains("unknown command `\u{1b}"), "{screen}");
-    // Nothing but line-local control: every control sequence written erases the current line
-    // (`K`) or moves along it (`C`, `D`). No color, no mode switch, no other line touched.
+    // Nothing but line-local control: every control sequence written erases to the end of the
+    // line (`K`) or moves the cursor within the line being typed, left or right (`C`, `D`), or
+    // up or down between the rows of a line that wraps past 80 columns (`A`, `B`). No color, no
+    // mode switch, no screen clear.
     let sequences = control_sequences(&screen);
-    assert!(
-        !sequences.is_empty(),
-        "the editor redrew nothing: {screen:?}"
-    );
     for sequence in &sequences {
         assert!(
-            sequence == "\u{1b}[K" || sequence.ends_with('C') || sequence.ends_with('D'),
+            line_local(sequence),
             "{sequence:?} written to the terminal: {screen:?}"
+        );
+    }
+    for kind in ['K', 'C', 'D', 'A', 'B'] {
+        assert!(
+            sequences.iter().any(|s| s.ends_with(kind)),
+            "no `ESC [ … {kind}` was written, so the case is not covered: {sequences:?}"
         );
     }
     assert_eq!(
         history(&home),
-        "recalled-from-the-tui\nrecalled-from-the-tui\nhelp\nrecalled-from-the-tui\n",
+        format!(
+            "recalled-from-the-tui\nrecalled-from-the-tui\nhelp\nrecalled-from-the-tui\n{long}\n{long}\n"
+        ),
         "each line is appended to the shared history"
     );
+}
+
+/// Lines pasted into the terminal in one write all run, as they did with `read_line` (rework of
+/// PR 808): rustyline reads the terminal through a buffer, and without its `buffer-redux`
+/// feature the bytes after the first Enter were dropped with that buffer at the end of
+/// `readline`, so only the first pasted line ran.
+#[test]
+fn lines_pasted_in_one_write_are_each_evaluated() {
+    let home = scratch("paste");
+    let mut session = Session::start(ikigai(&home, "xterm", &["--plain"]), true);
+    session.wait_for("ikigai> ", 1);
+    session.type_keys(b"help\rnot-a-command-1\rhelp\rnot-a-command-2\r");
+    session.wait_for("error: unknown command `not-a-command-2`", 1);
+    session.wait_for("ikigai> ", 5);
+    session.type_keys(CTRL_D);
+    let (output, screen) = session.finish();
+    assert_eq!(output.status.code(), Some(1), "{screen}");
+    assert_eq!(screen.matches("commands:").count(), 2, "{screen:?}");
+    assert_eq!(
+        screen
+            .matches("error: unknown command `not-a-command-1`")
+            .count(),
+        1,
+        "{screen:?}"
+    );
+}
+
+/// Lines typed ahead, each its own write sent without waiting for the answer to the one
+/// before, all run in order: whether they arrive while `readline` is reading or while the line
+/// before is being evaluated, none is dropped.
+#[test]
+fn lines_typed_ahead_of_the_answer_are_each_evaluated() {
+    let home = scratch("type-ahead");
+    let mut session = Session::start(ikigai(&home, "xterm", &["--plain"]), true);
+    session.wait_for("ikigai> ", 1);
+    for line in [
+        b"help\r".as_slice(),
+        b"not-a-command-1\r",
+        b"help\r",
+        b"not-a-command-2\r",
+    ] {
+        session.type_keys(line);
+    }
+    session.wait_for("error: unknown command `not-a-command-2`", 1);
+    session.wait_for("ikigai> ", 5);
+    session.type_keys(CTRL_D);
+    let (output, screen) = session.finish();
+    assert_eq!(output.status.code(), Some(1), "{screen}");
+    assert_eq!(screen.matches("commands:").count(), 2, "{screen:?}");
+    let first = screen
+        .find("error: unknown command `not-a-command-1`")
+        .expect("the second line ran");
+    let last = screen
+        .find("error: unknown command `not-a-command-2`")
+        .expect("the fourth line ran");
+    assert!(first < last, "in order: {screen:?}");
+}
+
+/// A CSI that stays on the line being typed: `ESC [`, an optional count, then erase to end of
+/// line (`K`) or a cursor move up, down, right or left (`A`, `B`, `C`, `D`).
+fn line_local(sequence: &str) -> bool {
+    sequence
+        .strip_prefix("\u{1b}[")
+        .and_then(|rest| rest.strip_suffix(['A', 'B', 'C', 'D', 'K']))
+        .is_some_and(|count| count.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Every escape sequence in `screen`: a CSI (`ESC [`, parameters, one final byte) whole, any

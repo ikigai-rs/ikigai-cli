@@ -147,8 +147,10 @@ crossterm = "0.29.0"
 # The line REPL's line editor (ledger #5191): history recall, movement along the line and
 # Ctrl-R search when stdin and stdout are both terminals. Default features off: history is kept
 # by ikigai-embedded's `load_history`/`append_history`, shared with the full-screen REPL, not in
-# rustyline's own file, and no custom bindings are used.
-rustyline = { version = "19", default-features = false }
+# rustyline's own file, and no custom bindings are used. `buffer-redux` keeps what the terminal
+# read past one Enter for the next line, so a pasted block or lines typed ahead all run;
+# without it those bytes are dropped (kkawakam/rustyline#690).
+rustyline = { version = "19", default-features = false, features = ["buffer-redux"] }
 
 # `poll` and `FIONREAD` on stdin, so a `-c` batch can tell a stdin that is already at its end
 # with nothing (a closed empty pipe) from one with bytes waiting, WITHOUT reading it (ledger
