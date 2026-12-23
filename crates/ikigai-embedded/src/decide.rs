@@ -1296,7 +1296,7 @@ mod endpoint_tests {
             String::from_utf8(rep.bytes.to_vec()).unwrap()
         };
         // The same assertion on this booking's OTHER link: refused, and the challenge is spent.
-        let (_, decline) = w.valid("decline");
+        let decline = mint_token(ID, "decline", exp, &w.key);
         let other = post("decline", &decline);
         assert!(
             other.contains("\r\nLocation: ?outcome=passkey\r\n"),
