@@ -114,13 +114,18 @@ fn refusal(status: u16, kind: &str, message: &str) -> Response {
     Response::new(status, JSON, body.into_bytes())
 }
 
-/// The answer to a kernel error: its status and its typed JSON.
+/// The answer to a kernel error: its status, typed JSON and any stated retry delay.
 fn error_response(e: &Error) -> Response {
-    Response::new(
+    let response = Response::new(
         ikigai_web::error_status(e),
         JSON,
         ikigai_web::error_json(e).into_bytes(),
-    )
+    );
+    if let Some(seconds) = ikigai_web::retry_after_seconds(e) {
+        response.with_header("Retry-After", &seconds.to_string())
+    } else {
+        response
+    }
 }
 
 /// Whether `method` reads: GET, or HEAD, which is GET answered with the head alone.
