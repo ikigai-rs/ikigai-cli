@@ -93,6 +93,22 @@ config home) and the durable store (`store = true`) open only in such a build:
 cargo install --locked ikigai-cli --features quic,rocksdb
 ```
 
+A build with `rocksdb` (or `store`) needs a C++ compiler, its standard library headers,
+and libclang for bindgen. Install the tools for your OS:
+
+- **Debian, Ubuntu, and Pop!_OS** — Run `sudo apt install build-essential clang libclang-dev`.
+  If `c++` is Clang, run `clang++ -v` and look for `Selected GCC installation`.
+  Install `libstdc++-N-dev` where `N` is the GCC major version at the end of that path.
+  For example, if the path ends in `/14`, run `sudo apt install libstdc++-14-dev`.
+- **Fedora and RHEL** — Run `sudo dnf install gcc-c++ clang-devel`.
+- **macOS** — Run `xcode-select --install` to install the Xcode Command Line Tools.
+
+If a build with `rocksdb` fails with `fatal error: 'memory' file not found` or
+`fatal error: 'cstdint' file not found`, the compiler cannot find the C++ standard library
+headers. Follow the steps above for your OS to install the missing headers, then retry.
+If an error starts with `Unable to find libclang`, libclang is missing or bindgen cannot find it.
+Install the packages or tools listed above for your OS, then retry.
+
 A build without `rocksdb` refuses to start when `browse.root` is configured, exits with status 2
 and prints the command to reinstall with. It does not open or change the store directory, so an
 archive an older release wrote is used again after that reinstall.
