@@ -13,13 +13,16 @@ jobs:
       macos: true
       # `ikigai-engine` is documented as compiling to wasm32 — ikigai-web-demo runs the
       # kernel in a browser — and that check now runs in its own repo
-      # (github.com/ikigai-rs/ikigai-engine), with the crate. What stays here is the member the
-      # same demo takes from this workspace: `ikigai-time`, whose `urn:time:*` runs in the
-      # browser on a `Date.now()`-backed clock and whose wasm32 face is cfg-gated (no
-      # `ThreadTimer`, no `Instant`). It does not hold for the whole workspace (quinn, tokio,
-      # the transports), so the job is scoped to that one member.
+      # (github.com/ikigai-rs/ikigai-engine), with the crate. What stays here is the two members
+      # browser builds take from this workspace:
+      # - `ikigai-time`, whose `urn:time:*` runs in the browser on a `Date.now()`-backed clock
+      #   and whose wasm32 face is cfg-gated (no `ThreadTimer`, no `Instant`);
+      # - `ikigai-wire`, the codec a browser peer speaks, with the `traceparent` parser
+      #   (ledger #5115). It has no I/O and no cfg gate, so this is what keeps it that way.
+      # It does not hold for the whole workspace (quinn, tokio, the transports), so the job is
+      # scoped to those two.
       wasm-lib: true
-      wasm-packages: "ikigai-time"
+      wasm-packages: "ikigai-time ikigai-wire"
       # `ci / no default features` (ledger #1543): clippy, test and doc across the workspace
       # with `--no-default-features`. Off, nothing built `ikigai-cli` without `embedded`, and
       # that build (the stub binary, alone or with `quic`, `web` or `ipc`) went 43 errors deep
