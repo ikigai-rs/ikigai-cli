@@ -13,7 +13,7 @@ use ikigai_web::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DATA: &[u8] = b"0123456789";
 struct File;
@@ -42,6 +42,7 @@ struct Resource {
     described: Arc<AtomicUsize>,
     produced: Arc<AtomicUsize>,
     held: Arc<AtomicUsize>,
+    quiet: Arc<std::sync::Mutex<Option<ByteStream>>>,
 }
 
 #[async_trait]
@@ -61,6 +62,7 @@ impl Endpoint for Resource {
     async fn invoke_body(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation<Body>> {
         self.seen.lock().unwrap().push(inv.capability.clone());
         let body = match inv.request.target.as_str() {
+            "urn:t:quiet" => Body::once(self.quiet.lock().unwrap().take().unwrap()),
             "urn:t:slow" => Body::once(futures::stream::unfold(0, |i| async move {
                 if i == 8 {
                     return None;
@@ -103,7 +105,7 @@ impl Endpoint for Resource {
 fn kernel(resource: Resource) -> Arc<Kernel> {
     let mut space = EndpointSpace::new();
     for name in [
-        "doc", "file", "stream", "large", "private", "broken", "slow", "caller",
+        "doc", "file", "stream", "large", "private", "broken", "slow", "caller", "quiet",
     ] {
         space = space.bind(Exact::new(format!("urn:t:{name}")), resource.clone());
     }
@@ -139,16 +141,28 @@ async fn parse(raw: &str) -> HttpRequest {
 }
 
 async fn wire(answer: http::Response<HttpDoorBody>) -> String {
-    let mut out = Vec::new();
-    write_http_door_answer(
-        &mut out,
-        http::Version::HTTP_11,
-        answer,
-        &EdgeConfig::default(),
-    )
-    .await
-    .unwrap();
+    let (result, out) = write_to_client(answer, &config()).await;
+    result.unwrap();
     String::from_utf8(out).unwrap()
+}
+
+async fn write_to_client(
+    answer: http::Response<HttpDoorBody>,
+    cfg: &EdgeConfig,
+) -> (std::io::Result<()>, Vec<u8>) {
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let mut out = Vec::new();
+    let (result, read) = tokio::join!(
+        async {
+            let result =
+                write_http_door_answer(&mut server, http::Version::HTTP_11, answer, cfg).await;
+            drop(server);
+            result
+        },
+        client.read_to_end(&mut out)
+    );
+    read.unwrap();
+    (result, out)
 }
 
 // HTTP field names are case insensitive and the two writers order fields differently.
@@ -360,10 +374,8 @@ async fn writer_leaves_a_failed_stream_incomplete() {
     let answer = door
         .answer_at(req, Iri::parse("urn:t:broken").unwrap())
         .await;
-    let mut out = Vec::new();
-    write_http_door_answer(&mut out, http::Version::HTTP_11, answer, &config())
-        .await
-        .unwrap_err();
+    let (result, out) = write_to_client(answer, &config()).await;
+    result.unwrap_err();
     assert!(out.ends_with(b"\r\n\r\n4\r\npart\r\n"));
 }
 
@@ -402,10 +414,8 @@ async fn slow_producer_outlives_write_timeout() {
     let door = HttpDoor::new(kernel(Resource::default()), public_cap(), cfg.clone());
     let req = parse("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").await;
     let answer = door.answer_at(req, Iri::parse("urn:t:slow").unwrap()).await;
-    let mut out = Vec::new();
-    write_http_door_answer(&mut out, http::Version::HTTP_11, answer, &cfg)
-        .await
-        .unwrap();
+    let (result, out) = write_to_client(answer, &cfg).await;
+    result.unwrap();
     assert!(out.ends_with(format!("{}0\r\n\r\n", "1\r\nx\r\n".repeat(8)).as_bytes()));
 }
 
@@ -441,9 +451,11 @@ async fn http10_stream_ends_at_close() {
         .answer_at(req, Iri::parse("urn:t:stream").unwrap())
         .await;
     let mut out = Vec::new();
-    write_http_door_answer(&mut out, version, answer, &cfg)
+    write_http_door_answer(&mut server, version, answer, &cfg)
         .await
         .unwrap();
+    drop(server);
+    client.read_to_end(&mut out).await.unwrap();
     let raw = String::from_utf8(out).unwrap();
     assert!(raw.starts_with("HTTP/1.0 200 "));
     assert!(common::header(&raw, "transfer-encoding").is_none(), "{raw}");
@@ -517,4 +529,86 @@ async fn buffered_writer_flushes_while_the_producer_waits() {
         assert_eq!(&buf[..6], b"1\r\nx\r\n");
     }
     writer.await.unwrap().unwrap();
+}
+
+async fn quiet_stream() -> (
+    tokio::io::DuplexStream,
+    futures::channel::mpsc::UnboundedSender<ikigai_core::Result<Bytes>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let resource = Resource::default();
+    *resource.quiet.lock().unwrap() = Some(Box::pin(rx));
+    let cfg = config();
+    let door = HttpDoor::new(kernel(resource), public_cap(), cfg.clone());
+    let req = parse("GET /quiet HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let answer = door
+        .answer_at(req, Iri::parse("urn:t:quiet").unwrap())
+        .await;
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    tx.unbounded_send(Ok(Bytes::from_static(b"x"))).unwrap();
+    let writer = tokio::spawn(async move {
+        write_http_door_answer(&mut server, http::Version::HTTP_11, answer, &cfg).await
+    });
+    let mut received = Vec::new();
+    while !received.ends_with(b"\r\n\r\n1\r\nx\r\n") {
+        received.push(client.read_u8().await.unwrap());
+    }
+    (client, tx, writer)
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_drops_quiet_producer() {
+    let (client, tx, writer) = quiet_stream().await;
+    drop(client);
+    tokio::time::timeout(std::time::Duration::from_secs(1), writer)
+        .await
+        .expect("writer missed disconnect")
+        .unwrap()
+        .unwrap_err();
+    assert!(tx.is_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn connected_client_receives_resumed_stream() {
+    let (mut client, tx, writer) = quiet_stream().await;
+    client
+        .write_all(b"GET /ignored HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(config().write_timeout * 2).await;
+    tx.unbounded_send(Ok(Bytes::from_static(b"y"))).unwrap();
+    drop(tx);
+    writer.await.unwrap().unwrap();
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"1\r\ny\r\n0\r\n\r\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn half_close_ends_quiet_stream() {
+    let (mut client, tx, writer) = quiet_stream().await;
+    client.shutdown().await.unwrap();
+    let error = writer.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(tx.is_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn extra_input_is_bounded_across_producer_pauses() {
+    let (mut client, tx, writer) = quiet_stream().await;
+    let input = [0; 32 * 1024];
+    client.write_all(&input).await.unwrap();
+    tx.unbounded_send(Ok(Bytes::from_static(b"y"))).unwrap();
+    let mut chunk = [0; 6];
+    client.read_exact(&mut chunk).await.unwrap();
+    assert_eq!(&chunk, b"1\r\ny\r\n");
+    client.write_all(&input).await.unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), writer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(tx.is_closed());
 }

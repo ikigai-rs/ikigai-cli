@@ -6,7 +6,8 @@ Additive: a patch release.
 
 - Hosts with their own router can use `HttpDoor::answer_at` to answer a fully read request
   for a chosen IRI under their `CapFn`. The returned `HttpDoorBody` streams through
-  `http_body::Body` or `write_http_door_answer` on a plain socket (ledger #5236).
+  `http_body::Body`. On a plain socket, pass the version from `read_request_with_version`
+  to `write_http_door_answer` for HTTP/1.0 or HTTP/1.1 framing (ledger #5236).
 
 - HTTP/1.1 now uses the same bounded lingering close as a header timeout when it answers
   before reading the whole request body (ledger #2871). A client still sending can read a

@@ -173,10 +173,10 @@ impl Tracker {
 }
 
 /// Use the listener's write deadline without tracking reads for keep-alive.
-pub(crate) fn guarded_writer<S: AsyncWrite + Unpin>(
+pub(crate) fn guarded_writer<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     write_timeout: Duration,
-) -> impl AsyncWrite + Unpin + '_ {
+) -> impl AsyncRead + AsyncWrite + Unpin + '_ {
     Guarded {
         io,
         tracker: None,

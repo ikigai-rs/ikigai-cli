@@ -215,7 +215,8 @@ Build an `HttpDoor` once. Give it the fully read request and the IRI your router
 Check untrusted text before using it to build an IRI. The request path cannot override
 your choice. `CapFn` supplies all permissions. The host's `principal_fn` names the caller
 as on the listener. Admission, the around hook, negotiation, preconditions, error pages,
-global security headers and CORS still apply.
+global security headers and CORS still apply. For its own pages sent with `write_answer`,
+the host supplies its own admission checks, security headers and CORS policy.
 
 The host owns the connection limit. `answer_at` does not apply `max_connections`, so this
 example uses a semaphore. Each task handles one connection and drops it on error.
@@ -263,7 +264,9 @@ Like [the plain reader](#a-door-with-its-own-router), bound the head to 64 KiB, 
 reading. After decoding a body, correct or remove `Content-Length`. The call checks the
 byte limit again and refuses a short body before admission. Intake is complete, so the
 listener's unread-body marker stays private. `http::Response<HttpDoorBody>` streams
-through `http_body::Body`, including byte ranges.
+through `http_body::Body`, including byte ranges. While waiting for a producer,
+`write_http_door_answer` ends the write and drops the stream if the client closes
+its sending side, even when the client can still receive data.
 
 These features belong to the listener.
 

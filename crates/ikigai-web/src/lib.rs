@@ -4403,10 +4403,13 @@ fn now_rfc3339() -> String {
 /// unknown length end at connection close. HTTP/1.1 uses chunks for those streams.
 /// [`EdgeConfig::write_timeout`] bounds each write or flush stall. Progress resets
 /// the deadline and time waiting for the producer does not count.
+/// While waiting for the producer, the writer discards up to 64 KiB of extra input
+/// without answering it. Reaching that limit, a read error or the client closing
+/// its sending side ends the write with an error and drops the producer.
 /// Like [`write_answer`], this sends `Connection: close`. HEAD is already handled.
 /// Pass the answer with its framing intact and close the socket even on failure.
 /// A chunked response ends with a final chunk only on success.
-pub async fn write_http_door_answer<S: AsyncWrite + Unpin>(
+pub async fn write_http_door_answer<S: AsyncRead + AsyncWrite + Unpin>(
     sock: &mut S,
     version: http::Version,
     answer: http::Response<HttpDoorBody>,
@@ -4444,31 +4447,29 @@ async fn write_within<S: AsyncWrite + Unpin>(
         fields.iter().map(|(k, v)| (*k, v.as_bytes())),
         false,
     );
-    let body = if resp.head_only {
-        Vec::new()
-    } else {
-        resp.body
-    };
-    let body = http_body_util::Full::new(bytes::Bytes::from(body));
-    tokio::time::timeout(limit, write_frames(sock, head, body, false))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "response write took too long")
-        })?
+    tokio::time::timeout(limit, async {
+        sock.write_all(&head).await?;
+        if !resp.head_only {
+            sock.write_all(&resp.body).await?;
+        }
+        sock.flush().await
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "response write took too long")
+    })?
 }
 
-async fn write_frames<S: AsyncWrite + Unpin, B>(
+async fn write_frames<S: AsyncRead + AsyncWrite + Unpin>(
     sock: &mut S,
     head: Vec<u8>,
-    mut body: B,
+    mut body: HttpDoorBody,
     chunked: bool,
-) -> std::io::Result<()>
-where
-    B: http_body::Body<Data = bytes::Bytes> + Unpin,
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
+) -> std::io::Result<()> {
     use http_body_util::BodyExt;
     sock.write_all(&head).await?;
+    // One request per connection. Bound discarded input across all producer pauses.
+    let mut remaining = LINGER_BYTES;
     loop {
         // Flush buffered bytes before waiting on a slow producer.
         let next = tokio::select! {
@@ -4476,7 +4477,10 @@ where
             frame = body.frame() => frame,
             _ = std::future::ready(()) => {
                 sock.flush().await?;
-                body.frame().await
+                tokio::select! {
+                    frame = body.frame() => frame,
+                    error = watch_disconnect(sock, &mut remaining) => return Err(error),
+                }
             }
         };
         let Some(frame) = next else { break };
@@ -4496,6 +4500,26 @@ where
         sock.write_all(b"0\r\n\r\n").await?;
     }
     sock.flush().await
+}
+
+// Canceled when a frame arrives. Charge each successful read before awaiting again.
+async fn watch_disconnect(
+    sock: &mut (impl AsyncRead + Unpin),
+    remaining: &mut usize,
+) -> std::io::Error {
+    let mut discard = [0; 1024];
+    while *remaining > 0 {
+        let room = (*remaining).min(discard.len());
+        match sock.read(&mut discard[..room]).await {
+            Ok(0) => return std::io::ErrorKind::UnexpectedEof.into(),
+            Ok(n) => *remaining -= n,
+            Err(error) => return error,
+        }
+    }
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "too much input after the request",
+    )
 }
 
 /// HTTP/1 framing for the plain-socket writers.
