@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-Additive: a patch release.
+A patch release.
 
+- A `PATCH` with an unsupported or missing `Content-Type` and a failing precondition now
+  returns `415 Unsupported Media Type` with `Accept-Patch` instead of `412 Precondition Failed`.
+  Retrying with a current ETag could never make that patch succeed (ledger #5234).
 - HTTP/1.1 now uses the same bounded lingering close as a header timeout when it answers
   before reading the whole request body (ledger #2871). A client still sending can read a
   `413` or an upload refusal to the end without a connection reset on macOS.
