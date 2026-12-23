@@ -723,6 +723,52 @@ capability model:
   calendar), so even a valid cross-object address exposes only what is meant to be
   public.
 
+## HTTP conformance suite
+
+Run `cargo test -p ikigai-web --locked --test conformance -- --nocapture` to see
+web-lib's expected failures. The workspace test jobs run the same integration test.
+[Version 1](tests/conformance/cases.json) follows
+[the serving rules in section 2](https://github.com/ikigai-rs/ikigai-http/blob/main/docs/research/http-consistency.md).
+Replay the array in order against one fresh server. Later requests use earlier
+responses and state. These sequential checks do not establish atomicity under races.
+
+### Supply an adapter
+
+Mount the following resources with public access, CORS closed, the HTML security
+headers and a write origin check allowing `https://door.example`. Bind the server
+to `127.0.0.1:0`, read its bound address and keep that listener open for the run.
+See [the web-lib adapter](tests/conformance/main.rs) and [listener setup](tests/common/mod.rs).
+
+| Path | Initial state and behavior |
+|---|---|
+| `/test/faces` | Read-only, never expires. Offer `text/plain` (default, `one`), `application/json` (`{"value":"one"}`) and `text/turtle` (`<urn:s> <urn:p> "one" .`) in that order, without a trailing newline. |
+| `/test/json` | Volatile, readable and writable. Start with `{"value":"one","keep":true}`. Default to JSON. The plain text view is the value string alone. Count every write invocation and return the stored JSON on success. |
+| `/test/graph` | Read and replace an initially empty N-Triples graph. Return the stored graph on success. The server applies SPARQL 1.1 Update. The fixture uses just one ground triple. |
+| `/test/limited` | Every read hits a quota with 1,500 ms left. The HTTP response should specify a two-second wait. |
+| `/test/send` | Write only. Count every endpoint invocation, including attempted reads, and return plain text `sent` on a write. Metadata lookup does not count. |
+
+For Rust, copy [runner.rs](tests/conformance/runner.rs) and `cases.json` together
+under `tests/conformance/`. Copy [wire.rs](tests/common/wire.rs) as
+`tests/conformance/common.rs`. Use Serde with derive, serde_json and Tokio with
+networking, I/O utilities, time and test runtime support. In that directory's
+`main.rs`, declare `mod common;` and `mod runner;`. After startup, call
+`runner::run(addr, || (json_writes(), send_calls()), &[]).await` from a Tokio test.
+Both counters are cumulative and start at zero. Stop the server after replay.
+Keep known failures local to the adapter as triples of case ID, observed difference
+and reason. A changed difference or unexpected pass fails the test.
+
+Other runners can consume the ASCII, LF-only JSON directly. Check `version` first.
+Send each request on a fresh HTTP/1.1 connection with Host, Connection close and
+the body length in bytes. The Rust runner reads to EOF and expects unchunked UTF-8
+fixtures so it can detect even stray bytes after HEAD. Check status and all
+required and forbidden fields by case-insensitive name. Compare media types
+without parameters, list fields as sets (allow extra Vary names), and other
+values exactly. `capture` saves a strong ETag including quotes for `${name}`
+in later headers. Body predicates check exact text, a trimmed line, all listed
+substrings, structural JSON equality, nonempty text or a problem document with
+a URI-like type and a title containing words. Check `writes` and `calls` after the
+response when present.
+
 ## Build
 
 Native, opt-in behind the CLI's `web` feature (it pulls **tokio**; the default and

@@ -4,6 +4,9 @@
 
 Additive: a patch release.
 
+- Added version 1 of the HTTP conformance suite (ledger #4237). The Rust runner
+  replays shared cases against a fresh web-lib listener in CI. The README describes
+  the reference resources and adapter. Serving behavior is unchanged.
 - Hosts with their own router can use `HttpDoor::answer_at` to answer a fully read request
   for a chosen IRI under their `CapFn`. The returned `HttpDoorBody` streams through
   `http_body::Body`. On a plain socket, pass the version from `read_request_with_version`
