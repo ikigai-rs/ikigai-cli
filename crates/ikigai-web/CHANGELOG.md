@@ -7,6 +7,14 @@ A patch release.
 - A `PATCH` with an unsupported or missing `Content-Type` and a failing precondition now
   returns `415 Unsupported Media Type` with `Accept-Patch` instead of `412 Precondition Failed`.
   Retrying with a current ETag could never make that patch succeed (ledger #5234).
+- Added version 1 of the HTTP conformance suite (ledger #4237). The Rust runner
+  replays shared cases against a fresh web-lib listener in CI. The README describes
+  the reference resources and adapter. Serving behavior is unchanged.
+- Hosts with their own router can use `HttpDoor::answer_at` to answer a fully read request
+  for a chosen IRI under their `CapFn`. The returned `HttpDoorBody` streams through
+  `http_body::Body`. On a plain socket, pass the version from `read_request_with_version`
+  to `write_http_door_answer` for HTTP/1.0 or HTTP/1.1 framing (ledger #5236).
+
 - HTTP/1.1 now uses the same bounded lingering close as a header timeout when it answers
   before reading the whole request body (ledger #2871). A client still sending can read a
   `413` or an upload refusal to the end without a connection reset on macOS.

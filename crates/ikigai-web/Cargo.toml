@@ -58,6 +58,7 @@ futures-core = "0.3"
 libc = { workspace = true }
 
 [dev-dependencies]
+serde = { workspace = true }
 futures = { workspace = true }
 # The upload tests spill through the real file-backed facility, as the `ikigai` binary does.
 ikigai-fs = { workspace = true }

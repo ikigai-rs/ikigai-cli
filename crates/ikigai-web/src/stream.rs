@@ -280,9 +280,9 @@ impl Sending {
         }
     }
 
-    /// The number of bytes this sends, when it is known: its `Content-Length`.
+    /// The bytes still to send, initially the Content-Length when known.
     pub(crate) fn length(&self) -> Option<u64> {
-        self.length
+        self.length.map(|len| len - self.sent)
     }
 
     /// The next chunk to write, `None` at a whole end, or the failure that ends it short.
@@ -336,7 +336,7 @@ impl Sending {
 /// A streamed answer that failed part-way: the producer's error, or a body that did not hold
 /// to its length. Logged once, here, because the client only sees the connection close.
 #[derive(Debug)]
-pub(crate) struct StreamFailed(ikigai_core::Error);
+pub struct StreamFailed(ikigai_core::Error);
 
 fn failed(error: ikigai_core::Error) -> StreamFailed {
     eprintln!("ikigai-web: a streamed answer ended part-way: {error}");

@@ -15,12 +15,16 @@ wire layer.
 ```
 
 ```rust
-use std::sync::Arc;
-// Serve under the default edge policy (strict security headers, CORS closed).
-ikigai_web::serve(kernel, ikigai_web::public_cap(), addr).await?;
+use ikigai_web::{CapFn, EdgeConfig};
+use std::{net::SocketAddr, sync::Arc};
 
-// …or configure the edge policy + routes.
-ikigai_web::serve_with(kernel, cap_fn, addr, config).await?;
+async fn serve(kernel: Arc<ikigai_core::Kernel>, addr: SocketAddr,
+               policy: Option<(CapFn, EdgeConfig)>) -> std::io::Result<()> {
+    match policy {
+        None => ikigai_web::serve(kernel, ikigai_web::public_cap(), addr).await,
+        Some((cap_fn, config)) => ikigai_web::serve_with(kernel, cap_fn, addr, config).await,
+    }
+}
 ```
 
 From the CLI: `ikigai serve --http <port>` (loopback — front it with TLS at your
@@ -192,6 +196,8 @@ line when the rest cannot be parsed), and the busy door's `503`.
 
 ### A door with its own router
 
+For resource answers alongside your own pages, see [Keep your own router](#keep-your-own-router).
+
 A door that routes for itself (the layer host's HTTPS front, say) reads with `read_request` and
 answers with `write_response` or `write_answer`, so the parsing, the bounds and the head are
 this crate's in every door. Every header such a door sets on its `Response` is checked before
@@ -202,6 +208,73 @@ the other hop-by-hop headers). A refused response is not written at all: the wri
 `InvalidInput` error carrying the `HeaderRefusal`, and the door decides what the client hears
 (`Response::check` asks first). `write_answer` takes the request's method and answers a `HEAD`
 with the head alone, as the routed adapter does.
+
+## Keep your own router
+
+Build an `HttpDoor` once. Give it the fully read request and the IRI your router chose.
+Check untrusted text before using it to build an IRI. The request path cannot override
+your choice. `CapFn` supplies all permissions. The host's `principal_fn` names the caller
+as on the listener. Admission, the around hook, negotiation, preconditions, error pages,
+global security headers and CORS still apply. For its own pages sent with `write_answer`,
+the host supplies its own admission checks, security headers and CORS policy.
+
+The host owns the connection limit. `answer_at` does not apply `max_connections`, so this
+example uses a semaphore. Each task handles one connection and drops it on error.
+
+```rust
+use ikigai_core::{Iri, Kernel};
+use ikigai_web::{accept_next, public_cap, read_request_with_version, write_answer,
+                 write_http_door_answer, EdgeConfig, HttpDoor, Response};
+use std::{io, sync::Arc};
+use tokio::{net::TcpListener, sync::Semaphore};
+
+async fn host(listener: TcpListener, kernel: Arc<Kernel>) -> io::Result<()> {
+    let config = EdgeConfig::default();
+    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let door = HttpDoor::new(kernel, public_cap(), config.clone());
+    loop {
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let (mut socket, peer) = accept_next(&listener).await?;
+        let (door, config) = (door.clone(), config.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Some((req, version)) =
+                read_request_with_version(&mut socket, Some(peer.ip()), &config).await?
+            else {
+                return Ok(());
+            };
+            let page = match req.path.as_str() {
+                "/about" if matches!(req.method.as_str(), "GET" | "HEAD") =>
+                    Response::new(200, "text/plain", b"About this site".to_vec()),
+                "/news" => {
+                    let target = Iri::parse("urn:site:news").unwrap();
+                    let answer = door.answer_at(req, target).await;
+                    return write_http_door_answer(&mut socket, version, answer, &config).await;
+                }
+                _ => Response::new(404, "text/plain", b"Page not found".to_vec()),
+            };
+            write_answer(&mut socket, &req.method, page, &config).await
+        });
+    }
+}
+```
+
+Like [the plain reader](#a-door-with-its-own-router), bound the head to 64 KiB, enforce
+`header_timeout` and `body_timeout`, validate framing and enforce `max_body_bytes` while
+reading. After decoding a body, correct or remove `Content-Length`. The call checks the
+byte limit again and refuses a short body before admission. Intake is complete, so the
+listener's unread-body marker stays private. `http::Response<HttpDoorBody>` streams
+through `http_body::Body`, including byte ranges. While waiting for a producer,
+`write_http_door_answer` ends the write and drops the stream if the client closes
+its sending side, even when the client can still receive data.
+
+These features belong to the listener.
+
+- Static and live route tables and their overrides are bypassed.
+- `routes_only` does not restrict host-selected targets.
+- Configured read redirects do not run.
+- The push path does not open an event stream.
+- Uploads are never spilled to disk.
 
 ## The mapping
 
@@ -458,7 +531,9 @@ CORS closed, proxy not trusted**:
 One call adopts the page policy:
 
 ```rust
-let config = EdgeConfig { routes, ..EdgeConfig::html_door(["https://door.example"])? };
+use ikigai_web::{EdgeConfig, RouteTable};
+let routes = RouteTable::default();
+let config = EdgeConfig { routes, ..EdgeConfig::html_door(["https://door.example"]).unwrap() };
 ```
 
 - **The page CSP** (`SecurityHeaders::html_door`, `HTML_DOOR_CSP`): `default-src 'self';
@@ -647,6 +722,52 @@ capability model:
 - **`ik:cap`** is attenuated to the affordance (`…:read:freebusy`, not the whole
   calendar), so even a valid cross-object address exposes only what is meant to be
   public.
+
+## HTTP conformance suite
+
+Run `cargo test -p ikigai-web --locked --test conformance -- --nocapture` to see
+web-lib's expected failures. The workspace test jobs run the same integration test.
+[Version 1](tests/conformance/cases.json) follows
+[the serving rules in section 2](https://github.com/ikigai-rs/ikigai-http/blob/main/docs/research/http-consistency.md).
+Replay the array in order against one fresh server. Later requests use earlier
+responses and state. These sequential checks do not establish atomicity under races.
+
+### Supply an adapter
+
+Mount the following resources with public access, CORS closed, the HTML security
+headers and a write origin check allowing `https://door.example`. Bind the server
+to `127.0.0.1:0`, read its bound address and keep that listener open for the run.
+See [the web-lib adapter](tests/conformance/main.rs) and [listener setup](tests/common/mod.rs).
+
+| Path | Initial state and behavior |
+|---|---|
+| `/test/faces` | Read-only, never expires. Offer `text/plain` (default, `one`), `application/json` (`{"value":"one"}`) and `text/turtle` (`<urn:s> <urn:p> "one" .`) in that order, without a trailing newline. |
+| `/test/json` | Volatile, readable and writable. Start with `{"value":"one","keep":true}`. Default to JSON. The plain text view is the value string alone. Count every write invocation and return the stored JSON on success. |
+| `/test/graph` | Read and replace an initially empty N-Triples graph. Return the stored graph on success. The server applies SPARQL 1.1 Update. The fixture uses just one ground triple. |
+| `/test/limited` | Every read hits a quota with 1,500 ms left. The HTTP response should specify a two-second wait. |
+| `/test/send` | Write only. Count every endpoint invocation, including attempted reads, and return plain text `sent` on a write. Metadata lookup does not count. |
+
+For Rust, copy [runner.rs](tests/conformance/runner.rs) and `cases.json` together
+under `tests/conformance/`. Copy [wire.rs](tests/common/wire.rs) as
+`tests/conformance/common.rs`. Use Serde with derive, serde_json and Tokio with
+networking, I/O utilities, time and test runtime support. In that directory's
+`main.rs`, declare `mod common;` and `mod runner;`. After startup, call
+`runner::run(addr, || (json_writes(), send_calls()), &[]).await` from a Tokio test.
+Both counters are cumulative and start at zero. Stop the server after replay.
+Keep known failures local to the adapter as triples of case ID, observed difference
+and reason. A changed difference or unexpected pass fails the test.
+
+Other runners can consume the ASCII, LF-only JSON directly. Check `version` first.
+Send each request on a fresh HTTP/1.1 connection with Host, Connection close and
+the body length in bytes. The Rust runner reads to EOF and expects unchunked UTF-8
+fixtures so it can detect even stray bytes after HEAD. Check status and all
+required and forbidden fields by case-insensitive name. Compare media types
+without parameters, list fields as sets (allow extra Vary names), and other
+values exactly. `capture` saves a strong ETag including quotes for `${name}`
+in later headers. Body predicates check exact text, a trimmed line, all listed
+substrings, structural JSON equality, nonempty text or a problem document with
+a URI-like type and a title containing words. Check `writes` and `calls` after the
+response when present.
 
 ## Build
 

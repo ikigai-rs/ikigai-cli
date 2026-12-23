@@ -4028,6 +4028,7 @@ dependencies = [
  "ikigai-fs",
  "ikigai-http",
  "libc",
+ "serde",
  "serde_json",
  "tokio",
 ]
