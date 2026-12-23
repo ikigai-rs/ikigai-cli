@@ -4,6 +4,9 @@
 
 Additive: a patch release.
 
+- HTTP/1.1 now uses the same bounded lingering close as a header timeout when it answers
+  before reading the whole request body (ledger #2871). A client still sending can read a
+  `413` or an upload refusal to the end without a connection reset on macOS.
 - `EdgeConfig::around_fn` (an `AroundFn`, with the opaque `Answering`/`Answered` future it
   wraps): a host scopes a per-request value from the `HttpRequest` around the door's answer to
   an admitted request, for example a `tokio::task_local!` set from a header (ledger #5118, door

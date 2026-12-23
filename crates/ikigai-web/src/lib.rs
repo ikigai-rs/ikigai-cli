@@ -8329,6 +8329,42 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// Keep the write half open after the 413. The server must finish at the byte budget
+    /// or, one byte short, at the deadline. Paused time makes the two ends distinguishable.
+    #[tokio::test(start_paused = true)]
+    async fn unread_linger_is_bounded_by_bytes_and_time() {
+        for bytes in [LINGER_BYTES, LINGER_BYTES - 1] {
+            let config = EdgeConfig {
+                max_body_bytes: 64,
+                header_timeout: short(300),
+                ..EdgeConfig::default()
+            };
+            let door = shared(test_kernel(), public_cap(), config, None);
+            let (mut client, server) = tokio::io::duplex(LINGER_BYTES);
+            let peer = std::net::Ipv4Addr::LOCALHOST.into();
+            let serving = tokio::spawn(h1::serve_connection(server, peer, door));
+            let start = tokio::time::Instant::now();
+            client
+                .write_all(b"PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(read_until_closed(&mut client)
+                .await
+                .starts_with("HTTP/1.1 413 "));
+            client.write_all(&vec![7; bytes]).await.unwrap();
+            tokio::time::timeout(short(500), serving)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if bytes == LINGER_BYTES {
+                assert!(start.elapsed().is_zero());
+            } else {
+                assert!(start.elapsed() >= short(300));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_slow_loris_header_trickle_is_cut_off_at_the_deadline_with_408() {
         let addr = start_with(EdgeConfig {

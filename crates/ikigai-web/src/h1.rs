@@ -11,7 +11,7 @@
 //!   `Connection: close`, one request per connection, which is what every client of the door saw
 //!   before the move. So no existing client waits on a connection it expected to close, and a
 //!   browser (which names it) reuses its connections. An answer given before the request body
-//!   was read to its end ([`door::Unread`]) always closes.
+//!   was read to its end ([`door::Unread`]) always closes, lingering as for a `408` below.
 //! - **The header read deadline** is hyper's ([`EdgeConfig::header_timeout`]), which also bounds
 //!   how long a kept connection idles. hyper closes a timed-out connection without a word; the
 //!   door then answers `408` itself when a request had been started (or when the connection
@@ -32,6 +32,7 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -40,7 +41,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// How many bytes of a request still arriving are kept to decide whether it is a `HEAD`.
 const KEPT: usize = 16;
 
-/// The longest the door lingers after a `408` ([`linger`]), or the header deadline when that is
+/// The longest the door lingers after an early answer ([`linger`]), or the header deadline when that is
 /// shorter. A client that reads the answer hangs up at once and ends the linger; this bounds the
 /// one that does not, so a slow-loris holds its slot at most this much longer.
 const LINGER: Duration = Duration::from_secs(2);
@@ -68,7 +69,9 @@ where
         // No `Date`, as before the move.
         .auto_date_header(false);
     let tracker = Tracker::default();
+    let body_unread = AtomicBool::new(false);
     let served = {
+        let body_unread = &body_unread;
         let door = Arc::clone(&shared);
         let service = hyper::service::service_fn(move |req: http::Request<Incoming>| {
             let door = Arc::clone(&door);
@@ -76,6 +79,9 @@ where
                 let keep = asks_keep_alive(req.headers());
                 let mut resp = door::exchange(&door, req, Some(peer)).await;
                 let unread = resp.extensions_mut().remove::<Unread>().is_some();
+                if unread {
+                    body_unread.store(true, Ordering::Relaxed);
+                }
                 if unread || !keep {
                     resp.headers_mut().insert(
                         http::header::CONNECTION,
@@ -94,23 +100,21 @@ where
         builder.serve_connection(io, service).await
     };
     match served {
-        Err(e) if e.is_timeout() => match tracker.owed() {
-            // A request was under way, or none ever came: say why the door is hanging up, then
-            // linger, since a client cut off mid-request is usually still sending it.
-            Some(started) => {
-                let resp = Resp::text(408, "Request Timeout", "request headers took too long");
-                refused(&mut sock, resp, &started, config.write_timeout).await?;
-                let deadline = tokio::time::Instant::now() + config.header_timeout.min(LINGER);
-                linger(&mut sock, deadline, LINGER_BYTES).await;
-                Ok(())
-            }
-            // A kept connection went idle between requests: close it without a word.
-            None => Ok(()),
-        },
-        // Every other end (the client went, a framing error hyper answered, a write that
-        // stalled) leaves no one to tell.
-        _ => Ok(()),
+        Ok(()) if body_unread.load(Ordering::Relaxed) => {}
+        Err(e) if e.is_timeout() => {
+            let Some(started) = tracker.owed() else {
+                // A kept connection went idle between requests.
+                return Ok(());
+            };
+            let resp = Resp::text(408, "Request Timeout", "request headers took too long");
+            refused(&mut sock, resp, &started, config.write_timeout).await?;
+        }
+        _ => return Ok(()),
     }
+    // The client may still be sending the head or body when it gets the answer.
+    let deadline = tokio::time::Instant::now() + config.header_timeout.min(LINGER);
+    linger(&mut sock, deadline, LINGER_BYTES).await;
+    Ok(())
 }
 
 /// Whether the request's `Connection` header names `keep-alive`, in any case.
