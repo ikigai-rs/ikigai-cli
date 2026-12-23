@@ -2139,6 +2139,23 @@ async fn respond(shared: &Shared, req: &HttpRequest, iri: Iri, routing: Option<&
 
     let cap = capability();
 
+    // RFC 9110 §13.2.1: reject an unsupported patch type before evaluating conditions.
+    // Applying the patch (including parsing its body) still waits until they pass.
+    let patch = if req.method == "PATCH" {
+        let Some(strategy) = patch_strategy(req) else {
+            let mut resp = Resp::text(
+                415,
+                "Unsupported Media Type",
+                "no patch strategy for this Content-Type",
+            );
+            advertise_patch(&mut resp);
+            return resp;
+        };
+        Some(strategy)
+    } else {
+        None
+    };
+
     // Write-side preconditions (optimistic concurrency): If-Match / If-None-Match are
     // checked against the resource's CURRENT ETag before the mutation runs — a lost-update
     // guard for Sink and a conditional guard for Delete. Failing → 412 (or 403 if the cap
@@ -2159,13 +2176,12 @@ async fn respond(shared: &Shared, req: &HttpRequest, iri: Iri, routing: Option<&
         }
     }
 
-    // PATCH is read-modify-write: the request Content-Type selects a patch strategy from
-    // the registry, which transforms the current representation before it is Sunk. The
-    // Sink it issues is THIS request — stamped above with `received`, `client` and
-    // `principal` like any other write — with only its content replaced (ledger #520).
-    if req.method == "PATCH" {
+    // PATCH is read-modify-write: the selected strategy transforms the current
+    // representation before it is Sunk. The Sink keeps this request’s provenance
+    // (`received`, `client` and `principal`) like any other write (ledger #520).
+    if let Some(strategy) = patch {
         let shared = !shaped_by_credentials(shared, req, matched, &cap);
-        return apply_patch(config, kernel, request, &cap, req, shared).await;
+        return apply_patch(config, kernel, request, &cap, strategy, &req.body, shared).await;
     }
 
     // THROUGH THE BODY PATH (ledger #2244): the answer as the endpoint produced it, never
@@ -2385,16 +2401,23 @@ fn advertise_patch(resp: &mut Resp) {
 /// The PATCH content-type registry: request `Content-Type` → a patch strategy, extensible
 /// per media type. Today RFC 7396 JSON Merge Patch; json-patch (RFC 6902), SPARQL Update,
 /// LDP, and Solid PATCH are future registry entries (some routed through kernel resources).
-fn patch_strategy(content_type: &str) -> Option<PatchStrategy> {
-    match content_type {
+fn patch_strategy(req: &HttpRequest) -> Option<PatchStrategy> {
+    let ct = req
+        .header("content-type")
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    match ct {
         MERGE_PATCH_JSON => Some(merge_patch_json),
         _ => None,
     }
 }
 
-/// PATCH = read-modify-write. Select a strategy by `Content-Type` (unknown → 415), Source
-/// the current representation (absent → 404, denied → 403), apply the patch (malformed →
-/// 422), and Sink the result — returning it with a fresh `ETag` for chained updates.
+/// PATCH = read-modify-write. Source the current representation (absent → 404, denied → 403),
+/// apply the selected strategy (malformed → 422), and Sink the result — returning it with
+/// a fresh `ETag` for chained updates.
 ///
 /// `sink` is the request the edge built for this PATCH: the Sink of the target, already
 /// carrying the provenance every write carries (`received`, `client`, `principal`) and
@@ -2406,29 +2429,11 @@ async fn apply_patch(
     kernel: &Kernel,
     sink: Request,
     cap: &Capability,
-    req: &HttpRequest,
+    strategy: PatchStrategy,
+    body: &[u8],
     shared: bool,
 ) -> Resp {
     let iri = sink.target.clone();
-    let ct = req
-        .header("content-type")
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim();
-    let strategy = match patch_strategy(ct) {
-        Some(s) => s,
-        None => {
-            let mut resp = Resp::text(
-                415,
-                "Unsupported Media Type",
-                "no patch strategy for this Content-Type",
-            );
-            advertise_patch(&mut resp);
-            return resp;
-        }
-    };
     let current = match kernel
         .issue(Request::new(Verb::Source, iri.clone()), cap)
         .await
@@ -2437,7 +2442,7 @@ async fn apply_patch(
         Ok(repr) => served_content(repr),
         Err(e) => return error_resp(config, &e), // NotFound → 404, Denied → 403
     };
-    let patched = match strategy(&current.bytes, &req.body) {
+    let patched = match strategy(&current.bytes, body) {
         Ok(bytes) => bytes,
         Err(detail) => return Resp::text(422, "Unprocessable Content", &detail),
     };
@@ -6664,6 +6669,72 @@ mod tests {
                 resp.contains("\r\nAccept-Patch: application/merge-patch+json\r\n"),
                 "got: {resp}"
             );
+        }
+    }
+
+    async fn assert_patch_type_precedes_if_match(content_type: &str) {
+        let addr = start().await;
+        for accept in ["text/plain", "text/html"] {
+            let request = |condition: &str| {
+                format!(
+                    "PATCH /test/jdoc HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\n\
+                     {content_type}{condition}Content-Length: 2\r\n\r\n{{}}"
+                )
+            };
+            let unconditional = roundtrip(addr, &request("")).await;
+            let conditional = roundtrip(addr, &request("If-Match: \"stale\"\r\n")).await;
+            assert!(
+                conditional.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+                "{conditional}"
+            );
+            assert!(
+                conditional.contains("\r\nAccept-Patch: application/merge-patch+json\r\n"),
+                "{conditional}"
+            );
+            assert_eq!(conditional, unconditional);
+            assert!(
+                conditional.contains("\r\nVary: Accept\r\n"),
+                "{conditional}"
+            );
+            let message = "no patch strategy for this Content-Type";
+            if accept == "text/html" {
+                assert!(conditional.ends_with(&error_page::page(
+                    415,
+                    "Unsupported Media Type",
+                    message
+                )));
+            } else {
+                assert!(conditional.ends_with(message));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_unknown_type_precedes_if_match() {
+        assert_patch_type_precedes_if_match("Content-Type: text/plain\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn patch_missing_type_precedes_if_match() {
+        assert_patch_type_precedes_if_match("").await;
+    }
+
+    #[tokio::test]
+    async fn patch_checks_if_match_before_applying_the_body() {
+        let (addr, _, writes) = conditional_server().await;
+        for body in [r#""v2""#, "not json"] {
+            let request = format!(
+                "PATCH /test/views HTTP/1.1\r\nHost: x\r\n\
+                 Content-Type: application/merge-patch+json\r\n\
+                 If-Match: \"stale\"\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let resp = roundtrip(addr, &request).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 412 Precondition Failed"),
+                "{resp}"
+            );
+            assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
     }
 
