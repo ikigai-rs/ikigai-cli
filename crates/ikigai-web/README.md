@@ -337,9 +337,11 @@ provenance names do not count): one path can front many things chosen by an argu
 and a delete of one of them says nothing about the others.
 
 `PATCH` is read-modify-write through a **content-type registry**: the request
-`Content-Type` selects a patch strategy (RFC 7386 JSON Merge Patch today) that
-transforms the current representation before it is Sunk. An unknown patch type is
-`415`. The Sink a `PATCH` issues is stamped like every other write: it carries `received`,
+`Content-Type` selects a patch strategy (RFC 7396 JSON Merge Patch today) that
+transforms the current representation before it is Sunk. When `OPTIONS` lists `PATCH` in
+`Allow`, it also sends `Accept-Patch: application/merge-patch+json` (RFC 5789 §3.1).
+An unknown or missing patch type returns `415` with the same header (RFC 5789 §2.2).
+The Sink a `PATCH` issues is stamped like every other write: it carries `received`,
 `client` and `principal` (above), so a patched resource records who wrote it and when. (Before
 0.1.62 it carried none of the three, and a patched resource was written anonymously.)
 
