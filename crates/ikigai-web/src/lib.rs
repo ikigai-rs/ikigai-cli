@@ -8,7 +8,7 @@
 //!    →  Representation  →  HTTP response
 //! ```
 //!
-//! - **Bring your own router**: [`Door::answer_at`] answers a fully read request for a host-selected IRI.
+//! - **Bring your own router**: [`HttpDoor::answer_at`] answers a fully read request for a host-selected IRI.
 //! - **method ↔ verb**: GET/HEAD → `Source`, PUT/POST/PATCH → `Sink`, DELETE → `Delete`,
 //!   OPTIONS → the allow-list. The allow-list and the `405` gate come from the endpoint's
 //!   declared `describe().verbs` — an endpoint that declares no verbs isn't pre-empted.
@@ -82,7 +82,7 @@ mod readme {}
 
 mod accept;
 mod door;
-pub use door::{Door, DoorBody};
+pub use door::{HttpDoor, HttpDoorBody};
 pub use stream::StreamFailed;
 mod entity;
 mod error_page;
@@ -555,8 +555,8 @@ pub const DEFAULT_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// otherwise hold its connection (and its place under [`DEFAULT_MAX_CONNECTIONS`]) for as long
 /// as it liked. Past it the connection is dropped. [Overridable](EdgeConfig::write_timeout).
 ///
-/// On the door's own connections it bounds each stall, not the whole answer: the deadline
-/// starts when the socket stops taking bytes and is cleared when it takes some.
+/// On the listener and in [`write_http_door_answer`] this bounds each write or flush stall.
+/// Progress clears the deadline. Waiting for the producer takes none of this time.
 /// [`write_response`] and [`write_answer`] bound the whole write, as they always did.
 pub const DEFAULT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1620,6 +1620,22 @@ pub async fn read_request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    Ok(read_request_with_version(sock, peer, config)
+        .await?
+        .map(|(req, _)| req))
+}
+
+/// Like [`read_request`], retaining the request version for [`write_http_door_answer`].
+/// Only an explicit HTTP/1.1 request opts into chunked responses. Other request
+/// lines accepted by the plain reader use HTTP/1.0 framing.
+pub async fn read_request_with_version<S>(
+    sock: &mut S,
+    peer: Option<IpAddr>,
+    config: &EdgeConfig,
+) -> std::io::Result<Option<(HttpRequest, http::Version)>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let wt = config.write_timeout;
     // THE HEADERS ARE READ UNDER A DEADLINE. Without one a client that sends a byte every few
     // seconds (slow-loris) holds this connection, and its place under the cap, forever.
@@ -1718,7 +1734,8 @@ where
     // what the expectation is for. Not for HTTP/1.0, which cannot read an interim answer and
     // whose expectation a server MUST ignore, and not when the whole body has already arrived
     // (RFC 9110 §10.1.1). Any other expectation is ignored, as RFC 9110 permits.
-    if body.len() < cl && expects_continue(&buf[..header_end], &req) {
+    let version = request_version(&buf[..header_end]);
+    if body.len() < cl && version == http::Version::HTTP_11 && expects_continue(&req) {
         let invite = async {
             sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
             sock.flush().await
@@ -1770,23 +1787,27 @@ where
     body.truncate(cl);
     req.body = body;
     req.peer = peer;
-    Ok(Some(req))
+    Ok(Some((req, version)))
 }
 
-/// Whether a request asks `Expect: 100-continue` in a version that can take the interim
-/// answer: HTTP/1.1, read off the request line of `head` (the request head through its last
-/// header line), and the expectation's token in any case (RFC 9110 §10.1.1).
-fn expects_continue(head: &[u8], req: &HttpRequest) -> bool {
+fn request_version(head: &[u8]) -> http::Version {
     let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
     let version = line
         .split(|b| b.is_ascii_whitespace())
         .rfind(|part| !part.is_empty());
-    version == Some(&b"HTTP/1.1"[..])
-        && req.header("expect").is_some_and(|value| {
-            value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("100-continue"))
-        })
+    if version == Some(&b"HTTP/1.1"[..]) {
+        http::Version::HTTP_11
+    } else {
+        http::Version::HTTP_10
+    }
+}
+
+fn expects_continue(req: &HttpRequest) -> bool {
+    req.header("expect").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("100-continue"))
+    })
 }
 
 /// Write a refusal [`read_request`] decided on, and report that there is no request.
@@ -1799,7 +1820,7 @@ async fn refused<S: AsyncWrite + Unpin>(
     resp: Resp,
     raw: &[u8],
     limit: std::time::Duration,
-) -> std::io::Result<Option<HttpRequest>> {
+) -> std::io::Result<Option<(HttpRequest, http::Version)>> {
     let resp = if is_head(raw) { resp.into_head() } else { resp };
     write_within(sock, resp, limit).await.map(|()| None)
 }
@@ -1965,10 +1986,7 @@ async fn respond(shared: &Shared, req: &HttpRequest, iri: Iri, routing: Option<&
     let config = &shared.config;
     let iri_str = iri.as_str();
     let matched = routing.and_then(|r| r.matched.as_ref());
-    let capability = || match routing {
-        Some(_) => request_capability(shared, req, matched),
-        None => (shared.cap_fn)(req),
-    };
+    let capability = || request_capability(shared, req, matched);
 
     // Declared verbs drive the Allow list and the 405 gate. An endpoint that declares
     // NO verbs (or an unknown IRI) is not pre-empted — resolution runs and the
@@ -4380,13 +4398,18 @@ fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// Write the complete answer from [`Door::answer_at`] to a plain HTTP/1.1 socket.
+/// Write the complete answer from [`HttpDoor::answer_at`] to a plain HTTP/1 socket.
+/// Pass the request version from [`read_request_with_version`]. HTTP/1.0 streams of
+/// unknown length end at connection close. HTTP/1.1 uses chunks for those streams.
+/// [`EdgeConfig::write_timeout`] bounds each write or flush stall. Progress resets
+/// the deadline and time waiting for the producer does not count.
 /// Like [`write_answer`], this sends `Connection: close`. HEAD is already handled.
 /// Pass the answer with its framing intact and close the socket even on failure.
-/// An unknown-length stream ends with a final chunk only on success.
-pub async fn write_door_answer<S: AsyncWrite + Unpin>(
+/// A chunked response ends with a final chunk only on success.
+pub async fn write_http_door_answer<S: AsyncWrite + Unpin>(
     sock: &mut S,
-    answer: http::Response<DoorBody>,
+    version: http::Version,
+    answer: http::Response<HttpDoorBody>,
     config: &EdgeConfig,
 ) -> std::io::Result<()> {
     use http_body::Body;
@@ -4396,14 +4419,16 @@ pub async fn write_door_answer<S: AsyncWrite + Unpin>(
         .get::<hyper::ext::ReasonPhrase>()
         .map(|r| r.as_bytes())
         .unwrap_or_else(|| parts.status.canonical_reason().unwrap_or("").as_bytes());
-    let chunked =
-        !body.is_end_stream() && !parts.headers.contains_key(http::header::CONTENT_LENGTH);
+    let chunked = version == http::Version::HTTP_11
+        && !body.is_end_stream()
+        && !parts.headers.contains_key(http::header::CONTENT_LENGTH);
     let fields = parts
         .headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_bytes()));
-    let head = head_of(parts.status.as_u16(), reason, fields, chunked);
-    write_frames(sock, head, body, chunked, config.write_timeout).await
+    let head = head_of(version, parts.status.as_u16(), reason, fields, chunked);
+    let mut writer = h1::guarded_writer(sock, config.write_timeout);
+    write_frames(&mut writer, head, body, chunked).await
 }
 
 async fn write_within<S: AsyncWrite + Unpin>(
@@ -4413,6 +4438,7 @@ async fn write_within<S: AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let fields = header_fields(&resp, Some(resp.body.len() as u64));
     let head = head_of(
+        http::Version::HTTP_11,
         resp.status,
         resp.reason.as_bytes(),
         fields.iter().map(|(k, v)| (*k, v.as_bytes())),
@@ -4423,14 +4449,12 @@ async fn write_within<S: AsyncWrite + Unpin>(
     } else {
         resp.body
     };
-    write_frames(
-        sock,
-        head,
-        http_body_util::Full::new(bytes::Bytes::from(body)),
-        false,
-        limit,
-    )
-    .await
+    let body = http_body_util::Full::new(bytes::Bytes::from(body));
+    tokio::time::timeout(limit, write_frames(sock, head, body, false))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "response write took too long")
+        })?
 }
 
 async fn write_frames<S: AsyncWrite + Unpin, B>(
@@ -4438,47 +4462,56 @@ async fn write_frames<S: AsyncWrite + Unpin, B>(
     head: Vec<u8>,
     mut body: B,
     chunked: bool,
-    limit: std::time::Duration,
 ) -> std::io::Result<()>
 where
     B: http_body::Body<Data = bytes::Bytes> + Unpin,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     use http_body_util::BodyExt;
-    tokio::time::timeout(limit, async {
-        sock.write_all(&head).await?;
-        while let Some(frame) = body.frame().await {
-            let Ok(data) = frame.map_err(std::io::Error::other)?.into_data() else {
-                continue;
-            };
-            if chunked {
-                sock.write_all(format!("{:X}\r\n", data.len()).as_bytes())
-                    .await?;
+    sock.write_all(&head).await?;
+    loop {
+        // Flush buffered bytes before waiting on a slow producer.
+        let next = tokio::select! {
+            biased;
+            frame = body.frame() => frame,
+            _ = std::future::ready(()) => {
+                sock.flush().await?;
+                body.frame().await
             }
-            sock.write_all(&data).await?;
-            if chunked {
-                sock.write_all(b"\r\n").await?;
-            }
-        }
+        };
+        let Some(frame) = next else { break };
+        let Ok(data) = frame.map_err(std::io::Error::other)?.into_data() else {
+            continue;
+        };
         if chunked {
-            sock.write_all(b"0\r\n\r\n").await?;
+            sock.write_all(format!("{:X}\r\n", data.len()).as_bytes())
+                .await?;
         }
-        sock.flush().await
-    })
-    .await
-    .map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::TimedOut, "response write took too long")
-    })?
+        sock.write_all(&data).await?;
+        if chunked {
+            sock.write_all(b"\r\n").await?;
+        }
+    }
+    if chunked {
+        sock.write_all(b"0\r\n\r\n").await?;
+    }
+    sock.flush().await
 }
 
-/// HTTP/1.1 framing for both plain-socket writers.
+/// HTTP/1 framing for the plain-socket writers.
 fn head_of<'a>(
+    version: http::Version,
     status: u16,
     reason: &[u8],
     fields: impl Iterator<Item = (&'a str, &'a [u8])>,
     chunked: bool,
 ) -> Vec<u8> {
-    let mut head = format!("HTTP/1.1 {status} ").into_bytes();
+    let protocol = if version == http::Version::HTTP_11 {
+        "HTTP/1.1"
+    } else {
+        "HTTP/1.0"
+    };
+    let mut head = format!("{protocol} {status} ").into_bytes();
     head.extend_from_slice(reason);
     head.extend_from_slice(b"\r\n");
     for (name, value) in fields {

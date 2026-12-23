@@ -2,7 +2,7 @@
 //! #2236, and the hub's addition for ledger #2301).
 //!
 //! [`exchange`] takes one `http::Request` whose body is any [`http_body::Body`], and gives back
-//! one `http::Response` whose body is a [`DoorBody`]. Everything the door decides happens here or
+//! one `http::Response` whose body is a [`HttpDoorBody`]. Everything the door decides happens here or
 //! below: the head bound (`431`), the body bound (`413`, never a truncation), the body deadline
 //! (`408`), the request target's decoding (`400`), then [`crate::answer`], which holds admission, the push stream,
 //! routing, dispatch, content negotiation, the error pages and the edge policy.
@@ -49,7 +49,7 @@ pub(crate) const MAX_HEAD: usize = 64 * 1024;
 pub(crate) struct Unread;
 
 /// The content of a door's answer.
-pub struct DoorBody(Content);
+pub struct HttpDoorBody(Content);
 
 enum Content {
     /// The whole content, or `None` for none (a `HEAD`, a `204`, a `304`). Its length is known,
@@ -64,7 +64,7 @@ enum Content {
     Streamed(Sending),
 }
 
-impl Body for DoorBody {
+impl Body for HttpDoorBody {
     type Data = Bytes;
     type Error = StreamFailed;
 
@@ -106,7 +106,7 @@ pub(crate) async fn exchange<B>(
     shared: &Shared,
     req: http::Request<B>,
     peer: Option<IpAddr>,
-) -> http::Response<DoorBody>
+) -> http::Response<HttpDoorBody>
 where
     B: Body + Send + 'static,
     B::Data: Send,
@@ -127,7 +127,11 @@ where
     }
 }
 
-fn intake_error(shared: &Shared, head: &HttpRequest, mut resp: Resp) -> http::Response<DoorBody> {
+fn intake_error(
+    shared: &Shared,
+    head: &HttpRequest,
+    mut resp: Resp,
+) -> http::Response<HttpDoorBody> {
     if resp.status == 413 {
         // Before admission, only the built-in page and global policy are safe.
         resp = crate::error_page::negotiate_builtin(resp, head);
@@ -138,9 +142,9 @@ fn intake_error(shared: &Shared, head: &HttpRequest, mut resp: Resp) -> http::Re
 
 /// A reusable HTTP adapter for a host that owns its router and listener.
 #[derive(Clone)]
-pub struct Door(std::sync::Arc<Shared>);
+pub struct HttpDoor(std::sync::Arc<Shared>);
 
-impl Door {
+impl HttpDoor {
     /// Build once so requests share rate limits and DELETE history.
     pub fn new(
         kernel: std::sync::Arc<ikigai_core::Kernel>,
@@ -152,12 +156,14 @@ impl Door {
 
     /// Answer a fully read request for the host's chosen resource. Check untrusted
     /// text before using it to build the target. The path never selects a resource.
-    /// Only the scopes returned by [`crate::CapFn`] apply, including any principal
-    /// scope. The principal hook still supplies write provenance.
+    /// [`crate::CapFn`] supplies all permissions. [`EdgeConfig::principal_fn`] names
+    /// the caller on the capability and supplies write provenance as on the listener.
     ///
     /// The host owns framing, the 64 KiB request head limit, header and body
     /// deadlines, and the byte limit during intake (see [`crate::read_request`]).
     /// This checks the declared and actual sizes again against [`EdgeConfig::max_body_bytes`].
+    /// A short body is refused before admission. If you decode the body, update
+    /// or remove `Content-Length`. The host also owns the connection limit.
     /// No unread-body marker is needed because intake is complete.
     ///
     /// Admission, the around hook, resource handling, error pages, global security
@@ -169,21 +175,30 @@ impl Door {
     /// - The push event stream.
     /// - Spilled uploads.
     ///
-    /// Poll the body as frames or use [`crate::write_door_answer`] on a plain socket.
+    /// Poll the body as frames or use [`crate::write_http_door_answer`] on a plain socket.
     pub async fn answer_at(
         &self,
         request: HttpRequest,
         target: ikigai_core::Iri,
-    ) -> http::Response<DoorBody> {
-        if let Err(resp) = check_length(&request, self.0.config.max_body_bytes) {
-            return intake_error(&self.0, &request, *resp);
+    ) -> http::Response<HttpDoorBody> {
+        match check_length(&request, self.0.config.max_body_bytes) {
+            Err(resp) => return intake_error(&self.0, &request, *resp),
+            Ok(Some(n)) if n > request.body.len() as u64 => {
+                return render(*refusal(
+                    request.method == "HEAD",
+                    400,
+                    "Bad Request",
+                    "incomplete request body",
+                ));
+            }
+            _ => {}
         }
         reply(answer(&self.0, request, crate::Destination::At(target)).await)
     }
 }
 
 /// A door's answer as an `http::Response`.
-pub(crate) fn reply(reply: Reply) -> http::Response<DoorBody> {
+pub(crate) fn reply(reply: Reply) -> http::Response<HttpDoorBody> {
     match reply {
         Reply::Whole(resp) => render(resp),
         Reply::Stream { head, events } => framed(&head, None, Content::Stream(events)),
@@ -191,7 +206,7 @@ pub(crate) fn reply(reply: Reply) -> http::Response<DoorBody> {
 }
 
 /// `out`, marked as given before the request body was read to its end ([`Unread`]).
-pub(crate) fn unread(mut out: http::Response<DoorBody>) -> http::Response<DoorBody> {
+pub(crate) fn unread(mut out: http::Response<HttpDoorBody>) -> http::Response<HttpDoorBody> {
     out.extensions_mut().insert(Unread);
     out
 }
@@ -240,7 +255,7 @@ fn head_of(parts: &http::request::Parts, peer: Option<IpAddr>) -> Result<HttpReq
     })
 }
 
-fn check_length(req: &HttpRequest, max: usize) -> Result<(), Box<Resp>> {
+fn check_length(req: &HttpRequest, max: usize) -> Result<Option<u64>, Box<Resp>> {
     let head = req.method == "HEAD";
     let refuse = |status, reason, why: &str| refusal(head, status, reason, why);
 
@@ -249,17 +264,15 @@ fn check_length(req: &HttpRequest, max: usize) -> Result<(), Box<Resp>> {
     // invited (HTTP/1.1 sends the `100` only when the body is first read, below). A listener
     // that has already checked the framing (hyper refuses an unreadable `Content-Length` with
     // `400` itself) will never send an unparseable one here; another listener might.
-    if let Some(declared) = req.header("content-length") {
-        match declared.trim().parse::<u64>().ok() {
-            None => return Err(refuse(400, "Bad Request", "malformed Content-Length")),
-            Some(n) if n > max as u64 => return Err(too_large(head, max)),
-            Some(_) => {}
-        }
-    }
-    if req.body.len() > max {
+    let declared = req
+        .header("content-length")
+        .map(|value| value.trim().parse::<u64>())
+        .transpose()
+        .map_err(|_| refuse(400, "Bad Request", "malformed Content-Length"))?;
+    if declared.is_some_and(|n| n > max as u64) || req.body.len() > max {
         return Err(too_large(head, max));
     }
-    Ok(())
+    Ok(declared)
 }
 
 fn too_large(head: bool, max: usize) -> Box<Resp> {
@@ -319,7 +332,7 @@ where
 
 /// An answer as an `http::Response`: its content framed by length (or chunked, for a stream
 /// of unknown length), or none for `HEAD`.
-pub(crate) fn render(mut resp: Resp) -> http::Response<DoorBody> {
+pub(crate) fn render(mut resp: Resp) -> http::Response<HttpDoorBody> {
     if let Some(sending) = resp.stream.take() {
         let length = sending.length();
         let body = if resp.head_only {
@@ -341,8 +354,8 @@ pub(crate) fn render(mut resp: Resp) -> http::Response<DoorBody> {
 /// `resp`'s status, reason and [`header_fields`] around `body`. `content_length` is `None` only
 /// for the push stream. A header field that cannot be framed (a byte HTTP forbids) is the
 /// door's own bug, answered `500` naming it rather than dropped from the answer in silence.
-fn framed(resp: &Resp, content_length: Option<u64>, body: Content) -> http::Response<DoorBody> {
-    let mut out = http::Response::new(DoorBody(body));
+fn framed(resp: &Resp, content_length: Option<u64>, body: Content) -> http::Response<HttpDoorBody> {
+    let mut out = http::Response::new(HttpDoorBody(body));
     *out.status_mut() =
         http::StatusCode::from_u16(resp.status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
     for (name, value) in header_fields(resp, content_length) {

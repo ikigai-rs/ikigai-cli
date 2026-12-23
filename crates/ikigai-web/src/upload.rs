@@ -44,7 +44,7 @@
 //! What a Sink behind an upload route must do: read `content` with `content_body` (a Sink
 //! that reads it with `inline_arg` is handed a content id it cannot read, and refuses).
 
-use crate::door::{refusal, render, reply, unread, DoorBody};
+use crate::door::{refusal, render, reply, unread, HttpDoorBody};
 use crate::{
     answer_admitted, apply_edge_policy, error_resp, finish, path_segments, refuse_admission,
     request_capability, route_table, shape_binds, HttpRequest, Matched, Resp, Shared,
@@ -261,7 +261,7 @@ pub(crate) async fn exchange<B>(
     head: HttpRequest,
     body: B,
     plan: Plan,
-) -> http::Response<DoorBody>
+) -> http::Response<HttpDoorBody>
 where
     B: Body + Send + 'static,
     B::Data: Send,
@@ -361,7 +361,7 @@ fn refused(
     head: &HttpRequest,
     matched: Option<&Matched>,
     resp: Resp,
-) -> http::Response<DoorBody> {
+) -> http::Response<HttpDoorBody> {
     let mut resp = finish(resp, head, &shared.config);
     apply_edge_policy(&mut resp, &shared.config, head, matched);
     unread(render(resp))

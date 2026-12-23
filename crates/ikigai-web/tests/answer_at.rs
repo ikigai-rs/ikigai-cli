@@ -8,8 +8,8 @@ use ikigai_core::{
     Exact, Invocation, Iri, Kernel, Replay, ReprType, Representation, Verb, DEFAULT_STREAM_MEMORY,
 };
 use ikigai_web::{
-    public_cap, read_request, write_door_answer, Answering, CorsPolicy, Door, DoorBody, EdgeConfig,
-    HttpRequest, ReadRedirect, Refusal, Route, RouteTable,
+    public_cap, read_request, write_http_door_answer, Answering, CorsPolicy, EdgeConfig, HttpDoor,
+    HttpDoorBody, HttpRequest, ReadRedirect, Refusal, Route, RouteTable,
 };
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
@@ -38,6 +38,7 @@ impl Replay for File {
 
 #[derive(Clone, Default)]
 struct Resource {
+    seen: Arc<std::sync::Mutex<Vec<ikigai_core::Capability>>>,
     described: Arc<AtomicUsize>,
     produced: Arc<AtomicUsize>,
     held: Arc<AtomicUsize>,
@@ -58,7 +59,18 @@ impl Endpoint for Resource {
     }
 
     async fn invoke_body(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation<Body>> {
+        self.seen.lock().unwrap().push(inv.capability.clone());
         let body = match inv.request.target.as_str() {
+            "urn:t:slow" => Body::once(futures::stream::unfold(0, |i| async move {
+                if i == 8 {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Some((Ok(Bytes::from_static(b"x")), i + 1))
+            })),
+            "urn:t:caller" => Body::Bytes(Bytes::copy_from_slice(
+                inv.capability.principal().unwrap_or("anonymous").as_bytes(),
+            )),
             "urn:t:broken" => Body::once(futures::stream::iter([
                 Ok(Bytes::from_static(b"part")),
                 Err(Error::Endpoint("stream failed".into())),
@@ -74,10 +86,7 @@ impl Endpoint for Resource {
                     Ok(Bytes::from_owner(Chunk(vec![0; CHUNK], held.clone())))
                 })))
             }
-            "urn:t:private"
-                if !inv.capability.allows("urn:cap:test")
-                    && inv.capability.principal().is_none() =>
-            {
+            "urn:t:private" if !inv.capability.allows("urn:cap:test") => {
                 return Err(Error::Denied("sign in to read <this>".into()))
             }
             _ if inv.request.verb == Verb::Delete => Body::Bytes(Bytes::new()),
@@ -93,7 +102,9 @@ impl Endpoint for Resource {
 #[allow(clippy::disallowed_methods)] // internal: test fixture with fixed bindings
 fn kernel(resource: Resource) -> Arc<Kernel> {
     let mut space = EndpointSpace::new();
-    for name in ["doc", "file", "stream", "large", "private", "broken"] {
+    for name in [
+        "doc", "file", "stream", "large", "private", "broken", "slow", "caller",
+    ] {
         space = space.bind(Exact::new(format!("urn:t:{name}")), resource.clone());
     }
     Arc::new(Kernel::new(Arc::new(space)))
@@ -127,11 +138,16 @@ async fn parse(raw: &str) -> HttpRequest {
         .unwrap()
 }
 
-async fn wire(answer: http::Response<DoorBody>) -> String {
+async fn wire(answer: http::Response<HttpDoorBody>) -> String {
     let mut out = Vec::new();
-    write_door_answer(&mut out, answer, &EdgeConfig::default())
-        .await
-        .unwrap();
+    write_http_door_answer(
+        &mut out,
+        http::Version::HTTP_11,
+        answer,
+        &EdgeConfig::default(),
+    )
+    .await
+    .unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -151,8 +167,12 @@ fn normalized(raw: &str) -> (&str, Vec<(String, &str)>, &str) {
 
 #[tokio::test]
 async fn same_answers() {
-    let addr = common::start(kernel(Resource::default()), config(), public_cap()).await;
-    let door = Door::new(kernel(Resource::default()), public_cap(), config());
+    let mut cfg = config();
+    cfg.principal_fn = Some(Arc::new(|req| {
+        (req.path == "/caller").then(|| "urn:user:alice".into())
+    }));
+    let addr = common::start(kernel(Resource::default()), cfg.clone(), public_cap()).await;
+    let door = HttpDoor::new(kernel(Resource::default()), public_cap(), cfg);
     let get = common::send(addr, b"GET /doc HTTP/1.1\r\nHost: x\r\n\r\n").await;
     let tag = common::header(&get, "etag").unwrap();
     for (method, path, extra, body, status) in [
@@ -178,6 +198,9 @@ async fn same_answers() {
         ("PATCH", "doc", "Content-Type: text/plain", "x", 415),
         ("GET", "file", "Range: bytes=3-7", "", 206),
         ("GET", "stream", "", "", 200),
+        ("HEAD", "stream", "", "", 200),
+        ("GET", "file", "Range: bytes=100-", "", 416),
+        ("GET", "caller", "", "", 200),
         ("GET", "missing", "", "", 404),
         ("GET", "private", "", "", 403),
         ("GET", "missing", "Accept: text/html", "", 404),
@@ -200,6 +223,9 @@ async fn same_answers() {
             answer.headers()["access-control-allow-origin"],
             "https://client.test"
         );
+        if path == "caller" {
+            assert_eq!(common::split(&expected).1, "urn:user:alice");
+        }
         let actual = wire(answer).await;
         assert_eq!(normalized(&actual), normalized(&expected), "{raw}");
     }
@@ -225,7 +251,7 @@ const CHUNKS: usize = DEFAULT_STREAM_MEMORY as usize / CHUNK + 1;
 #[tokio::test]
 async fn only_the_requested_chunk_is_produced() {
     let resource = Resource::default();
-    let door = Door::new(kernel(resource.clone()), public_cap(), config());
+    let door = HttpDoor::new(kernel(resource.clone()), public_cap(), config());
     let req = parse("GET /doc HTTP/1.1\r\nHost: x\r\n\r\n").await;
     let mut body = door
         .answer_at(req, Iri::parse("urn:t:large").unwrap())
@@ -247,7 +273,7 @@ async fn intake_then_admission_before_description() {
     let resource = Resource::default();
     let admitted = Arc::new(AtomicUsize::new(0));
     let calls = admitted.clone();
-    let door = Door::new(
+    let door = HttpDoor::new(
         kernel(resource.clone()),
         Arc::new(|_| panic!("capability before admission")),
         EdgeConfig {
@@ -295,7 +321,7 @@ async fn only_the_host_selects_the_resource_and_grants_scopes() {
             result
         })
     }));
-    let door = Door::new(kernel(Resource::default()), public_cap(), config);
+    let door = HttpDoor::new(kernel(Resource::default()), public_cap(), config);
     for path in ["/doc", "/old", "/events", "/no/route"] {
         let req = parse(&format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n")).await;
         let answer = door
@@ -310,7 +336,7 @@ async fn only_the_host_selects_the_resource_and_grants_scopes() {
 #[tokio::test]
 async fn a_range_reports_remaining_bytes_after_each_frame() {
     use http_body::Body as _;
-    let door = Door::new(kernel(Resource::default()), public_cap(), config());
+    let door = HttpDoor::new(kernel(Resource::default()), public_cap(), config());
     let req = parse("GET /doc HTTP/1.1\r\nHost: x\r\nRange: bytes=3-7\r\n\r\n").await;
     let mut body = door
         .answer_at(req, Iri::parse("urn:t:file").unwrap())
@@ -329,14 +355,166 @@ async fn a_range_reports_remaining_bytes_after_each_frame() {
 
 #[tokio::test]
 async fn writer_leaves_a_failed_stream_incomplete() {
-    let door = Door::new(kernel(Resource::default()), public_cap(), config());
+    let door = HttpDoor::new(kernel(Resource::default()), public_cap(), config());
     let req = parse("GET /doc HTTP/1.1\r\nHost: x\r\n\r\n").await;
     let answer = door
         .answer_at(req, Iri::parse("urn:t:broken").unwrap())
         .await;
     let mut out = Vec::new();
-    write_door_answer(&mut out, answer, &config())
+    write_http_door_answer(&mut out, http::Version::HTTP_11, answer, &config())
         .await
         .unwrap_err();
     assert!(out.ends_with(b"\r\n\r\n4\r\npart\r\n"));
+}
+
+#[tokio::test]
+async fn incomplete_put_stops_before_admission_and_invocation() {
+    let resource = Resource::default();
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let count = admissions.clone();
+    let mut cfg = config();
+    cfg.admit_fn = Some(Arc::new(move |_| {
+        count.fetch_add(1, SeqCst);
+        None
+    }));
+    let door = HttpDoor::new(kernel(resource.clone()), public_cap(), cfg);
+    let mut req = parse("PUT /doc HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello").await;
+    req.body.clear();
+    let answer = door.answer_at(req, Iri::parse("urn:t:doc").unwrap()).await;
+    assert_eq!(
+        (
+            answer.status().as_u16(),
+            admissions.load(SeqCst),
+            resource.seen.lock().unwrap().len()
+        ),
+        (400, 0, 0)
+    );
+    assert_eq!(
+        common::split(&wire(answer).await).1,
+        "incomplete request body"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_producer_outlives_write_timeout() {
+    let mut cfg = config();
+    cfg.write_timeout = std::time::Duration::from_millis(300);
+    let door = HttpDoor::new(kernel(Resource::default()), public_cap(), cfg.clone());
+    let req = parse("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let answer = door.answer_at(req, Iri::parse("urn:t:slow").unwrap()).await;
+    let mut out = Vec::new();
+    write_http_door_answer(&mut out, http::Version::HTTP_11, answer, &cfg)
+        .await
+        .unwrap();
+    assert!(out.ends_with(format!("{}0\r\n\r\n", "1\r\nx\r\n".repeat(8)).as_bytes()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_client_times_out() {
+    let cfg = config();
+    let door = HttpDoor::new(kernel(Resource::default()), public_cap(), cfg.clone());
+    let req = parse("GET /stream HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let answer = door
+        .answer_at(req, Iri::parse("urn:t:stream").unwrap())
+        .await;
+    let (_client, mut server) = tokio::io::duplex(1);
+    let err = write_http_door_answer(&mut server, http::Version::HTTP_11, answer, &cfg)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn http10_stream_ends_at_close() {
+    let cfg = config();
+    let door = HttpDoor::new(kernel(Resource::default()), public_cap(), cfg.clone());
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    client
+        .write_all(b"GET /stream HTTP/1.0\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let (req, version) = ikigai_web::read_request_with_version(&mut server, None, &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = door
+        .answer_at(req, Iri::parse("urn:t:stream").unwrap())
+        .await;
+    let mut out = Vec::new();
+    write_http_door_answer(&mut out, version, answer, &cfg)
+        .await
+        .unwrap();
+    let raw = String::from_utf8(out).unwrap();
+    assert!(raw.starts_with("HTTP/1.0 200 "));
+    assert!(common::header(&raw, "transfer-encoding").is_none(), "{raw}");
+    assert_eq!(common::split(&raw).1.as_bytes(), DATA);
+}
+
+#[tokio::test]
+async fn principal_preserves_every_permission() {
+    use ikigai_core::Capability;
+    let resource = Resource::default();
+    let permissions = Capability::scoped(["urn:cap:read:*", "urn:cap:edit:doc"]);
+    let mut cfg = config();
+    for named in [false, true] {
+        if named {
+            cfg.principal_fn = Some(Arc::new(|_| Some("urn:user:alice".into())));
+        }
+        let cap = permissions.clone();
+        let door = HttpDoor::new(
+            kernel(resource.clone()),
+            Arc::new(move |_| cap.clone()),
+            cfg.clone(),
+        );
+        let req = parse("GET /caller HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let answer = door
+            .answer_at(req, Iri::parse("urn:t:caller").unwrap())
+            .await;
+        assert_eq!(answer.status(), 200);
+    }
+    let seen = resource.seen.lock().unwrap();
+    assert_eq!(
+        seen.as_slice(),
+        &[
+            permissions,
+            Capability::scoped([
+                "urn:cap:read:*",
+                "urn:cap:edit:doc",
+                "urn:cap:principal:urn:user:alice"
+            ])
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_writer_flushes_while_the_producer_waits() {
+    use tokio::io::{AsyncReadExt, BufWriter};
+    let cfg = config();
+    let door = HttpDoor::new(kernel(Resource::default()), public_cap(), cfg.clone());
+    let req = parse("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let answer = door.answer_at(req, Iri::parse("urn:t:slow").unwrap()).await;
+    let (mut client, server) = tokio::io::duplex(4096);
+    let writer = tokio::spawn(async move {
+        write_http_door_answer(
+            &mut BufWriter::new(server),
+            http::Version::HTTP_11,
+            answer,
+            &cfg,
+        )
+        .await
+    });
+    let mut buf = [0u8; 4096];
+    let n = client.read(&mut buf).await.unwrap();
+    assert!(buf[..n].ends_with(b"\r\n\r\n"));
+    for _ in 0..8 {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            client.read_exact(&mut buf[..6]),
+        )
+        .await
+        .expect("each chunk should arrive before the next is produced")
+        .unwrap();
+        assert_eq!(&buf[..6], b"1\r\nx\r\n");
+    }
+    writer.await.unwrap().unwrap();
 }

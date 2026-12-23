@@ -196,6 +196,8 @@ line when the rest cannot be parsed), and the busy door's `503`.
 
 ### A door with its own router
 
+For resource answers alongside your own pages, see [Keep your own router](#keep-your-own-router).
+
 A door that routes for itself (the layer host's HTTPS front, say) reads with `read_request` and
 answers with `write_response` or `write_answer`, so the parsing, the bounds and the head are
 this crate's in every door. Every header such a door sets on its `Response` is checked before
@@ -209,42 +211,59 @@ with the head alone, as the routed adapter does.
 
 ## Keep your own router
 
-Build a `Door` once. Pass a fully read `HttpRequest` and the resource your router chose.
-Check untrusted text before using it to build an IRI. The path cannot change the target.
-`CapFn` supplies all scopes, including any principal scope. Admission and the around hook,
-HTTP negotiation and preconditions, error pages, global security headers and CORS still apply.
+Build an `HttpDoor` once. Give it the fully read request and the IRI your router chose.
+Check untrusted text before using it to build an IRI. The request path cannot override
+your choice. `CapFn` supplies all permissions. The host's `principal_fn` names the caller
+as on the listener. Admission, the around hook, negotiation, preconditions, error pages,
+global security headers and CORS still apply.
+
+The host owns the connection limit. `answer_at` does not apply `max_connections`, so this
+example uses a semaphore. Each task handles one connection and drops it on error.
 
 ```rust
 use ikigai_core::{Iri, Kernel};
-use ikigai_web::{public_cap, read_request, write_answer, write_door_answer,
-                 Door, EdgeConfig, Response};
+use ikigai_web::{accept_next, public_cap, read_request_with_version, write_answer,
+                 write_http_door_answer, EdgeConfig, HttpDoor, Response};
 use std::{io, sync::Arc};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 
 async fn host(listener: TcpListener, kernel: Arc<Kernel>) -> io::Result<()> {
     let config = EdgeConfig::default();
-    let door = Door::new(kernel, public_cap(), config.clone());
-    let target = Iri::parse("urn:site:news").unwrap();
+    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let door = HttpDoor::new(kernel, public_cap(), config.clone());
     loop {
-        let (mut socket, peer) = listener.accept().await?;
-        let Some(req) = read_request(&mut socket, Some(peer.ip()), &config).await? else {
-            continue;
-        };
-        if req.path == "/about" && matches!(req.method.as_str(), "GET" | "HEAD") {
-            let page = Response::new(200, "text/plain", b"About this site".to_vec());
-            write_answer(&mut socket, &req.method, page, &config).await?;
-        } else {
-            let answer = door.answer_at(req, target.clone()).await;
-            write_door_answer(&mut socket, answer, &config).await?;
-        }
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let (mut socket, peer) = accept_next(&listener).await?;
+        let (door, config) = (door.clone(), config.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Some((req, version)) =
+                read_request_with_version(&mut socket, Some(peer.ip()), &config).await?
+            else {
+                return Ok(());
+            };
+            let page = match req.path.as_str() {
+                "/about" if matches!(req.method.as_str(), "GET" | "HEAD") =>
+                    Response::new(200, "text/plain", b"About this site".to_vec()),
+                "/news" => {
+                    let target = Iri::parse("urn:site:news").unwrap();
+                    let answer = door.answer_at(req, target).await;
+                    return write_http_door_answer(&mut socket, version, answer, &config).await;
+                }
+                _ => Response::new(404, "text/plain", b"Page not found".to_vec()),
+            };
+            write_answer(&mut socket, &req.method, page, &config).await
+        });
     }
 }
 ```
 
-Like `read_request`, bound the head to 64 KiB, enforce `header_timeout` and `body_timeout`,
-validate framing and enforce `max_body_bytes` while reading. The call checks the byte limit
-again. Intake is complete, so the listener's unread-body marker stays private.
-`http::Response<DoorBody>` streams through `http_body::Body`, including byte ranges.
+Like [the plain reader](#a-door-with-its-own-router), bound the head to 64 KiB, enforce
+`header_timeout` and `body_timeout`, validate framing and enforce `max_body_bytes` while
+reading. After decoding a body, correct or remove `Content-Length`. The call checks the
+byte limit again and refuses a short body before admission. Intake is complete, so the
+listener's unread-body marker stays private. `http::Response<HttpDoorBody>` streams
+through `http_body::Body`, including byte ranges.
 
 These features belong to the listener.
 
