@@ -4,6 +4,10 @@
 
 Additive: a patch release.
 
+- Hosts with their own router can use `Door::answer_at` to answer a fully read request
+  for a chosen IRI under their `CapFn`. The returned `DoorBody` streams through
+  `http_body::Body` or `write_door_answer` on a plain socket (ledger #5236).
+
 - HTTP/1.1 now uses the same bounded lingering close as a header timeout when it answers
   before reading the whole request body (ledger #2871). A client still sending can read a
   `413` or an upload refusal to the end without a connection reset on macOS.

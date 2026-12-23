@@ -8,6 +8,7 @@
 //!    →  Representation  →  HTTP response
 //! ```
 //!
+//! - **Bring your own router**: [`Door::answer_at`] answers a fully read request for a host-selected IRI.
 //! - **method ↔ verb**: GET/HEAD → `Source`, PUT/POST/PATCH → `Sink`, DELETE → `Delete`,
 //!   OPTIONS → the allow-list. The allow-list and the `405` gate come from the endpoint's
 //!   declared `describe().verbs` — an endpoint that declares no verbs isn't pre-empted.
@@ -75,8 +76,14 @@
 //! the kernel's behavior out of the wire layer.
 #![forbid(unsafe_code)]
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
 mod accept;
 mod door;
+pub use door::{Door, DoorBody};
+pub use stream::StreamFailed;
 mod entity;
 mod error_page;
 mod h1;
@@ -1831,11 +1838,11 @@ pub(crate) enum Reply {
 /// deadlines of intake are [`door::exchange`]'s): admission, the push stream, routing,
 /// dispatch, the error page and the edge policy. It knows nothing about the connection or the
 /// HTTP version, so every listener answers through it.
-pub(crate) async fn answer(shared: &Shared, req: HttpRequest) -> Reply {
+async fn answer(shared: &Shared, req: HttpRequest, destination: Destination) -> Reply {
     if let Some(refused) = refuse_admission(shared, &req) {
         return Reply::Whole(refused);
     }
-    answer_admitted(shared, req, None).await
+    answer_admitted(shared, req, destination).await
 }
 
 /// The current route table (hot-swappable): a cheap `Arc` clone, held only for one request.
@@ -1858,51 +1865,62 @@ fn refuse_admission(shared: &Shared, req: &HttpRequest) -> Option<Resp> {
     Some(resp)
 }
 
-/// [`answer`] once admission has passed. `content` is a spilled upload's content id
-/// ([`upload`]): a Sink is issued with `content=b3:…` instead of the request body.
-/// The [`AroundFn`], when the host set one, runs around all of it.
-pub(crate) async fn answer_admitted(
-    shared: &Shared,
-    req: HttpRequest,
-    content: Option<ikigai_core::ContentId>,
-) -> Reply {
-    let answer = Answering::new(async { Answered(answer_routed(shared, &req, content).await) });
+enum Destination {
+    At(Iri),
+    Route(Option<ikigai_core::ContentId>),
+}
+
+/// Run the admitted request, including any routing, inside the host's scope.
+async fn answer_admitted(shared: &Shared, req: HttpRequest, destination: Destination) -> Reply {
+    let answer = Answering::new(async { Answered(dispatch(shared, &req, destination).await) });
     match shared.config.around_fn.as_ref() {
         Some(around) => around(&req, answer).await.0,
         None => answer.await.0,
     }
 }
 
-/// [`answer_admitted`] inside the host's scope: the route, the redirects, the push stream and
-/// the dispatch.
-async fn answer_routed(
-    shared: &Shared,
-    req: &HttpRequest,
+/// Only a listener can supply route overrides or a spilled upload.
+struct Routing {
+    table: Arc<RouteTable>,
+    matched: Option<Matched>,
     content: Option<ikigai_core::ContentId>,
-) -> Reply {
-    // Resolve the route once; it drives the target IRI + per-route cap (in respond) and the
-    // per-route CORS/CSP (in the policy layer). No match → the mechanical default throughout.
-    let table = route_table(shared);
-    let matched = table.match_path(&req.path);
-    if let Some(resp) = read_redirect::response(&shared.config.read_redirects, req) {
+}
+
+async fn dispatch(shared: &Shared, req: &HttpRequest, destination: Destination) -> Reply {
+    let complete = |resp, matched: Option<&Matched>| {
         let mut resp = finish(resp, req, &shared.config);
-        apply_edge_policy(&mut resp, &shared.config, req, matched.as_ref());
-        return Reply::Whole(resp);
-    }
-    // The event stream is not a resource read: it holds the answer open and sends cut
-    // notices as they arrive, so it leaves the request/response path here, before routing.
-    if let Some(push) = shared.config.push.as_ref() {
-        if req.path == push.path {
-            return push::open(req, shared, &table, push);
+        apply_edge_policy(&mut resp, &shared.config, req, matched);
+        Reply::Whole(resp)
+    };
+    let (iri, routing) = match destination {
+        Destination::At(iri) => (iri, None),
+        Destination::Route(content) => {
+            let table = route_table(shared);
+            let matched = table.match_path(&req.path);
+            if let Some(resp) = read_redirect::response(&shared.config.read_redirects, req) {
+                return complete(resp, matched.as_ref());
+            }
+            if let Some(push) = &shared.config.push {
+                if req.path == push.path {
+                    return push::open(req, shared, &table, push);
+                }
+            }
+            let iri = match routed_target(shared, req, matched.as_ref()) {
+                Ok(iri) => iri,
+                Err(resp) => return complete(*resp, matched.as_ref()),
+            };
+            (
+                iri,
+                Some(Routing {
+                    table,
+                    matched,
+                    content,
+                }),
+            )
         }
-    }
-    let mut resp = finish(
-        respond(shared, req, matched.as_ref(), &table, content).await,
-        req,
-        &shared.config,
-    );
-    apply_edge_policy(&mut resp, &shared.config, req, matched.as_ref());
-    Reply::Whole(resp)
+    };
+    let resp = respond(shared, req, iri, routing.as_ref()).await;
+    complete(resp, routing.as_ref().and_then(|r| r.matched.as_ref()))
 }
 
 /// The last word on any answer to a parsed request, whichever path built it: an error body
@@ -1919,33 +1937,37 @@ fn finish(resp: Resp, req: &HttpRequest, config: &EdgeConfig) -> Resp {
     }
 }
 
-/// The core adapter: method → verb (gated by `describe().verbs`), path → iri,
-/// query → args, body → piped `content`, Accept → conneg, resolved under the cap.
-async fn respond(
+fn routed_target(
     shared: &Shared,
     req: &HttpRequest,
     matched: Option<&Matched>,
-    table: &RouteTable,
-    content: Option<ikigai_core::ContentId>,
-) -> Resp {
+) -> Result<Iri, Box<Resp>> {
     // Routes-only edge: an un-routed path is not part of the public surface — 404 before it
     // can reach the mechanical default (the exhaustive-allow-list posture).
     if shared.config.routes_only && matched.is_none() {
-        return Resp::text(404, "Not Found", "no route");
+        return Err(Box::new(Resp::text(404, "Not Found", "no route")));
     }
-    let kernel = &shared.kernel;
-    let config = &shared.config;
     // A matched route supplies the target IRI (from its template); otherwise the mechanical
     // `/noun/partition/key` → `urn:` default.
     let iri_str = match matched.map(|m| &m.iri) {
         Some(Ok(iri)) => iri.clone(),
         // A strict `{var}` refused its value: the route claimed the path, so nothing else may.
-        Some(Err(why)) => return Resp::text(400, "Bad Request", why),
+        Some(Err(why)) => return Err(Box::new(Resp::text(400, "Bad Request", why))),
         None => iri_from_path(&req.path),
     };
-    let iri = match Iri::parse(&iri_str) {
-        Ok(i) => i,
-        Err(_) => return Resp::text(400, "Bad Request", "not a resource path"),
+    Iri::parse(&iri_str)
+        .map_err(|_| Box::new(Resp::text(400, "Bad Request", "not a resource path")))
+}
+
+/// The core adapter for both a routed and a host-selected resource.
+async fn respond(shared: &Shared, req: &HttpRequest, iri: Iri, routing: Option<&Routing>) -> Resp {
+    let kernel = &shared.kernel;
+    let config = &shared.config;
+    let iri_str = iri.as_str();
+    let matched = routing.and_then(|r| r.matched.as_ref());
+    let capability = || match routing {
+        Some(_) => request_capability(shared, req, matched),
+        None => (shared.cap_fn)(req),
     };
 
     // Declared verbs drive the Allow list and the 405 gate. An endpoint that declares
@@ -1971,7 +1993,7 @@ async fn respond(
     if (req.method == "GET" || req.method == "HEAD")
         && req.query.iter().any(|(k, _)| k == "description")
     {
-        let cap = request_capability(shared, req, matched);
+        let cap = capability();
         let offered = described
             .as_ref()
             .map(|d| offered_actions(kernel, &iri, d, &cap))
@@ -2011,7 +2033,7 @@ async fn respond(
     // answered above and are never counted.
     if let Some(limits) = config.source_limits.as_ref() {
         let source = source_key(client_ip(req, config).as_deref());
-        if let Some(limited) = limits.check(&iri_str, &source) {
+        if let Some(limited) = limits.check(iri_str, &source) {
             return rate_limited(config, &limited);
         }
     }
@@ -2038,7 +2060,7 @@ async fn respond(
     if verb == Verb::Sink {
         // A spilled upload travels as its content id, resolved inside the Sink's own
         // invocation (`Invocation::content_body`); any other body inline, as always.
-        let body = match content {
+        let body = match routing.and_then(|r| r.content) {
             Some(id) => ArgRef::Content(id),
             None => ArgRef::Inline(req.body.clone()),
         };
@@ -2078,24 +2100,26 @@ async fn respond(
             .header("hx-request")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     {
-        match matched.and_then(|m| m.redirect.as_deref()) {
-            Some(iri) => match redirect::page_path(table, iri, config.routes_only) {
-                Some(path) => Some(path),
-                None => {
-                    return Resp::text(
-                        500,
-                        "Internal Server Error",
-                        "route redirect has no page path",
-                    )
+        match (routing, matched.and_then(|m| m.redirect.as_deref())) {
+            (Some(route), Some(iri)) => {
+                match redirect::page_path(&route.table, iri, config.routes_only) {
+                    Some(path) => Some(path),
+                    None => {
+                        return Resp::text(
+                            500,
+                            "Internal Server Error",
+                            "route redirect has no page path",
+                        )
+                    }
                 }
-            },
-            None => None,
+            }
+            _ => None,
         }
     } else {
         None
     };
 
-    let cap = request_capability(shared, req, matched);
+    let cap = capability();
 
     // Write-side preconditions (optimistic concurrency): If-Match / If-None-Match are
     // checked against the resource's CURRENT ETag before the mutation runs — a lost-update
@@ -2149,7 +2173,7 @@ async fn respond(
         }
         Ok(stream::Settled::Streamed(repr)) => {
             if verb == Verb::Delete {
-                record_tombstone(shared, tombstone_key(&iri_str, req));
+                record_tombstone(shared, tombstone_key(iri_str, req));
             }
             return post_redirect(stream::write(repr), req, matched, redirect);
         }
@@ -2169,7 +2193,7 @@ async fn respond(
     });
     match answer {
         Ok(Err(refused)) if verb == Verb::Delete => {
-            record_tombstone(shared, tombstone_key(&iri_str, req));
+            record_tombstone(shared, tombstone_key(iri_str, req));
             header_refused(&refused)
         }
         Ok(Err(refused)) => header_refused(&refused),
@@ -2192,14 +2216,14 @@ async fn respond(
             private_read_policy(resp, config, freshness)
         }
         Ok(Ok(served)) if verb == Verb::Delete => {
-            record_tombstone(shared, tombstone_key(&iri_str, req));
+            record_tombstone(shared, tombstone_key(iri_str, req));
             write_resp(verb, served)
         }
         Ok(Ok(served)) => post_redirect(write_resp(verb, served), req, matched, redirect),
         // A DELETE of an already-absent resource is idempotent (204) within the tombstone
         // window; otherwise it's a genuine 404, carrying the endpoint's own message.
         Err(e @ ikigai_core::Error::NotFound(_)) if verb == Verb::Delete => {
-            if tombstoned(shared, &tombstone_key(&iri_str, req)) {
+            if tombstoned(shared, &tombstone_key(iri_str, req)) {
                 Resp::status(204, "No Content")
             } else {
                 error_resp_allowing(config, &e, Some(&allow))
@@ -4356,54 +4380,123 @@ fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// [`write`] under a deadline: a client that stops reading cannot hold the connection past
-/// `limit`. On expiry the connection is simply dropped — there is no one left to tell.
+/// Write the complete answer from [`Door::answer_at`] to a plain HTTP/1.1 socket.
+/// Like [`write_answer`], this sends `Connection: close`. HEAD is already handled.
+/// Pass the answer with its framing intact and close the socket even on failure.
+/// An unknown-length stream ends with a final chunk only on success.
+pub async fn write_door_answer<S: AsyncWrite + Unpin>(
+    sock: &mut S,
+    answer: http::Response<DoorBody>,
+    config: &EdgeConfig,
+) -> std::io::Result<()> {
+    use http_body::Body;
+    let (parts, body) = answer.into_parts();
+    let reason = parts
+        .extensions
+        .get::<hyper::ext::ReasonPhrase>()
+        .map(|r| r.as_bytes())
+        .unwrap_or_else(|| parts.status.canonical_reason().unwrap_or("").as_bytes());
+    let chunked =
+        !body.is_end_stream() && !parts.headers.contains_key(http::header::CONTENT_LENGTH);
+    let fields = parts
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_bytes()));
+    let head = head_of(parts.status.as_u16(), reason, fields, chunked);
+    write_frames(sock, head, body, chunked, config.write_timeout).await
+}
+
 async fn write_within<S: AsyncWrite + Unpin>(
     sock: &mut S,
     resp: Resp,
     limit: std::time::Duration,
 ) -> std::io::Result<()> {
-    match tokio::time::timeout(limit, write(sock, resp)).await {
-        Ok(done) => done,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "response write took too long",
-        )),
-    }
+    let fields = header_fields(&resp, Some(resp.body.len() as u64));
+    let head = head_of(
+        resp.status,
+        resp.reason.as_bytes(),
+        fields.iter().map(|(k, v)| (*k, v.as_bytes())),
+        false,
+    );
+    let body = if resp.head_only {
+        Vec::new()
+    } else {
+        resp.body
+    };
+    write_frames(
+        sock,
+        head,
+        http_body_util::Full::new(bytes::Bytes::from(body)),
+        false,
+        limit,
+    )
+    .await
 }
 
-/// Write the response and close the connection.
-async fn write<S: AsyncWrite + Unpin>(sock: &mut S, resp: Resp) -> std::io::Result<()> {
-    let head = head_of(&resp, Some(resp.body.len() as u64));
-    sock.write_all(head.as_bytes()).await?;
-    if !resp.head_only {
-        sock.write_all(&resp.body).await?;
-    }
-    sock.flush().await
+async fn write_frames<S: AsyncWrite + Unpin, B>(
+    sock: &mut S,
+    head: Vec<u8>,
+    mut body: B,
+    chunked: bool,
+    limit: std::time::Duration,
+) -> std::io::Result<()>
+where
+    B: http_body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    use http_body_util::BodyExt;
+    tokio::time::timeout(limit, async {
+        sock.write_all(&head).await?;
+        while let Some(frame) = body.frame().await {
+            let Ok(data) = frame.map_err(std::io::Error::other)?.into_data() else {
+                continue;
+            };
+            if chunked {
+                sock.write_all(format!("{:X}\r\n", data.len()).as_bytes())
+                    .await?;
+            }
+            sock.write_all(&data).await?;
+            if chunked {
+                sock.write_all(b"\r\n").await?;
+            }
+        }
+        if chunked {
+            sock.write_all(b"0\r\n\r\n").await?;
+        }
+        sock.flush().await
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "response write took too long")
+    })?
 }
 
-/// The status line and headers of `resp`, through the blank line, as the hand-written writer
-/// ([`write`], behind [`write_response`] and the refusals of [`read_request`]) sends them; the
-/// hyper door frames the same [`header_fields`] itself.
-///
-/// A `204` or a `304` never carries `Content-Length`, whatever `content_length` says (ledger
-/// #1597). Neither has content, and both end at the blank line (RFC 9112 §6.3, the first rule),
-/// so the header frames nothing; RFC 9110 §8.6 forbids it on a `204` outright, and allows it on
-/// a `304` only as the length a `200` would have carried. This writer omits it on a `304`
-/// rather than send that length: it is optional, a `304` built from an `If-None-Match` hit has
-/// no content to measure, and a wrong one (a `0`, as this used to send) misleads a cache that
-/// updates its stored response from the `304`'s headers. A HEAD of either is the same head.
-fn head_of(resp: &Resp, content_length: Option<u64>) -> String {
-    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
-    for (name, value) in header_fields(resp, content_length) {
-        head.push_str(&format!("{name}: {value}\r\n"));
+/// HTTP/1.1 framing for both plain-socket writers.
+fn head_of<'a>(
+    status: u16,
+    reason: &[u8],
+    fields: impl Iterator<Item = (&'a str, &'a [u8])>,
+    chunked: bool,
+) -> Vec<u8> {
+    let mut head = format!("HTTP/1.1 {status} ").into_bytes();
+    head.extend_from_slice(reason);
+    head.extend_from_slice(b"\r\n");
+    for (name, value) in fields {
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value);
+        head.extend_from_slice(b"\r\n");
     }
-    head.push_str("Connection: close\r\n\r\n");
+    if chunked {
+        head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    }
+    head.extend_from_slice(b"Connection: close\r\n\r\n");
     head
 }
 
 /// The header fields of `resp`, in the order they are written, `Content-Length` last and never
-/// on a `204` or `304` (see [`head_of`]). No `Connection`: that is the connection's business, not
+/// on a `204` or `304` (RFC 9110 §8.6). A 304 could name the corresponding 200 length, but
+/// the empty response body does not tell us that length. No `Connection`: that is the connection's business, not
 /// the answer's, and HTTP/2 and HTTP/3 forbid it. One list for both writers, the hand-written
 /// [`head_of`] and the hyper door ([`door`]), so they cannot drift apart.
 fn header_fields(resp: &Resp, content_length: Option<u64>) -> Vec<(&str, String)> {

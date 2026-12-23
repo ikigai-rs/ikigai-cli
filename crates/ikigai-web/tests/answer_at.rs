@@ -1,0 +1,342 @@
+//! A host-selected resource and the listener's one route answer the same request.
+mod common;
+
+use async_trait::async_trait;
+use http_body_util::BodyExt;
+use ikigai_core::{
+    ActionSpec, Body, ByteStream, Bytes, ContentId, Description, Endpoint, EndpointSpace, Error,
+    Exact, Invocation, Iri, Kernel, Replay, ReprType, Representation, Verb, DEFAULT_STREAM_MEMORY,
+};
+use ikigai_web::{
+    public_cap, read_request, write_door_answer, Answering, CorsPolicy, Door, DoorBody, EdgeConfig,
+    HttpRequest, ReadRedirect, Refusal, Route, RouteTable,
+};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+
+const DATA: &[u8] = b"0123456789";
+struct File;
+
+impl Replay for File {
+    fn open(&self) -> ByteStream {
+        self.open_at(0).unwrap()
+    }
+    fn open_at(&self, offset: u64) -> Option<ByteStream> {
+        let bytes = &DATA[offset as usize..];
+        Some(Box::pin(futures::stream::iter(
+            bytes.chunks(2).map(|part| Ok(Bytes::from_static(part))),
+        )))
+    }
+    fn len_hint(&self) -> Option<u64> {
+        Some(DATA.len() as u64)
+    }
+    fn validator(&self) -> Option<ContentId> {
+        Some(ContentId::of(DATA))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Resource {
+    described: Arc<AtomicUsize>,
+    produced: Arc<AtomicUsize>,
+    held: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Endpoint for Resource {
+    fn describe(&self) -> Description {
+        self.described.fetch_add(1, SeqCst);
+        Description::new("doc")
+            .action(ActionSpec::new(Verb::Source).output("application/json"))
+            .action(ActionSpec::new(Verb::Sink))
+            .action(ActionSpec::new(Verb::Delete))
+    }
+
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        self.invoke_body(inv).await?.collect(1024).await
+    }
+
+    async fn invoke_body(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation<Body>> {
+        let body = match inv.request.target.as_str() {
+            "urn:t:broken" => Body::once(futures::stream::iter([
+                Ok(Bytes::from_static(b"part")),
+                Err(Error::Endpoint("stream failed".into())),
+            ])),
+            "urn:t:file" => Body::replay(File),
+            "urn:t:stream" => Body::once(futures::stream::iter([Ok(Bytes::from_static(DATA))])),
+            "urn:t:large" => {
+                let produced = self.produced.clone();
+                let held = self.held.clone();
+                Body::once(futures::stream::iter((0..CHUNKS).map(move |_| {
+                    produced.fetch_add(1, SeqCst);
+                    assert_eq!(held.fetch_add(CHUNK, SeqCst), 0);
+                    Ok(Bytes::from_owner(Chunk(vec![0; CHUNK], held.clone())))
+                })))
+            }
+            "urn:t:private"
+                if !inv.capability.allows("urn:cap:test")
+                    && inv.capability.principal().is_none() =>
+            {
+                return Err(Error::Denied("sign in to read <this>".into()))
+            }
+            _ if inv.request.verb == Verb::Delete => Body::Bytes(Bytes::new()),
+            _ => Body::Bytes(Bytes::from_static(br#"{"a":1}"#)),
+        };
+        Ok(Representation::from_body(
+            ReprType::new("application/json"),
+            body,
+        ))
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // internal: test fixture with fixed bindings
+fn kernel(resource: Resource) -> Arc<Kernel> {
+    let mut space = EndpointSpace::new();
+    for name in ["doc", "file", "stream", "large", "private", "broken"] {
+        space = space.bind(Exact::new(format!("urn:t:{name}")), resource.clone());
+    }
+    Arc::new(Kernel::new(Arc::new(space)))
+}
+
+fn config() -> EdgeConfig {
+    EdgeConfig {
+        routes_only: true,
+        routes: RouteTable::new(vec![Route {
+            pattern: "/{name}".into(),
+            iri_template: "urn:t:{name}".into(),
+            cap: None,
+            cors: None,
+            csp: None,
+            redirect: None,
+        }]),
+        cors: CorsPolicy {
+            allowed_origins: vec!["https://client.test".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+async fn parse(raw: &str) -> HttpRequest {
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    client.write_all(raw.as_bytes()).await.unwrap();
+    read_request(&mut server, None, &EdgeConfig::default())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn wire(answer: http::Response<DoorBody>) -> String {
+    let mut out = Vec::new();
+    write_door_answer(&mut out, answer, &EdgeConfig::default())
+        .await
+        .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+// HTTP field names are case insensitive and the two writers order fields differently.
+fn normalized(raw: &str) -> (&str, Vec<(String, &str)>, &str) {
+    let (lines, body) = common::split(raw);
+    let mut headers: Vec<_> = lines[1..]
+        .iter()
+        .map(|line| {
+            let (name, value) = line.split_once(':').unwrap();
+            (name.to_ascii_lowercase(), value.trim())
+        })
+        .collect();
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    (lines[0], headers, body)
+}
+
+#[tokio::test]
+async fn same_answers() {
+    let addr = common::start(kernel(Resource::default()), config(), public_cap()).await;
+    let door = Door::new(kernel(Resource::default()), public_cap(), config());
+    let get = common::send(addr, b"GET /doc HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let tag = common::header(&get, "etag").unwrap();
+    for (method, path, extra, body, status) in [
+        ("GET", "doc", "", "", 200),
+        ("HEAD", "doc", "", "", 200),
+        ("OPTIONS", "doc", "", "", 204),
+        ("TRACE", "doc", "", "", 405),
+        ("GET", "doc?description", "", "", 200),
+        ("GET", "doc", "Accept: application/json", "", 200),
+        ("GET", "doc", "Accept: image/png", "", 406),
+        ("GET", "doc", &format!("If-None-Match: {tag}"), "", 304),
+        ("PUT", "doc", &format!("If-Match: {tag}"), "{}", 200),
+        ("PUT", "doc", "If-Match: \"old\"", "{}", 412),
+        ("PUT", "doc", "Content-Type: application/json", "{}", 200),
+        ("DELETE", "doc", "", "", 204),
+        (
+            "PATCH",
+            "doc",
+            "Content-Type: application/merge-patch+json",
+            "{\"b\":2}",
+            200,
+        ),
+        ("PATCH", "doc", "Content-Type: text/plain", "x", 415),
+        ("GET", "file", "Range: bytes=3-7", "", 206),
+        ("GET", "stream", "", "", 200),
+        ("GET", "missing", "", "", 404),
+        ("GET", "private", "", "", 403),
+        ("GET", "missing", "Accept: text/html", "", 404),
+        ("HEAD", "missing", "Accept: text/html", "", 404),
+    ] {
+        let extra = if extra.is_empty() {
+            String::new()
+        } else {
+            format!("{extra}\r\n")
+        };
+        let raw = format!(
+            "{method} /{path} HTTP/1.1\r\nHost: x\r\nOrigin: https://client.test\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+            body.len()
+        );
+        let expected = common::send(addr, raw.as_bytes()).await;
+        let iri = Iri::parse(format!("urn:t:{}", path.split('?').next().unwrap())).unwrap();
+        let answer = door.answer_at(parse(&raw).await, iri).await;
+        assert_eq!(answer.status(), status, "{raw}\n{expected}");
+        assert_eq!(
+            answer.headers()["access-control-allow-origin"],
+            "https://client.test"
+        );
+        let actual = wire(answer).await;
+        assert_eq!(normalized(&actual), normalized(&expected), "{raw}");
+    }
+}
+
+struct Chunk(Vec<u8>, Arc<AtomicUsize>);
+
+impl AsRef<[u8]> for Chunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        self.1.fetch_sub(self.0.len(), SeqCst);
+    }
+}
+
+const CHUNK: usize = 64 * 1024;
+const CHUNKS: usize = DEFAULT_STREAM_MEMORY as usize / CHUNK + 1;
+
+#[tokio::test]
+async fn only_the_requested_chunk_is_produced() {
+    let resource = Resource::default();
+    let door = Door::new(kernel(resource.clone()), public_cap(), config());
+    let req = parse("GET /doc HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let mut body = door
+        .answer_at(req, Iri::parse("urn:t:large").unwrap())
+        .await
+        .into_body();
+    assert_eq!(resource.produced.load(SeqCst), 0);
+    for n in 1..=CHUNKS {
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(frame.data_ref().unwrap().len(), CHUNK);
+        assert_eq!(resource.produced.load(SeqCst), n);
+        assert_eq!(resource.held.load(SeqCst), CHUNK);
+    }
+    assert!(body.frame().await.is_none());
+    assert_eq!(resource.held.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn intake_then_admission_before_description() {
+    let resource = Resource::default();
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let calls = admitted.clone();
+    let door = Door::new(
+        kernel(resource.clone()),
+        Arc::new(|_| panic!("capability before admission")),
+        EdgeConfig {
+            max_body_bytes: 2,
+            admit_fn: Some(Arc::new(move |_| {
+                calls.fetch_add(1, SeqCst);
+                Some(Refusal {
+                    status: 403,
+                    reason: "no access".into(),
+                })
+            })),
+            around_fn: Some(Arc::new(|_, _| panic!("around before admission"))),
+            ..config()
+        },
+    );
+    let before = resource.described.load(SeqCst);
+    for (body, status) in [("abc", 413), ("ab", 403)] {
+        let mut req = parse("GET /doc?description HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        req.body = body.as_bytes().to_vec();
+        let answer = door.answer_at(req, Iri::parse("urn:t:doc").unwrap()).await;
+        assert_eq!(answer.status(), status);
+        assert_eq!(resource.described.load(SeqCst), before);
+    }
+    assert_eq!(admitted.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn only_the_host_selects_the_resource_and_grants_scopes() {
+    let mut config = config();
+    config.routes.routes[0].cap = Some(vec!["urn:cap:test".into()]);
+    config.principal_fn = Some(Arc::new(|_| Some("urn:user:alice".into())));
+    config.read_redirects = vec![ReadRedirect::exact("/old", "/doc").unwrap()];
+    config.push = Some(ikigai_web::PushConfig {
+        path: "/events".into(),
+        max_streams: 0,
+        ..Default::default()
+    });
+    let wrapped = Arc::new(AtomicUsize::new(0));
+    let calls = wrapped.clone();
+    config.around_fn = Some(Arc::new(move |_, answer| {
+        let calls = calls.clone();
+        Answering::new(async move {
+            let result = answer.await;
+            calls.fetch_add(1, SeqCst);
+            result
+        })
+    }));
+    let door = Door::new(kernel(Resource::default()), public_cap(), config);
+    for path in ["/doc", "/old", "/events", "/no/route"] {
+        let req = parse(&format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n")).await;
+        let answer = door
+            .answer_at(req, Iri::parse("urn:t:private").unwrap())
+            .await;
+        assert_eq!(answer.status(), 403, "{path}");
+        assert!(wire(answer).await.contains("sign in to read <this>"));
+    }
+    assert_eq!(wrapped.load(SeqCst), 4);
+}
+
+#[tokio::test]
+async fn a_range_reports_remaining_bytes_after_each_frame() {
+    use http_body::Body as _;
+    let door = Door::new(kernel(Resource::default()), public_cap(), config());
+    let req = parse("GET /doc HTTP/1.1\r\nHost: x\r\nRange: bytes=3-7\r\n\r\n").await;
+    let mut body = door
+        .answer_at(req, Iri::parse("urn:t:file").unwrap())
+        .await
+        .into_body();
+    for (remaining, bytes) in [(5, "34"), (3, "56"), (1, "7")] {
+        assert_eq!(body.size_hint().exact(), Some(remaining));
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            bytes
+        );
+    }
+    assert_eq!(body.size_hint().exact(), Some(0));
+    assert!(body.frame().await.is_none());
+}
+
+#[tokio::test]
+async fn writer_leaves_a_failed_stream_incomplete() {
+    let door = Door::new(kernel(Resource::default()), public_cap(), config());
+    let req = parse("GET /doc HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let answer = door
+        .answer_at(req, Iri::parse("urn:t:broken").unwrap())
+        .await;
+    let mut out = Vec::new();
+    write_door_answer(&mut out, answer, &config())
+        .await
+        .unwrap_err();
+    assert!(out.ends_with(b"\r\n\r\n4\r\npart\r\n"));
+}

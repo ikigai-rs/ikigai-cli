@@ -49,7 +49,9 @@ pub(crate) const MAX_HEAD: usize = 64 * 1024;
 pub(crate) struct Unread;
 
 /// The content of a door's answer.
-pub(crate) enum DoorBody {
+pub struct DoorBody(Content);
+
+enum Content {
     /// The whole content, or `None` for none (a `HEAD`, a `204`, a `304`). Its length is known,
     /// so HTTP/1.1 frames it with `Content-Length`.
     Full(Option<Bytes>),
@@ -70,27 +72,27 @@ impl Body for DoorBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, StreamFailed>>> {
-        match self.get_mut() {
-            DoorBody::Full(content) => Poll::Ready(content.take().map(|b| Ok(Frame::data(b)))),
-            DoorBody::Stream(events) => events
+        match &mut self.get_mut().0 {
+            Content::Full(content) => Poll::Ready(content.take().map(|b| Ok(Frame::data(b)))),
+            Content::Stream(events) => events
                 .poll_recv(cx)
                 .map(|event| event.map(|b| Ok(Frame::data(b)))),
-            DoorBody::Streamed(sending) => sending
+            Content::Streamed(sending) => sending
                 .poll_chunk(cx)
                 .map(|chunk| chunk.map(|c| c.map(Frame::data))),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self, DoorBody::Full(None))
+        matches!(self.0, Content::Full(None))
     }
 
     fn size_hint(&self) -> SizeHint {
-        match self {
-            DoorBody::Full(None) => SizeHint::with_exact(0),
-            DoorBody::Full(Some(content)) => SizeHint::with_exact(content.len() as u64),
-            DoorBody::Stream(_) => SizeHint::default(),
-            DoorBody::Streamed(sending) => match sending.length() {
+        match &self.0 {
+            Content::Full(None) => SizeHint::with_exact(0),
+            Content::Full(Some(content)) => SizeHint::with_exact(content.len() as u64),
+            Content::Stream(_) => SizeHint::default(),
+            Content::Streamed(sending) => match sending.length() {
                 Some(length) => SizeHint::with_exact(length),
                 None => SizeHint::default(),
             },
@@ -120,17 +122,63 @@ where
         return upload::exchange(shared, head, body, plan).await;
     }
     match read_body(&shared.config, &mut head, body).await {
-        Ok(()) => reply(answer(shared, head).await),
-        Err(refused) => {
-            let mut resp = *refused;
-            if resp.status == 413 {
-                // Intake has not admitted this caller. Use only the built-in page and
-                // global policy: no route lookup or host hook that may assume identity.
-                resp = crate::error_page::negotiate_builtin(resp, &head);
-                crate::apply_edge_policy(&mut resp, &shared.config, &head, None);
-            }
-            unread(render(resp))
+        Ok(()) => reply(answer(shared, head, crate::Destination::Route(None)).await),
+        Err(refused) => unread(intake_error(shared, &head, *refused)),
+    }
+}
+
+fn intake_error(shared: &Shared, head: &HttpRequest, mut resp: Resp) -> http::Response<DoorBody> {
+    if resp.status == 413 {
+        // Before admission, only the built-in page and global policy are safe.
+        resp = crate::error_page::negotiate_builtin(resp, head);
+        crate::apply_edge_policy(&mut resp, &shared.config, head, None);
+    }
+    render(resp)
+}
+
+/// A reusable HTTP adapter for a host that owns its router and listener.
+#[derive(Clone)]
+pub struct Door(std::sync::Arc<Shared>);
+
+impl Door {
+    /// Build once so requests share rate limits and DELETE history.
+    pub fn new(
+        kernel: std::sync::Arc<ikigai_core::Kernel>,
+        cap_fn: crate::CapFn,
+        config: EdgeConfig,
+    ) -> Self {
+        Self(crate::shared(kernel, cap_fn, config, None))
+    }
+
+    /// Answer a fully read request for the host's chosen resource. Check untrusted
+    /// text before using it to build the target. The path never selects a resource.
+    /// Only the scopes returned by [`crate::CapFn`] apply, including any principal
+    /// scope. The principal hook still supplies write provenance.
+    ///
+    /// The host owns framing, the 64 KiB request head limit, header and body
+    /// deadlines, and the byte limit during intake (see [`crate::read_request`]).
+    /// This checks the declared and actual sizes again against [`EdgeConfig::max_body_bytes`].
+    /// No unread-body marker is needed because intake is complete.
+    ///
+    /// Admission, the around hook, resource handling, error pages, global security
+    /// headers and CORS work as on the listener. Listener-only features are bypassed:
+    ///
+    /// - Static and live route tables, including per-route policy.
+    /// - `routes_only` filtering.
+    /// - Configured read redirects.
+    /// - The push event stream.
+    /// - Spilled uploads.
+    ///
+    /// Poll the body as frames or use [`crate::write_door_answer`] on a plain socket.
+    pub async fn answer_at(
+        &self,
+        request: HttpRequest,
+        target: ikigai_core::Iri,
+    ) -> http::Response<DoorBody> {
+        if let Err(resp) = check_length(&request, self.0.config.max_body_bytes) {
+            return intake_error(&self.0, &request, *resp);
         }
+        reply(answer(&self.0, request, crate::Destination::At(target)).await)
     }
 }
 
@@ -138,7 +186,7 @@ where
 pub(crate) fn reply(reply: Reply) -> http::Response<DoorBody> {
     match reply {
         Reply::Whole(resp) => render(resp),
-        Reply::Stream { head, events } => framed(&head, None, DoorBody::Stream(events)),
+        Reply::Stream { head, events } => framed(&head, None, Content::Stream(events)),
     }
 }
 
@@ -192,15 +240,10 @@ fn head_of(parts: &http::request::Parts, peer: Option<IpAddr>) -> Result<HttpReq
     })
 }
 
-/// Read the body of `req` into it, under the door's body bound and deadline.
-async fn read_body<B>(config: &EdgeConfig, req: &mut HttpRequest, body: B) -> Result<(), Box<Resp>>
-where
-    B: Body,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
+fn check_length(req: &HttpRequest, max: usize) -> Result<(), Box<Resp>> {
     let head = req.method == "HEAD";
     let refuse = |status, reason, why: &str| refusal(head, status, reason, why);
-    let max = config.max_body_bytes;
+
     // REFUSE, DO NOT TRUNCATE, and decide on the declared length before reading a byte, so the
     // refusal costs nothing and a client holding its body back for `100 Continue` is never
     // invited (HTTP/1.1 sends the `100` only when the body is first read, below). A listener
@@ -209,16 +252,35 @@ where
     if let Some(declared) = req.header("content-length") {
         match declared.trim().parse::<u64>().ok() {
             None => return Err(refuse(400, "Bad Request", "malformed Content-Length")),
-            Some(n) if n > max as u64 => {
-                return Err(refuse(
-                    413,
-                    "Payload Too Large",
-                    &format!("request body too large: this route takes at most {max} bytes"),
-                ))
-            }
+            Some(n) if n > max as u64 => return Err(too_large(head, max)),
             Some(_) => {}
         }
     }
+    if req.body.len() > max {
+        return Err(too_large(head, max));
+    }
+    Ok(())
+}
+
+fn too_large(head: bool, max: usize) -> Box<Resp> {
+    refusal(
+        head,
+        413,
+        "Payload Too Large",
+        &format!("request body too large: this route takes at most {max} bytes"),
+    )
+}
+
+/// Read the body of `req` into it, under the door's body bound and deadline.
+async fn read_body<B>(config: &EdgeConfig, req: &mut HttpRequest, body: B) -> Result<(), Box<Resp>>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let max = config.max_body_bytes;
+    check_length(req, max)?;
+    let head = req.method == "HEAD";
+    let refuse = |status, reason, why: &str| refusal(head, status, reason, why);
     // A chunked body carries its length inside it, so the same bound is held as it arrives:
     // `Limited` fails the read the moment the body passes `max`, and that failure is a `413`,
     // never the first `max` bytes handed on. The whole body is read under its own deadline, for
@@ -244,11 +306,7 @@ where
     let body = match read {
         Err(_) => return Err(refuse(408, "Request Timeout", "request body took too long")),
         Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => {
-            return Err(refuse(
-                413,
-                "Payload Too Large",
-                &format!("request body too large: this route takes at most {max} bytes"),
-            ))
+            return Err(too_large(head, max))
         }
         // The client hung up part-way, or broke the framing: a PARTIAL submission, which the
         // endpoint must never be handed as if it were whole.
@@ -265,17 +323,17 @@ pub(crate) fn render(mut resp: Resp) -> http::Response<DoorBody> {
     if let Some(sending) = resp.stream.take() {
         let length = sending.length();
         let body = if resp.head_only {
-            DoorBody::Full(None)
+            Content::Full(None)
         } else {
-            DoorBody::Streamed(sending)
+            Content::Streamed(sending)
         };
         return framed(&resp, length, body);
     }
     let length = resp.body.len() as u64;
     let body = if resp.head_only || resp.body.is_empty() {
-        DoorBody::Full(None)
+        Content::Full(None)
     } else {
-        DoorBody::Full(Some(Bytes::from(std::mem::take(&mut resp.body))))
+        Content::Full(Some(Bytes::from(std::mem::take(&mut resp.body))))
     };
     framed(&resp, Some(length), body)
 }
@@ -283,8 +341,8 @@ pub(crate) fn render(mut resp: Resp) -> http::Response<DoorBody> {
 /// `resp`'s status, reason and [`header_fields`] around `body`. `content_length` is `None` only
 /// for the push stream. A header field that cannot be framed (a byte HTTP forbids) is the
 /// door's own bug, answered `500` naming it rather than dropped from the answer in silence.
-fn framed(resp: &Resp, content_length: Option<u64>, body: DoorBody) -> http::Response<DoorBody> {
-    let mut out = http::Response::new(body);
+fn framed(resp: &Resp, content_length: Option<u64>, body: Content) -> http::Response<DoorBody> {
+    let mut out = http::Response::new(DoorBody(body));
     *out.status_mut() =
         http::StatusCode::from_u16(resp.status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
     for (name, value) in header_fields(resp, content_length) {

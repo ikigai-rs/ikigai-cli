@@ -348,7 +348,7 @@ where
         }
     };
     let id: ContentId = held.id();
-    let out = reply(answer_admitted(shared, head, Some(id)).await);
+    let out = reply(answer_admitted(shared, head, crate::Destination::Route(Some(id))).await);
     // The answer is built: let the spill go. A body the answer still reads holds its own
     // handle on it.
     drop(held);
