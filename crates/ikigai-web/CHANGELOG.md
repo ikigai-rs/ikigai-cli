@@ -2,11 +2,14 @@
 
 ## Unreleased
 
-Additive: a patch release.
+A patch release.
 
 - Extended the HTTP conformance suite to version 2 with range, CORS preflight,
   and concurrent expected-state write checks (ledger #5239). Serving behavior is unchanged.
 
+- A `PATCH` with an unsupported or missing `Content-Type` and a failing precondition now
+  returns `415 Unsupported Media Type` with `Accept-Patch` instead of `412 Precondition Failed`.
+  Retrying with a current ETag could never make that patch succeed (ledger #5234).
 - Added version 1 of the HTTP conformance suite (ledger #4237). The Rust runner
   replays shared cases against a fresh web-lib listener in CI. The README describes
   the reference resources and adapter. Serving behavior is unchanged.
