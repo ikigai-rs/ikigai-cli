@@ -1007,6 +1007,7 @@ fn head_is_answered_with_the_head_alone_on_every_path() {
     ] {
         let refused = host.https("HEAD", path, token, b"");
         assert_eq!(refused.status, status, "HEAD {path}: {}", refused.head);
+        assert_eq!(refused.header("retry-after"), None, "HEAD {path}");
         assert!(
             refused.body.is_empty(),
             "HEAD {path} has no content: {:?}",

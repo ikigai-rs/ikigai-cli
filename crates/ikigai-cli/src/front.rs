@@ -114,13 +114,18 @@ fn refusal(status: u16, kind: &str, message: &str) -> Response {
     Response::new(status, JSON, body.into_bytes())
 }
 
-/// The answer to a kernel error: its status and its typed JSON.
+/// The answer to a kernel error: its status, typed JSON and any stated retry delay.
 fn error_response(e: &Error) -> Response {
-    Response::new(
+    let response = Response::new(
         ikigai_web::error_status(e),
         JSON,
         ikigai_web::error_json(e).into_bytes(),
-    )
+    );
+    if let Some(seconds) = ikigai_web::retry_after_seconds(e) {
+        response.with_header("Retry-After", &seconds.to_string())
+    } else {
+        response
+    }
 }
 
 /// Whether `method` reads: GET, or HEAD, which is GET answered with the head alone.
@@ -724,6 +729,112 @@ mod tests {
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| std::str::from_utf8(v).unwrap())
+    }
+
+    /// Exercise the front's TLS, authentication, kernel dispatch and HTTP writer together.
+    #[allow(clippy::disallowed_methods)] // internal: fixed test endpoint with no named inputs
+    async fn refused_over_https(error: Error, method: &str) -> String {
+        use ikigai_core::{Capability, EndpointSpace, Exact, FnEndpoint};
+        use ikigai_embedded::tokens;
+        use tokio::io::AsyncReadExt;
+        use tokio_rustls::{rustls::pki_types::ServerName, TlsAcceptor, TlsConnector};
+
+        let space = EndpointSpace::new().bind(
+            Exact::new("urn:layers:me"),
+            FnEndpoint::new("me", move |_| Err(error.clone())),
+        );
+        let pem = ikigai_quic::generate().cert_pem;
+        let token = tokens::generate().unwrap();
+        let mut bindings = tokens::Tokens::default();
+        let binding = bindings
+            .insert(
+                &token,
+                &ikigai_quic::fingerprint_of_pem(&pem).unwrap(),
+                "test",
+                &tokens::now(),
+                &tokens::rfc3339(tokens::now_utc() + tokens::default_lifetime()),
+                false,
+            )
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("front-{}.json", binding.id));
+        tokens::save_to(&path, &bindings).unwrap();
+        let front = Arc::new(Front {
+            kernel: Arc::new(Kernel::new(Arc::new(space))),
+            minter: Arc::new(|_| {
+                Some(ikigai_quic::Session {
+                    capability: Capability::scoped(["urn:cap:test:read"]),
+                    file_segment: String::new(),
+                    principal: None,
+                })
+            }),
+            tokens: path.clone(),
+            trust: Arc::new(move || Ok(vec![pem.clone()])),
+            edge: EdgeConfig::default(),
+        });
+
+        let identity = ikigai_quic::generate();
+        let server = ikigai_quic::https_server_tls_asking_client_cert(&identity).unwrap();
+        let client = ikigai_quic::pinned_https_client_tls(&identity.cert_pem).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (sock, peer) = listener.accept().await.unwrap();
+            connection(front, TlsAcceptor::from(Arc::new(server)), sock, peer, true)
+                .await
+                .unwrap();
+        });
+        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("ikigai").unwrap(), sock)
+            .await
+            .unwrap();
+        let request = format!(
+            "{method} /layers/me HTTP/1.1\r\nHost: ikigai\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        tls.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        tls.read_to_string(&mut out).await.unwrap();
+        task.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        out
+    }
+
+    #[test]
+    fn kernel_refusals_send_retry_after_only_for_a_stated_delay() {
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let limited = |delay| Error::RetryAfter {
+            delay,
+            detail: "limited".into(),
+        };
+        for (error, status, expected) in [
+            (limited(Some(Duration::from_secs(30))), 429, Some("30")),
+            (limited(Some(Duration::from_millis(250))), 429, Some("1")),
+            (limited(Some(Duration::from_millis(1500))), 429, Some("2")),
+            (limited(None), 429, None),
+            (Error::Unavailable("busy".into()), 503, None),
+        ] {
+            for method in ["GET", "HEAD"] {
+                let out = runtime.block_on(refused_over_https(error.clone(), method));
+                let (head, body) = out.split_once("\r\n\r\n").unwrap();
+                assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+                if method == "GET" {
+                    assert_eq!(body, ikigai_web::error_json(&error));
+                } else {
+                    assert_eq!(body, "");
+                }
+                let retry = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))
+                    .map(|(_, value)| value.trim())
+                    .collect::<Vec<_>>();
+                assert_eq!(retry, expected.as_slice(), "{method}: {out}");
+            }
+        }
     }
 
     /// Ledger #1594: a connection past the cap is answered after its request line is read, so

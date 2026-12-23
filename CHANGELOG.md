@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+The layers HTTPS front now sends `Retry-After` on a `429` when the kernel specifies a
+wait (ledger #5232). GET and HEAD report the same delay, rounded up to at least one
+second. The JSON body is unchanged.
+
 In either REPL, `script <iri>` runs without changing an open Lisp buffer. Lisp blocks
 (`:lisp` through `:end`) keep working in stored scripts and shell scripts (`ikigai <file>.iki`
 and `--script`). An unmatched delimiter now reports its line and how to fix it.
