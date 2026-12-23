@@ -21,7 +21,7 @@
 //! - **query + body → inputs**: query params become inspectable request args; a write's body
 //!   is the piped `content`, with the request Content-Type surfaced as `content-type`.
 //! - **PATCH is read-modify-write**: the request Content-Type selects a strategy from a
-//!   registry (RFC 7386 JSON Merge Patch today) that transforms the current representation
+//!   registry (RFC 7396 JSON Merge Patch today) that transforms the current representation
 //!   before it is Sunk; conditional (`If-Match`) writes get optimistic-concurrency (→412).
 //! - **`cap_of(request)` is the multi-tenant door** — every request resolves under a
 //!   capability derived from its identity. A public default (or a fixed `--cap` ceiling that
@@ -1980,10 +1980,12 @@ async fn respond(
     }
 
     if req.method == "OPTIONS" {
-        return Resp {
-            allow: Some(allow),
-            ..Resp::status(204, "No Content")
-        };
+        let mut resp = Resp::status(204, "No Content");
+        resp.allow = Some(allow);
+        if declared.contains(&Verb::Sink) {
+            advertise_patch(&mut resp);
+        }
+        return resp;
     }
 
     let verb = match verb_for_method(&req.method) {
@@ -2329,12 +2331,21 @@ fn has_precondition(req: &HttpRequest) -> bool {
 /// the new bytes (or a reason it couldn't).
 type PatchStrategy = fn(&[u8], &[u8]) -> Result<Vec<u8>, String>;
 
+const MERGE_PATCH_JSON: &str = "application/merge-patch+json";
+
+/// RFC 5789 §§2.2 and 3.1: advertise supported formats on PATCH-capable OPTIONS
+/// responses and when rejecting an unsupported patch format.
+fn advertise_patch(resp: &mut Resp) {
+    resp.headers
+        .push(("Accept-Patch".into(), MERGE_PATCH_JSON.into()));
+}
+
 /// The PATCH content-type registry: request `Content-Type` → a patch strategy, extensible
-/// per media type. Today RFC 7386 JSON Merge Patch; json-patch (RFC 6902), SPARQL Update,
+/// per media type. Today RFC 7396 JSON Merge Patch; json-patch (RFC 6902), SPARQL Update,
 /// LDP, and Solid PATCH are future registry entries (some routed through kernel resources).
 fn patch_strategy(content_type: &str) -> Option<PatchStrategy> {
     match content_type {
-        "application/merge-patch+json" => Some(merge_patch_json),
+        MERGE_PATCH_JSON => Some(merge_patch_json),
         _ => None,
     }
 }
@@ -2367,11 +2378,13 @@ async fn apply_patch(
     let strategy = match patch_strategy(ct) {
         Some(s) => s,
         None => {
-            return Resp::text(
+            let mut resp = Resp::text(
                 415,
                 "Unsupported Media Type",
                 "no patch strategy for this Content-Type",
-            )
+            );
+            advertise_patch(&mut resp);
+            return resp;
         }
     };
     let current = match kernel
@@ -2407,7 +2420,7 @@ async fn apply_patch(
     }
 }
 
-/// RFC 7386 JSON Merge Patch: recursively merge the patch object into the current value;
+/// RFC 7396 JSON Merge Patch: recursively merge the patch object into the current value;
 /// a `null` value deletes that key; a non-object patch replaces the target wholesale.
 fn merge_patch_json(current: &[u8], patch: &[u8]) -> Result<Vec<u8>, String> {
     let mut target: serde_json::Value = if current.is_empty() {
@@ -2421,7 +2434,7 @@ fn merge_patch_json(current: &[u8], patch: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&target).map_err(|e| e.to_string())
 }
 
-/// The recursive core of RFC 7386.
+/// The recursive core of RFC 7396.
 fn merge_json(target: &mut serde_json::Value, patch: &serde_json::Value) {
     use serde_json::Value;
     if let Value::Object(patch_map) = patch {
@@ -5537,6 +5550,10 @@ mod tests {
         let resp = roundtrip(addr, "OPTIONS /test/id/hello HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert!(resp.starts_with("HTTP/1.1 204"), "got: {resp}");
         assert!(resp.contains("Allow: GET, HEAD, OPTIONS"), "got: {resp}");
+        assert!(
+            !resp.to_ascii_lowercase().contains("\r\naccept-patch:"),
+            "got: {resp}"
+        );
     }
 
     #[test]
@@ -5634,6 +5651,10 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 204"), "got: {resp}");
         assert!(
             resp.contains("Allow: POST, PUT, PATCH, OPTIONS"),
+            "got: {resp}"
+        );
+        assert!(
+            resp.contains("\r\nAccept-Patch: application/merge-patch+json\r\n"),
             "got: {resp}"
         );
     }
@@ -6480,15 +6501,20 @@ mod tests {
     #[tokio::test]
     async fn patch_unsupported_content_type_is_415() {
         let addr = start().await;
-        let resp = roundtrip(
-            addr,
-            "PATCH /test/jdoc HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi",
-        )
-        .await;
-        assert!(
-            resp.starts_with("HTTP/1.1 415 Unsupported Media Type"),
-            "got: {resp}"
-        );
+        for content_type in ["Content-Type: text/plain\r\n", ""] {
+            let request = format!(
+                "PATCH /test/jdoc HTTP/1.1\r\nHost: x\r\n{content_type}Content-Length: 2\r\n\r\nhi"
+            );
+            let resp = roundtrip(addr, &request).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+                "got: {resp}"
+            );
+            assert!(
+                resp.contains("\r\nAccept-Patch: application/merge-patch+json\r\n"),
+                "got: {resp}"
+            );
+        }
     }
 
     #[tokio::test]
