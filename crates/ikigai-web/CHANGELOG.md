@@ -14,6 +14,10 @@ Additive: a patch release.
   `fan_out` spawns. `None` (the default) changes nothing.
 - An `EdgeConfig` written as a struct literal without `..EdgeConfig::default()` needs the new
   field; every one in this workspace already uses the default.
+- `OPTIONS` on a resource that accepts `PATCH` now sends
+  `Accept-Patch: application/merge-patch+json` (RFC 5789 section 3.1), and a `415` for an
+  unknown or missing patch type sends the same header (section 2.2). JSON Merge Patch citations
+  now name RFC 7396, which obsoleted RFC 7386; how a patch is applied is unchanged (ledger #4228).
 
 ## 0.7.0
 
