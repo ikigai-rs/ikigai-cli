@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Additive: a patch release.
+
+- `EdgeConfig::around_fn` (an `AroundFn`, with the opaque `Answering`/`Answered` future it
+  wraps): a host scopes a per-request value from the `HttpRequest` around the door's answer to
+  an admitted request, for example a `tokio::task_local!` set from a header (ledger #5118, door
+  tracing step 4). The kernel issue and the endpoint it invokes run on the task serving the
+  connection, so the endpoint sees the value; it is not a request argument and not part of the
+  cache key. It runs after admission and intake, so a refused or over-long request never
+  reaches it; it does not reach the push stream's events or a sub-request a scheduled kernel's
+  `fan_out` spawns. `None` (the default) changes nothing.
+- An `EdgeConfig` written as a struct literal without `..EdgeConfig::default()` needs the new
+  field; every one in this workspace already uses the default.
+
 ## 0.7.0
 
 Moved to ikigai-core 0.5.7 (the core 0.5 cascade, wave 3, ledger #4661), released from the
