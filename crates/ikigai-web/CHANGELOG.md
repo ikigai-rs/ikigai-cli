@@ -4,6 +4,9 @@
 
 Additive: a patch release.
 
+- Added version 1 of the HTTP conformance suite (ledger #4237). The Rust runner
+  replays shared cases against a fresh web-lib listener in CI. The README describes
+  the reference resources and adapter. Serving behavior is unchanged.
 - HTTP/1.1 now uses the same bounded lingering close as a header timeout when it answers
   before reading the whole request body (ledger #2871). A client still sending can read a
   `413` or an upload refusal to the end without a connection reset on macOS.
