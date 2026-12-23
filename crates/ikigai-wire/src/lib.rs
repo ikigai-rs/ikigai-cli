@@ -25,6 +25,9 @@ pub use stream::{
     STREAMS_SINCE, STREAM_MAGIC,
 };
 
+pub mod w3c;
+pub use w3c::{W3cContext, TRACEPARENT_MAX_LEN};
+
 /// Bumped when the on-wire shape changes incompatibly. v2 adds [`Call::IssueAs`]
 /// (capability-on-the-wire); v3 adds [`Call::IssueTraced`] /
 /// [`Reply::ResolvedTraced`] (trace-over-the-wire); v5 changes `TraceEvent`'s
