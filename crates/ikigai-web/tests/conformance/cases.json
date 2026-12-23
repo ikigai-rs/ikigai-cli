@@ -1,8 +1,16 @@
-{"version": 1, "cases": [
+{"version": 2, "cases": [
   { "id": "plain", "spec": "RFC 9110 12.5.1",
     "request": {"method":"GET","path":"/test/faces","headers":{"Accept":"text/plain","Origin":"https://other.example"}},
     "status": 200, "required": {"Content-Type":"text/plain","Vary":"Accept","Cache-Control":"public, no-cache","Content-Length":"3","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"}, "forbidden": ["Access-Control-Allow-Origin","Strict-Transport-Security"],
     "body":{"exact":"one"},"capture":"plain" },
+  {"id":"range-full","spec":"RFC 9110 13.1.5, 14.2, 14.4","request":{"method":"GET","path":"/test/range","headers":{}},"status":200,"required":{"Accept-Ranges":"bytes"},"forbidden":[],"body":{"exact":"0123456789abcdefghijklmnopqrstuvwxyz"},"capture":"range"},
+  {"id":"range-part","spec":"RFC 9110 13.1.5, 14.2, 14.4","request":{"method":"GET","path":"/test/range","headers":{"Range":"bytes=3-11"}},"status":206,"required":{"Content-Range":"bytes 3-11/36"},"forbidden":[],"body":{"exact":"3456789ab"}},
+  {"id":"range-outside","spec":"RFC 9110 13.1.5, 14.2, 14.4","request":{"method":"GET","path":"/test/range","headers":{"Range":"bytes=99-"}},"status":416,"required":{"Content-Range":"bytes */36"},"forbidden":[],"body":"nonempty"},
+  {"id":"range-if-match","spec":"RFC 9110 13.1.5, 14.2, 14.4","request":{"method":"GET","path":"/test/range","headers":{"Range":"bytes=3-11","If-Range":"${range}"}},"status":206,"required":{"Content-Range":"bytes 3-11/36"},"forbidden":[],"body":{"exact":"3456789ab"}},
+  {"id":"range-if-weak","spec":"RFC 9110 13.1.5, 14.2, 14.4","request":{"method":"GET","path":"/test/range","headers":{"Range":"bytes=3-11","If-Range":"W/${range}"}},"status":200,"required":{},"forbidden":["Content-Range"],"body":{"exact":"0123456789abcdefghijklmnopqrstuvwxyz"}},
+  {"id":"range-if-stale","spec":"RFC 9110 13.1.5, 14.2, 14.4","request":{"method":"GET","path":"/test/range","headers":{"Range":"bytes=3-11","If-Range":"\"stale\""}},"status":200,"required":{},"forbidden":["Content-Range"],"body":{"exact":"0123456789abcdefghijklmnopqrstuvwxyz"}},
+  {"id":"preflight-allowed","spec":"Fetch 3.3","configuration":"cors","request":{"method":"OPTIONS","path":"/test/json","headers":{"Origin":"https://app.example","Access-Control-Request-Method":"PUT"}},"status":204,"required":{"Access-Control-Allow-Origin":"https://app.example","Access-Control-Allow-Methods":"GET, HEAD, POST, PUT, PATCH, OPTIONS"},"forbidden":[],"body":{"exact":""}},
+  {"id":"preflight-other","spec":"Fetch 3.3","configuration":"cors","request":{"method":"OPTIONS","path":"/test/json","headers":{"Origin":"https://other.example","Access-Control-Request-Method":"PUT"}},"status":204,"required":{},"forbidden":["Access-Control-Allow-Origin"],"body":{"exact":""}},
   { "id": "head", "spec": "RFC 9110 9.3.2",
     "request": {"method":"HEAD","path":"/test/faces","headers":{"Accept":"text/plain"}},
     "status": 200, "required": {"Content-Type":"text/plain","Vary":"Accept","Cache-Control":"public, no-cache","Content-Length":"3","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","ETag":"${plain}"}, "forbidden": ["Transfer-Encoding"],

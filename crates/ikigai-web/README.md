@@ -727,10 +727,10 @@ capability model:
 
 Run `cargo test -p ikigai-web --locked --test conformance -- --nocapture` to see
 web-lib's expected failures. The workspace test jobs run the same integration test.
-[Version 1](tests/conformance/cases.json) follows
+[Version 2](tests/conformance/cases.json) follows
 [the serving rules in section 2](https://github.com/ikigai-rs/ikigai-http/blob/main/docs/research/http-consistency.md).
 Replay the array in order against one fresh server. Later requests use earlier
-responses and state. These sequential checks do not establish atomicity under races.
+responses and state. A separate concurrent check exercises atomicity under races.
 
 ### Supply an adapter
 
@@ -741,18 +741,26 @@ See [the web-lib adapter](tests/conformance/main.rs) and [listener setup](tests/
 
 | Path | Initial state and behavior |
 |---|---|
+| `/test/range` | Read-only `text/plain` with the 36 bytes `0123456789abcdefghijklmnopqrstuvwxyz`, no newline. It must be seekable, have a known length and a strong ETag, and support byte ranges. |
+| `/test/race` | Read and write plain text, initially `initial`. A write takes the declared `expected` query argument and atomically compares it to the current value before replacing it with the request body. Return 200 on success and 409 on a mismatch. Reads return the current value. |
 | `/test/faces` | Read-only, never expires. Offer `text/plain` (default, `one`), `application/json` (`{"value":"one"}`) and `text/turtle` (`<urn:s> <urn:p> "one" .`) in that order, without a trailing newline. |
 | `/test/json` | Volatile, readable and writable. Start with `{"value":"one","keep":true}`. Default to JSON. The plain text view is the value string alone. Count every write invocation and return the stored JSON on success. |
 | `/test/graph` | Read and replace an initially empty N-Triples graph. Return the stored graph on success. The server applies SPARQL 1.1 Update. The fixture uses just one ground triple. |
 | `/test/limited` | Every read hits a quota with 1,500 ms left. The HTTP response should specify a two-second wait. |
 | `/test/send` | Write only. Count every endpoint invocation, including attempted reads, and return plain text `sent` on a write. Metadata lookup does not count. |
 
+Start a second listener with the same resources and policies, except CORS allows only
+`https://app.example`. Leave the CORS method list derived from each resource’s
+declared verbs. The `configuration: "cors"` cases use that listener; cases without
+the field use the CORS-closed listener. The two listeners may share resources.
+
 For Rust, copy [runner.rs](tests/conformance/runner.rs) and `cases.json` together
 under `tests/conformance/`. Copy [wire.rs](tests/common/wire.rs) as
 `tests/conformance/common.rs`. Use Serde with derive, serde_json and Tokio with
 networking, I/O utilities, time and test runtime support. In that directory's
 `main.rs`, declare `mod common;` and `mod runner;`. After startup, call
-`runner::run(addr, || (json_writes(), send_calls()), &[]).await` from a Tokio test.
+`runner::run(addr, cors_addr, || (json_writes(), send_calls()), &[]).await`, then
+`runner::race(addr).await` from a multithreaded Tokio test.
 Both counters are cumulative and start at zero. Stop the server after replay.
 Keep known failures local to the adapter as triples of case ID, observed difference
 and reason. A changed difference or unexpected pass fails the test.
@@ -767,7 +775,16 @@ values exactly. `capture` saves a strong ETag including quotes for `${name}`
 in later headers. Body predicates check exact text, a trimmed line, all listed
 substrings, structural JSON equality, nonempty text or a problem document with
 a URI-like type and a title containing words. Check `writes` and `calls` after the
-response when present.
+response when present. Reject unknown configurations. Version 2 adds the optional
+`configuration` field; a version 1 reader must not silently run these cases against
+the wrong listener.
+
+The separate racing check sends two concurrent PUTs to `/test/race` with the same
+`expected` value and distinct bodies, 100 times. Exactly one must return 200 and
+the other 409; a subsequent GET must return the winner's body, which becomes the
+next round's expected value. Start from `initial`. Use independent connections and
+a server capable of processing requests concurrently. This tests the resource's
+atomic compare-and-write contract, not the door's `If-Match` check.
 
 ## Build
 

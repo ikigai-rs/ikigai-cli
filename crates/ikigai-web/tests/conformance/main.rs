@@ -3,11 +3,12 @@
 mod common;
 mod runner;
 
+use async_trait::async_trait;
 use ikigai_core::{
-    ActionSpec, Description, EndpointSpace, Error, Exact, FnEndpoint, Invocation, Kernel, ReprType,
-    Representation, Verb,
+    ActionSpec, ArgSpec, Body, ByteStream, Bytes, ContentId, Description, Endpoint, EndpointSpace,
+    Error, Exact, FnEndpoint, Invocation, Kernel, Replay, ReprType, Representation, Verb,
 };
-use ikigai_web::{public_cap, EdgeConfig};
+use ikigai_web::{public_cap, CorsPolicy, EdgeConfig};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -18,7 +19,42 @@ fn answer(face: &str, body: &str) -> Representation {
     Representation::new(ReprType::new(face), body.as_bytes().to_vec())
 }
 
-#[tokio::test]
+const TEXT: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+struct Seekable;
+impl Replay for Seekable {
+    fn open(&self) -> ByteStream {
+        self.open_at(0).unwrap()
+    }
+    fn open_at(&self, offset: u64) -> Option<ByteStream> {
+        Some(Box::pin(futures::stream::iter([Ok(
+            Bytes::copy_from_slice(&TEXT[(offset as usize).min(TEXT.len())..]),
+        )])))
+    }
+    fn len_hint(&self) -> Option<u64> {
+        Some(TEXT.len() as u64)
+    }
+    fn validator(&self) -> Option<ContentId> {
+        Some(ContentId::of(TEXT))
+    }
+}
+struct Range;
+#[async_trait]
+impl Endpoint for Range {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        self.invoke_body(inv).await?.collect(1024).await
+    }
+    async fn invoke_body(&self, _: &Invocation<'_>) -> ikigai_core::Result<Representation<Body>> {
+        Ok(Representation::from_body(
+            ReprType::new("text/plain"),
+            Body::replay(Seekable),
+        ))
+    }
+    fn describe(&self) -> Description {
+        Description::new("range").verb(Verb::Source)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::disallowed_methods)] // Fixed test bindings, no user argument routing.
 async fn web_lib() {
     let faces = FnEndpoint::new("faces", |inv: &Invocation<'_>| {
@@ -94,20 +130,49 @@ async fn web_lib() {
     })
     .with_description(Description::new("send").verb(Verb::Sink));
 
+    let state = Mutex::new("initial".to_string());
+    let race = FnEndpoint::new("race", move |inv: &Invocation<'_>| {
+        let mut state = state.lock().unwrap();
+        if inv.request.verb == Verb::Sink {
+            if inv.inline_str("expected").unwrap() != *state {
+                return Err(Error::Conflict("state changed".into()));
+            }
+            *state = inv.inline_str("content").unwrap().to_string();
+        }
+        Ok(answer("text/plain", &state))
+    })
+    .with_description(
+        Description::new("race")
+            .verb(Verb::Source)
+            .verb(Verb::Sink)
+            .input(ArgSpec::new("expected").optional()),
+    );
+
     let space = EndpointSpace::new()
+        .bind(Exact::new("urn:test:range"), Range)
+        .bind(Exact::new("urn:test:race"), race)
         .bind(Exact::new("urn:test:faces"), faces)
         .bind(Exact::new("urn:test:json"), json)
         .bind(Exact::new("urn:test:graph"), graph)
         .bind(Exact::new("urn:test:limited"), limited)
         .bind(Exact::new("urn:test:send"), send);
     let config = EdgeConfig::html_door(["https://door.example"]).unwrap();
-    let addr = common::start(Arc::new(Kernel::new(Arc::new(space))), config, public_cap()).await;
+    let kernel = Arc::new(Kernel::new(Arc::new(space)));
+    let addr = common::start(kernel.clone(), config, public_cap()).await;
+    let mut cors_config = EdgeConfig::html_door(["https://door.example"]).unwrap();
+    cors_config.cors = CorsPolicy {
+        allowed_origins: vec!["https://app.example".into()],
+        ..Default::default()
+    };
+    let cors_addr = common::start(kernel, cors_config, public_cap()).await;
     runner::run(
         addr,
+        cors_addr,
         || (writes.load(Ordering::SeqCst), calls.load(Ordering::SeqCst)),
         FINDINGS,
     )
     .await;
+    runner::race(addr).await;
 }
 
 // Only web-lib's adapter knows about these. The cases still state the shared rule.
