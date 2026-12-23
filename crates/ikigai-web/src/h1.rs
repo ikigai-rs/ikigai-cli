@@ -23,7 +23,7 @@
 //!   makes no progress for that long fails the connection, so a client that stops reading gives
 //!   its slot back. hyper has no write deadline of its own.
 
-use crate::door::{self, DoorBody, Unread, MAX_HEAD};
+use crate::door::{self, HttpDoorBody, Unread, MAX_HEAD};
 use crate::{linger, refused, EdgeConfig, Resp, Shared, LINGER_BYTES};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -88,12 +88,12 @@ where
                         http::HeaderValue::from_static("close"),
                     );
                 }
-                Ok::<http::Response<DoorBody>, Infallible>(resp)
+                Ok::<http::Response<HttpDoorBody>, Infallible>(resp)
             }
         });
         let io = TokioIo::new(Guarded {
             io: &mut sock,
-            tracker: &tracker,
+            tracker: Some(&tracker),
             write_timeout: config.write_timeout,
             stall: None,
         });
@@ -172,11 +172,24 @@ impl Tracker {
     }
 }
 
+/// Use the listener's write deadline without tracking reads for keep-alive.
+pub(crate) fn guarded_writer<S: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut S,
+    write_timeout: Duration,
+) -> impl AsyncRead + AsyncWrite + Unpin + '_ {
+    Guarded {
+        io,
+        tracker: None,
+        write_timeout,
+        stall: None,
+    }
+}
+
 /// The socket as hyper sees it: every read and write noted for the [`Tracker`], and a write that
 /// makes no progress for `write_timeout` failed with `TimedOut`.
 struct Guarded<'a, S> {
     io: &'a mut S,
-    tracker: &'a Tracker,
+    tracker: Option<&'a Tracker>,
     write_timeout: Duration,
     stall: Option<Pin<Box<tokio::time::Sleep>>>,
 }
@@ -208,8 +221,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Guarded<'_, S> {
         let this = self.get_mut();
         let before = buf.filled().len();
         let polled = Pin::new(&mut *this.io).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = polled {
-            this.tracker.read(&buf.filled()[before..]);
+        if let (Poll::Ready(Ok(())), Some(tracker)) = (&polled, this.tracker) {
+            tracker.read(&buf.filled()[before..]);
         }
         polled
     }
@@ -226,7 +239,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<'_, S> {
             Poll::Ready(written) => {
                 this.stall = None;
                 if matches!(written, Ok(n) if n > 0) {
-                    this.tracker.wrote();
+                    if let Some(tracker) = this.tracker {
+                        tracker.wrote();
+                    }
                 }
                 Poll::Ready(written)
             }

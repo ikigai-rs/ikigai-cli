@@ -15,12 +15,16 @@ wire layer.
 ```
 
 ```rust
-use std::sync::Arc;
-// Serve under the default edge policy (strict security headers, CORS closed).
-ikigai_web::serve(kernel, ikigai_web::public_cap(), addr).await?;
+use ikigai_web::{CapFn, EdgeConfig};
+use std::{net::SocketAddr, sync::Arc};
 
-// …or configure the edge policy + routes.
-ikigai_web::serve_with(kernel, cap_fn, addr, config).await?;
+async fn serve(kernel: Arc<ikigai_core::Kernel>, addr: SocketAddr,
+               policy: Option<(CapFn, EdgeConfig)>) -> std::io::Result<()> {
+    match policy {
+        None => ikigai_web::serve(kernel, ikigai_web::public_cap(), addr).await,
+        Some((cap_fn, config)) => ikigai_web::serve_with(kernel, cap_fn, addr, config).await,
+    }
+}
 ```
 
 From the CLI: `ikigai serve --http <port>` (loopback — front it with TLS at your
@@ -192,6 +196,8 @@ line when the rest cannot be parsed), and the busy door's `503`.
 
 ### A door with its own router
 
+For resource answers alongside your own pages, see [Keep your own router](#keep-your-own-router).
+
 A door that routes for itself (the layer host's HTTPS front, say) reads with `read_request` and
 answers with `write_response` or `write_answer`, so the parsing, the bounds and the head are
 this crate's in every door. Every header such a door sets on its `Response` is checked before
@@ -202,6 +208,73 @@ the other hop-by-hop headers). A refused response is not written at all: the wri
 `InvalidInput` error carrying the `HeaderRefusal`, and the door decides what the client hears
 (`Response::check` asks first). `write_answer` takes the request's method and answers a `HEAD`
 with the head alone, as the routed adapter does.
+
+## Keep your own router
+
+Build an `HttpDoor` once. Give it the fully read request and the IRI your router chose.
+Check untrusted text before using it to build an IRI. The request path cannot override
+your choice. `CapFn` supplies all permissions. The host's `principal_fn` names the caller
+as on the listener. Admission, the around hook, negotiation, preconditions, error pages,
+global security headers and CORS still apply. For its own pages sent with `write_answer`,
+the host supplies its own admission checks, security headers and CORS policy.
+
+The host owns the connection limit. `answer_at` does not apply `max_connections`, so this
+example uses a semaphore. Each task handles one connection and drops it on error.
+
+```rust
+use ikigai_core::{Iri, Kernel};
+use ikigai_web::{accept_next, public_cap, read_request_with_version, write_answer,
+                 write_http_door_answer, EdgeConfig, HttpDoor, Response};
+use std::{io, sync::Arc};
+use tokio::{net::TcpListener, sync::Semaphore};
+
+async fn host(listener: TcpListener, kernel: Arc<Kernel>) -> io::Result<()> {
+    let config = EdgeConfig::default();
+    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let door = HttpDoor::new(kernel, public_cap(), config.clone());
+    loop {
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let (mut socket, peer) = accept_next(&listener).await?;
+        let (door, config) = (door.clone(), config.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Some((req, version)) =
+                read_request_with_version(&mut socket, Some(peer.ip()), &config).await?
+            else {
+                return Ok(());
+            };
+            let page = match req.path.as_str() {
+                "/about" if matches!(req.method.as_str(), "GET" | "HEAD") =>
+                    Response::new(200, "text/plain", b"About this site".to_vec()),
+                "/news" => {
+                    let target = Iri::parse("urn:site:news").unwrap();
+                    let answer = door.answer_at(req, target).await;
+                    return write_http_door_answer(&mut socket, version, answer, &config).await;
+                }
+                _ => Response::new(404, "text/plain", b"Page not found".to_vec()),
+            };
+            write_answer(&mut socket, &req.method, page, &config).await
+        });
+    }
+}
+```
+
+Like [the plain reader](#a-door-with-its-own-router), bound the head to 64 KiB, enforce
+`header_timeout` and `body_timeout`, validate framing and enforce `max_body_bytes` while
+reading. After decoding a body, correct or remove `Content-Length`. The call checks the
+byte limit again and refuses a short body before admission. Intake is complete, so the
+listener's unread-body marker stays private. `http::Response<HttpDoorBody>` streams
+through `http_body::Body`, including byte ranges. While waiting for a producer,
+`write_http_door_answer` ends the write and drops the stream if the client closes
+its sending side, even when the client can still receive data.
+
+These features belong to the listener.
+
+- Static and live route tables and their overrides are bypassed.
+- `routes_only` does not restrict host-selected targets.
+- Configured read redirects do not run.
+- The push path does not open an event stream.
+- Uploads are never spilled to disk.
 
 ## The mapping
 
@@ -458,7 +531,9 @@ CORS closed, proxy not trusted**:
 One call adopts the page policy:
 
 ```rust
-let config = EdgeConfig { routes, ..EdgeConfig::html_door(["https://door.example"])? };
+use ikigai_web::{EdgeConfig, RouteTable};
+let routes = RouteTable::default();
+let config = EdgeConfig { routes, ..EdgeConfig::html_door(["https://door.example"]).unwrap() };
 ```
 
 - **The page CSP** (`SecurityHeaders::html_door`, `HTML_DOOR_CSP`): `default-src 'self';
