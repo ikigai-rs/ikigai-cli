@@ -122,7 +122,7 @@ fn who_reads_sink(store: Arc<MemoryContentStore>) -> AsyncFnEndpoint {
 /// A door with one upload route, `/t/upload` (at most 4096 bytes), over a kernel spilling to
 /// a fresh directory, its callers granted `grant` bytes of spill and named `ALICE`.
 async fn upload_door(name: &str, grant: Option<u64>, rate: Option<(u64, Duration)>) -> UploadDoor {
-    upload_door_as(name, grant, rate, Some(ALICE)).await
+    upload_door_as(name, grant, rate, Some(ALICE), None).await
 }
 
 /// [`upload_door`], its callers named `principal` (`None`: a door that names nobody). It also
@@ -132,6 +132,7 @@ async fn upload_door_as(
     grant: Option<u64>,
     rate: Option<(u64, Duration)>,
     principal: Option<&'static str>,
+    admit_fn: Option<ikigai_web::AdmitFn>,
 ) -> UploadDoor {
     let spill = SpillDir::new(name);
     let store = Arc::new(MemoryContentStore::new(1 << 30));
@@ -158,6 +159,7 @@ async fn upload_door_as(
     let kernel = Arc::new(kernel);
     let config = EdgeConfig {
         max_body_bytes: 64,
+        admit_fn,
         principal_fn: principal.map(|p| {
             let named: ikigai_web::PrincipalFn = Arc::new(move |_req| Some(p.to_string()));
             named
@@ -212,7 +214,7 @@ async fn an_upload_is_held_for_its_deliverer_and_no_other_principal() {
 /// body is taken into memory under the door's bound instead, as for a caller with no grant.
 #[tokio::test]
 async fn a_door_that_names_no_caller_takes_an_upload_into_memory() {
-    let door = upload_door_as("unnamed", Some(1 << 20), None, None).await;
+    let door = upload_door_as("unnamed", Some(1 << 20), None, None, None).await;
     let small = send(door.addr, &put("/t/upload", b"hello")).await;
     assert!(small.starts_with("HTTP/1.1 200 "), "{small}");
     assert!(split(&small).1.starts_with("inline 5 "), "{small}");
@@ -352,4 +354,59 @@ async fn uploads_refuse_a_kernel_without_a_spill_or_with_another_store() {
     .await
     .unwrap_err();
     assert!(refused.to_string().contains("same store"), "{refused}");
+}
+
+/// A client still sending when the door answers must get the whole refusal and clean EOF
+/// (ledger #2871). A reset can fail read_to_end even with all the bytes in its buffer.
+#[tokio::test]
+async fn unread_answers_reach_eof() {
+    let deny: ikigai_web::AdmitFn = Arc::new(|_| {
+        Some(ikigai_web::Refusal {
+            status: 403,
+            reason: "refused at admission".into(),
+        })
+    });
+    let door = upload_door_as("unread", Some(4096), None, Some(ALICE), Some(deny)).await;
+    let too_large = "request body too large: this route takes at most 64 bytes";
+    for (path, framing, status, message) in [
+        ("/ordinary", "Content-Length: 1024", 413, too_large),
+        ("/ordinary", "Transfer-Encoding: chunked", 413, too_large),
+        (
+            "/t/upload",
+            "Content-Length: 1024",
+            403,
+            "refused at admission",
+        ),
+    ] {
+        let mut c = TcpStream::connect(door.addr).await.unwrap();
+        c.set_nodelay(true).unwrap();
+        let head = format!("PUT {path} HTTP/1.1\r\nHost: x\r\n{framing}\r\n\r\n");
+        c.write_all(head.as_bytes()).await.unwrap();
+        if framing == "Transfer-Encoding: chunked" {
+            // Cross the in-memory limit partway through a 1024-byte chunk.
+            c.write_all(b"400\r\n").await.unwrap();
+            c.write_all(&[7; 65]).await.unwrap();
+        }
+        // Wait for the answer without consuming it, then keep sending small pieces.
+        let limit = Duration::from_secs(5);
+        let seen = tokio::time::timeout(limit, c.peek(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, 1, "{head}");
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if c.write_all(&[7; 16]).await.is_err() {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        tokio::time::timeout(limit, c.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{head}: {e}"));
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+        assert_eq!(split(&out).1, message);
+    }
 }
