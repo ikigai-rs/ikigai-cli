@@ -4,6 +4,9 @@
 
 Additive: a patch release.
 
+- Extended the HTTP conformance suite to version 2 with range, CORS preflight,
+  and concurrent expected-state write checks (ledger #5239). Serving behavior is unchanged.
+
 - Added version 1 of the HTTP conformance suite (ledger #4237). The Rust runner
   replays shared cases against a fresh web-lib listener in CI. The README describes
   the reference resources and adapter. Serving behavior is unchanged.
