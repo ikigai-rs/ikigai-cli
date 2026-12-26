@@ -729,6 +729,19 @@ fn stale(wire: &crate::Wire, error: io::Error) -> io::Error {
     error
 }
 
+/// A streamed call's opening that missed its `deadline`: the connection is marked stale and
+/// the error names the peer, worded as a plain call's missed deadline is.
+fn missed(wire: &crate::Wire, deadline: std::time::Duration) -> io::Error {
+    let addr = wire.addr;
+    stale(
+        wire,
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the peer at quic://{addr} did not answer within {deadline:?}; the call was canceled"),
+        ),
+    )
+}
+
 /// A failure reading a streamed body, typed: the producer's own error after an ABORT,
 /// otherwise the transport's.
 fn read_error(error: io::Error) -> Error {
@@ -856,21 +869,35 @@ impl QuicResolver {
     /// frame of the answer. When a write fails because the door refused the call and
     /// stopped reading, the answer it wrote is still read, so its typed refusal reaches the
     /// caller rather than a stopped stream.
+    ///
+    /// ★ ONE call deadline bounds the whole opening (ledger #5271): the redial, `open_bi`,
+    /// writing the head and reading the first frame, as [`QuicResolver::exchange`] bounds a
+    /// plain call's whole round trip. A peer that accepts the connection and then grants no
+    /// stream would otherwise be waited for without end: the client's keep-alive pings are
+    /// acknowledged, so the connection's idle timer never fires. Bounding each step on its
+    /// own would let such a peer cost several deadlines. The caller's upload body is not
+    /// on this clock: each of its writes waits for the peer's flow control, unbounded, as
+    /// before, and the first frame then gets what the opening left of the deadline.
     fn exchange_head(
         &self,
         opening: Vec<u8>,
         upload: Option<Upload<'_>>,
     ) -> io::Result<(Vec<u8>, quinn::RecvStream)> {
+        let deadline = self.call_timeout;
         let wire = Arc::clone(&self.wire);
-        let (send, recv) = drive(self.runtime(), async move {
+        let open = async move {
             use std::sync::atomic::Ordering;
             if wire.stale.swap(false, Ordering::SeqCst) {
-                wire.reconnect().await?;
+                if let Err(error) = wire.reconnect().await {
+                    // Still stale: the next call tries the redial again.
+                    wire.stale.store(true, Ordering::SeqCst);
+                    return Err(error);
+                }
             }
             // The connection is cloned out of its lock in a statement of its own, so the
             // guard is not held across the await.
             let connection = wire.connection().clone();
-            let (mut send, recv) = match connection.open_bi().await {
+            let (send, recv) = match connection.open_bi().await {
                 Ok(halves) => halves,
                 Err(_) => {
                     wire.reconnect().await?;
@@ -878,13 +905,36 @@ impl QuicResolver {
                     connection.open_bi().await.map_err(other)?
                 }
             };
-            send.write_all(&opening).await.map_err(other)?;
-            Ok::<_, io::Error>((send, recv))
-        })??;
-        let mut call = CallStream {
-            send: Some(send),
-            recv: Some(recv),
+            // Held as a `CallStream` while the head is written, so a deadline that drops
+            // this future mid-write resets the stream rather than finishing a cut head.
+            let mut call = CallStream {
+                send: Some(send),
+                recv: Some(recv),
+            };
+            call.send
+                .as_mut()
+                .expect("the send half is held")
+                .write_all(&opening)
+                .await
+                .map_err(other)?;
+            Ok::<_, io::Error>(call)
         };
+        let wire = Arc::clone(&self.wire);
+        // What the opening spent comes off the first frame's share of the deadline: `left`.
+        // Tokio's clock, as the timers it is compared with (this crate is native-only).
+        let (mut call, left) = drive(self.runtime(), async move {
+            match deadline {
+                Some(deadline) => {
+                    let started = tokio::time::Instant::now();
+                    match tokio::time::timeout(deadline, open).await {
+                        Ok(call) => call
+                            .map(|call| (call, Some(deadline.saturating_sub(started.elapsed())))),
+                        Err(_) => Err(missed(&wire, deadline)),
+                    }
+                }
+                None => open.await.map(|call| (call, None)),
+            }
+        })??;
         let sent = match upload {
             Some(upload) => self.send_body(&mut call, upload),
             None => Ok(()),
@@ -894,25 +944,13 @@ impl QuicResolver {
             send.finish().map_err(other)
         });
         let mut recv = call.recv.take().expect("the receive half is held");
-        let deadline = self.call_timeout;
         let wire = Arc::clone(&self.wire);
         let (recv, first) = drive(self.runtime(), async move {
-            let first = match deadline {
-                Some(deadline) => tokio::time::timeout(deadline, read_frame(&mut recv))
+            let first = match (deadline, left) {
+                (Some(deadline), Some(left)) => tokio::time::timeout(left, read_frame(&mut recv))
                     .await
-                    .unwrap_or_else(|_| {
-                        Err(stale(
-                            &wire,
-                            io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                format!(
-                                    "the peer did not answer within {deadline:?}; the call was \
-                                     canceled"
-                                ),
-                            ),
-                        ))
-                    }),
-                None => read_frame(&mut recv).await,
+                    .unwrap_or_else(|_| Err(missed(&wire, deadline))),
+                _ => read_frame(&mut recv).await,
             };
             (recv, first)
         })?;
@@ -1570,5 +1608,193 @@ mod tests {
             }
             assert_eq!(server.join().unwrap(), Some(version));
         }
+    }
+
+    /// How the first connection of [`serve_turning_away`] misbehaves.
+    #[derive(Clone, Copy, Debug)]
+    enum Stall {
+        /// The handshake grants no bidirectional stream (`max_concurrent_bidi_streams` 0),
+        /// so `open_bi` waits for a credit that never comes.
+        NoStreams,
+        /// The call's stream is accepted and then never read nor answered.
+        NeverReads,
+    }
+
+    /// Serve [`kernel`]: the FIRST connection misbehaves as `stall` says and stays open (a
+    /// live peer acknowledges the client's pings), every later one is served normally.
+    /// Returns the address and the number of connections accepted so far.
+    fn serve_turning_away(
+        server_id: &Identity,
+        client_id: &Identity,
+        stall: Stall,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let pems = std::slice::from_ref(&client_id.cert_pem);
+        let cfg = server_config_accepting(server_id, pems, DEFAULT_IDLE_TIMEOUT, alpn_protocols())
+            .unwrap();
+        let mut stalled = cfg.clone();
+        if let Stall::NoStreams = stall {
+            let mut transport = quinn::TransportConfig::default();
+            transport.max_concurrent_bidi_streams(0u32.into());
+            stalled.transport_config(Arc::new(transport));
+        }
+        let stalled = Arc::new(stalled);
+        let rt = Runtime::new().unwrap();
+        let endpoint = rt
+            .block_on(async { quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()) })
+            .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&accepted);
+        thread::spawn(move || {
+            rt.block_on(async move {
+                let kernel = Arc::new(kernel(Arc::new(AtomicBool::new(false))));
+                while let Some(incoming) = endpoint.accept().await {
+                    let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+                    let connecting = if first {
+                        incoming.accept_with(Arc::clone(&stalled))
+                    } else {
+                        incoming.accept()
+                    };
+                    let Ok(connecting) = connecting else { continue };
+                    let kernel = Arc::clone(&kernel);
+                    tokio::spawn(async move {
+                        let Ok(connection) = connecting.await else {
+                            return;
+                        };
+                        if first {
+                            // Hold every stream the client opens, unread, until it leaves.
+                            let mut held = Vec::new();
+                            while let Ok(halves) = connection.accept_bi().await {
+                                held.push(halves);
+                            }
+                            return;
+                        }
+                        let session = Session {
+                            capability: Capability::root(),
+                            file_segment: String::new(),
+                            principal: None,
+                        };
+                        serve_connection(&kernel, connection, session).await;
+                    });
+                }
+            })
+        });
+        (addr, accepted)
+    }
+
+    /// Run `scenario` on a thread of its own and wait for it at most `limit`: a call that
+    /// hangs fails the test rather than wedging the run.
+    fn within<T: Send + 'static>(
+        limit: Duration,
+        scenario: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(scenario());
+        });
+        rx.recv_timeout(limit)
+            .unwrap_or_else(|_| panic!("the streamed call was still waiting after {limit:?}"))
+    }
+
+    /// A peer that accepts the connection and then lets no call through (ledger #5271): the
+    /// streamed call's ONE deadline covers opening the stream, writing the request and the
+    /// first frame of the answer, so it times out within that deadline, naming the peer;
+    /// and the next call redials instead of waiting on the same connection.
+    // The elapsed time is measured on a real monotonic clock; this test runs native only.
+    #[allow(clippy::disallowed_methods)]
+    fn a_stalled_opening_times_out_and_the_next_call_redials(stall: Stall) {
+        const DEADLINE: Duration = Duration::from_millis(500);
+        let (server_id, client_id) = pair();
+        let (addr, accepted) = serve_turning_away(&server_id, &client_id, stall);
+        let (first, elapsed, next) = within(Duration::from_secs(20), move || {
+            let client = connect(addr, &client_id, &server_id.cert_pem)
+                .unwrap()
+                .with_call_timeout(Some(DEADLINE));
+            let started = std::time::Instant::now();
+            let first = client
+                .issue_streamed(
+                    read("urn:test:big"),
+                    &Capability::root(),
+                    &RunContext::default(),
+                    None,
+                )
+                .map(|_| ());
+            let elapsed = started.elapsed();
+            let next = client
+                .issue_streamed(
+                    read("urn:test:big"),
+                    &Capability::root(),
+                    &RunContext::default(),
+                    None,
+                )
+                .and_then(|answer| answer.collect(usize::MAX))
+                .map(|(representation, _)| representation.bytes.len());
+            (first, elapsed, next)
+        });
+        match first {
+            Err(Error::Timeout(said)) => {
+                assert!(
+                    said.contains(&format!("quic://{addr}")),
+                    "{stall:?}: {said}"
+                );
+                assert!(said.contains("did not answer within"), "{stall:?}: {said}");
+            }
+            other => panic!("{stall:?}: expected a timeout, got {other:?}"),
+        }
+        assert!(
+            elapsed < DEADLINE + Duration::from_secs(2),
+            "{stall:?}: timed out after {elapsed:?}"
+        );
+        assert_eq!(next.unwrap(), BIG, "{stall:?}");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "{stall:?}: the next call redialed"
+        );
+    }
+
+    #[test]
+    fn a_streamed_call_to_a_peer_granting_no_stream_times_out() {
+        a_stalled_opening_times_out_and_the_next_call_redials(Stall::NoStreams);
+    }
+
+    #[test]
+    fn a_streamed_call_to_a_peer_that_never_reads_times_out() {
+        a_stalled_opening_times_out_and_the_next_call_redials(Stall::NeverReads);
+    }
+
+    /// The deadline bounds the OPENING and each silence after it, never the whole answer: an
+    /// answer streaming steadily for several deadlines is read on to the end the reader picks.
+    #[test]
+    // The answer is read for several deadlines of real time; this test runs native only.
+    #[allow(clippy::disallowed_methods)]
+    fn a_steady_answer_runs_past_the_deadline() {
+        const DEADLINE: Duration = Duration::from_millis(300);
+        let (server_id, client_id) = pair();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (addr, server) = serve(&server_id, &client_id, alpn_protocols(), dropped);
+        let client = connect(addr, &client_id, &server_id.cert_pem)
+            .unwrap()
+            .with_call_timeout(Some(DEADLINE));
+        let started = std::time::Instant::now();
+        let mut answer = client
+            .issue_streamed(
+                read("urn:test:endless"),
+                &Capability::root(),
+                &RunContext::default(),
+                None,
+            )
+            .unwrap();
+        let mut buf = vec![0u8; 65_536];
+        let mut read_bytes = 0u64;
+        while started.elapsed() < DEADLINE * 4 {
+            let n = answer.read(&mut buf).unwrap();
+            assert!(n > 0, "the endless answer ended");
+            read_bytes += n as u64;
+        }
+        assert!(read_bytes > 0);
+        drop(answer);
+        drop(client);
+        server.join().unwrap();
     }
 }

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+**A streamed QUIC call no longer waits forever for a peer that allows no call** (ledger #5271;
+`ikigai-quic`, a patch: 0.8.1 -> 0.8.2). If a peer accepted the connection but granted no stream,
+a streamed call (`QuicResolver::issue_streamed`) waited for it forever. The client's keep-alive
+pings were acknowledged, so the connection never went idle. Now one call deadline covers the
+whole opening of a streamed call: the redial, opening the stream, writing the request and
+reading the first frame of the answer. This is the same deadline that already covers a plain
+call's whole round trip. When it runs out, the call fails with a timeout that names the peer
+(`the peer at quic://… did not answer within …`), and the next call redials. An upload body
+is not timed, as before: each write waits for the peer's flow control. A long answer that
+keeps streaming is still read to the end, and `with_call_timeout(None)` still means no limit.
+
 The layers HTTPS front now sends `Retry-After` on a `429` when the kernel specifies a
 wait (ledger #5232). GET and HEAD report the same delay, rounded up to at least one
 second. The JSON body is unchanged.
