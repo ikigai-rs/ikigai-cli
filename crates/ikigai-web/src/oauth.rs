@@ -40,7 +40,8 @@ use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// The algorithms a token may be signed with: asymmetric only.
 pub const ASYMMETRIC: &[Algorithm] = &[
@@ -229,7 +230,9 @@ impl ResourceServer {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|_| invalid("The access token is not a signed JWT."))?;
         if !ASYMMETRIC.contains(&header.alg) {
-            return Err(invalid("The access token's signing algorithm is not accepted."));
+            return Err(invalid(
+                "The access token's signing algorithm is not accepted.",
+            ));
         }
         let typ_ok = header.typ.as_deref().is_some_and(|t| {
             t.eq_ignore_ascii_case("at+jwt") || t.eq_ignore_ascii_case("application/at+jwt")
@@ -276,7 +279,9 @@ impl ResourceServer {
             ));
         }
         if claims.exp.saturating_sub(claims.iat) > self.max_lifetime.as_secs() {
-            return Err(invalid("The access token lives longer than this door accepts."));
+            return Err(invalid(
+                "The access token lives longer than this door accepts.",
+            ));
         }
         Ok(Some(Verified {
             issuer: claims.iss,

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **OAuth 2 resource-server role** (`ikigai_web::oauth`, ledger #4246). It validates JWT access
+  tokens (RFC 9068) with `jsonwebtoken` 12 (`rust_crypto`). Only asymmetric algorithms are
+  accepted, `typ` must be `at+jwt`, and `iss`, `aud`, `exp`, `iat` and `sub` are required. A token
+  for another audience (RFC 8707) is refused, and so is a token with a `cnf` claim. A token may
+  live at most 5 minutes, and the host can lower that. Plain bearer tokens are accepted only over
+  TLS (`over_tls`) or from a loopback peer. The key set is fetched through ikigai-http's
+  `HttpTransport` and kept. An unknown key id causes at most one new fetch per `min_refetch`
+  window. Scope becomes grants only through the host's table. A refusal is a `401` or `403` whose
+  `WWW-Authenticate` names the RFC 9728 metadata (`metadata_url`, `metadata_document`). Token
+  introspection (RFC 7662) is not provided: the chosen library does not implement it.
+  On wasm32, `jsonwebtoken` needs getrandom's `wasm_js` feature, which only the final
+  application should enable.
+- `Refusal` has a new `challenge: Option<String>` field and now accepts status `401`.
+  **Upgrade:** add `challenge: None` to a `Refusal { .. }` literal.
+
 ## 0.8.2
 
 A patch release.

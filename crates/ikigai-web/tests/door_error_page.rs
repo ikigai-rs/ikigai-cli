@@ -283,7 +283,7 @@ async fn an_admission_refusal_reaches_the_hook() {
         seen[0].refusal,
         Some(Refusal {
             status: 403,
-            reason: "not from here".to_string()
+            reason: "not from here".to_string(),
             challenge: None,
         })
     );

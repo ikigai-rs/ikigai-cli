@@ -66,6 +66,8 @@ serde = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+# The oauth vectors sign their tokens from the test key's PEM.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 serde = { workspace = true }
 futures = { workspace = true }
 # The upload tests spill through the real file-backed facility, as the `ikigai` binary does.

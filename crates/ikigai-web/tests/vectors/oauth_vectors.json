@@ -1,0 +1,337 @@
+{
+  "about": "OAuth 2 resource-server vectors (ledger #4246), in the shape of ikigai-http's tests/vectors. The Ed25519 key is a TEST key generated with `openssl genpkey -algorithm ed25519` for these vectors only; it protects nothing. Times are fixed: valid tokens are issued at 2100-01-01T00:00Z (the library reads the system clock and has no injectable one, and a token is valid from its iat on because nbf is absent; the 'good' cases rely on exp only). Kept ASCII, eol=lf.",
+  "version": 1,
+  "resource": "https://door.example/api",
+  "issuer": "https://issuer.example",
+  "jwks_uri": "https://issuer.example/jwks.json",
+  "max_lifetime_secs": 300,
+  "scope_table": {
+    "tasks:read": [
+      "urn:cap:tasks:read"
+    ]
+  },
+  "key": {
+    "private_pkcs8_pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIMv/UqmA9ZrWquyqa+cjF5m0SOJk5EK7Cg6/f9XEmLVo\n-----END PRIVATE KEY-----\n",
+    "jwk": {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "D2O1RlwOMxr9QJJQNh1FK_JDCghEJ87lP8p5f8oJbe0",
+      "kid": "test-key-1",
+      "alg": "EdDSA",
+      "use": "sig"
+    }
+  },
+  "cases": [
+    {
+      "name": "good-token",
+      "source": "RFC 9068 section 4",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 200,
+        "error": null
+      }
+    },
+    {
+      "name": "good-token-application-typ",
+      "source": "RFC 9068 section 2.1 (typ application/at+jwt)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "application/at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 200,
+        "error": null
+      }
+    },
+    {
+      "name": "alg-none",
+      "source": "RFC 8725 section 3.1; RFC 9068 section 4 (none MUST NOT be used)",
+      "header": {
+        "alg": "none",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "none",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "hs256-with-public-key-bytes",
+      "source": "RFC 8725 section 2.1 (algorithm confusion)",
+      "header": {
+        "alg": "HS256",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "hs256-public-key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "wrong-aud",
+      "source": "RFC 9068 section 4; RFC 8707",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://other.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "no-aud",
+      "source": "RFC 9068 section 2.2 (aud REQUIRED)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "wrong-iss",
+      "source": "RFC 9068 section 4",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://evil.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "wrong-typ",
+      "source": "RFC 9068 section 4 (typ at+jwt)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "JWT",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "expired",
+      "source": "RFC 7519 section 4.1.4",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 946684800,
+        "exp": 946685100,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "not-yet-valid",
+      "source": "RFC 7519 section 4.1.5",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read",
+        "nbf": 4102444800
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "unknown-key",
+      "source": "RFC 7517 section 4.5 (kid not in the key set)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "no-such-key"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "cnf-claim",
+      "source": "RFC 7800 section 3.1 (holder-bound token refused until the binding can be checked)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "tasks:read",
+        "cnf": {
+          "jkt": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
+        }
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "lifetime-over-maximum",
+      "source": "ledger #4246 (short maximum lifetime, 300 s)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102448400,
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "scope-outside-table",
+      "source": "ledger #4246 (a scope not in the table grants nothing)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": 4102444800,
+        "exp": 4102445100,
+        "scope": "admin urn:cap:root"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 200,
+        "error": null
+      }
+    }
+  ]
+}

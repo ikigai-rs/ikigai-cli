@@ -5385,6 +5385,7 @@ mod tests {
             (req.header("host") != Some("localhost")).then(|| Refusal {
                 status,
                 reason: "refused at the door".to_string(),
+                challenge: None,
             })
         });
         EdgeConfig {
