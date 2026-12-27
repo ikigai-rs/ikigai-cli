@@ -1017,3 +1017,89 @@ async fn a_token_never_borrows_another_persons_name() {
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert_eq!(split(&resp).1, "nobody", "{resp}");
 }
+
+/// Point 2: an upload is planned under the token, never under the host's fallback. The
+/// fallback here may spill and names a principal, so without a token the body goes to disk;
+/// a token gets the door's in-memory bound, whether or not its own grants hold the spill
+/// (a hold must name its reader, and a token names nobody).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upload_is_planned_under_the_token() {
+    use ikigai_core::{ArgRef, AsyncFnEndpoint, MemoryContentStore};
+    const SPILL: &str = "urn:cap:stream:spill:1048576";
+    let dir = std::env::temp_dir().join(format!("ikigai-web-oauth-spill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sink = AsyncFnEndpoint::new("how", |inv| {
+        Box::pin(async move {
+            let how = match inv.request.args.get("content") {
+                Some(ArgRef::Content(_)) => "spilled",
+                _ => "in memory",
+            };
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                how.as_bytes().to_vec(),
+            ))
+        })
+    })
+    .with_description(Description::new("how").verb(Verb::Sink));
+    let store = Arc::new(MemoryContentStore::new(1 << 20));
+    let space = EndpointSpace::new().bind(Exact::new("urn:t:upload"), sink);
+    #[allow(clippy::disallowed_methods)]
+    // internal: a test fixture's kernel; it routes no user arguments
+    let kernel = Kernel::new(Arc::new(space))
+        .with_spill(Arc::new(ikigai_fs::FileSpill::new(&dir).unwrap()))
+        .with_content_store(store.clone());
+    let v = vectors();
+    let rs = builder(&v, keys_for(&v))
+        .scope("spill", [SPILL])
+        .scope("plain", ["urn:cap:tasks:read"]);
+    let config = EdgeConfig {
+        max_body_bytes: 64,
+        oauth: Some(Arc::new(rs)),
+        principal_fn: Some(Arc::new(|_| Some("urn:example:person:alice".to_string()))),
+        ..EdgeConfig::default()
+    };
+    let uploads = ikigai_web::Uploads::new(store).route("/t/upload", 4096);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = ikigai_web::serve_with_uploads(
+            Arc::new(kernel),
+            scoped_cap(&[SPILL]),
+            listener,
+            config,
+            uploads,
+        )
+        .await;
+    });
+    let put = |auth: &str, bytes: usize| {
+        format!(
+            "PUT /t/upload HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Content-Type: text/plain\r\n{auth}Content-Length: {bytes}\r\n\r\n{}",
+            "x".repeat(bytes)
+        )
+    };
+    let bearer = |scope: &str| format!("Authorization: Bearer {}\r\n", with_scope(&v, scope));
+
+    // The host's own caller spills.
+    let resp = send(addr, put("", 3000).as_bytes()).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(split(&resp).1, "spilled", "{resp}");
+    for scope in ["plain", "spill"] {
+        let resp = send(addr, put(&bearer(scope), 3000).as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 413"), "{scope}: {resp}");
+        let resp = send(addr, put(&bearer(scope), 10).as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{scope}: {resp}");
+        assert_eq!(split(&resp).1, "in memory", "{scope}: {resp}");
+    }
+    // A refused token is answered before the body is planned at all.
+    let resp = send(
+        addr,
+        put("Authorization: Bearer nonsense\r\n", 3000).as_bytes(),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
