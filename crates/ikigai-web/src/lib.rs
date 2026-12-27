@@ -87,6 +87,8 @@ pub use stream::StreamFailed;
 mod entity;
 mod error_page;
 mod h1;
+#[cfg(feature = "oauth")]
+pub mod oauth;
 mod origin;
 pub mod push;
 mod read_redirect;
@@ -100,6 +102,8 @@ pub use entity::{
     with_headers, EndpointHeader, HeaderRefusal, HTTP_ENTITY, MAX_HEADER_BLOCK, MAX_HEADER_LINES,
     MAX_HEADER_VALUE,
 };
+#[cfg(feature = "oauth")]
+pub use oauth::{ResourceServer, Verified};
 pub use origin::{InvalidOrigin, OriginCheck};
 pub use push::{PushConfig, DEFAULT_PUSH_PATH};
 pub use source_limit::{source_key, SourceLimits, SourceRate, DEFAULT_MAX_SOURCES};
@@ -621,6 +625,12 @@ pub struct EdgeConfig {
     /// its reads depend on is cut. `None` (the default) serves no stream, and the path is
     /// routed like any other. See [`push`].
     pub push: Option<PushConfig>,
+    /// The OAuth 2 resource-server role (feature `oauth`, ledger #4246): bearer access tokens
+    /// from the issuers it names, checked once per request after [`admit_fn`](Self::admit_fn),
+    /// and its metadata (RFC 9728) served at its address. `None` (the default) changes
+    /// nothing. See [`oauth`].
+    #[cfg(feature = "oauth")]
+    pub oauth: Option<Arc<oauth::ResourceServer>>,
     /// Send credential-shaped reads as `private, no-store`, preserving kernel caching,
     /// ETags and conditional requests. This overrides endpoint Cache-Control headers too.
     /// Default `false` keeps the usual expiry projection.
@@ -790,6 +800,8 @@ impl Default for EdgeConfig {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             push: None,
+            #[cfg(feature = "oauth")]
+            oauth: None,
             private_no_store: false,
             error_body: ErrorBody::Text,
             error_page: None,
@@ -1863,6 +1875,58 @@ async fn answer(shared: &Shared, req: HttpRequest, destination: Destination) -> 
     if let Some(refused) = refuse_admission(shared, &req) {
         return Reply::Whole(refused);
     }
+    match bearer_gate(shared, &req).await {
+        Ok(bearer) => answer_bearing(shared, req, destination, bearer).await,
+        Err(resp) => Reply::Whole(*resp),
+    }
+}
+
+/// What the OAuth role (when built and configured) decided about an admitted request.
+#[cfg(feature = "oauth")]
+pub(crate) type Bearing = Option<oauth::Bearer>;
+#[cfg(not(feature = "oauth"))]
+pub(crate) type Bearing = ();
+
+/// The OAuth role's step, after admission and before anything else answers: its metadata,
+/// a refused token, or what the request is answered under. Without the role, nothing.
+#[cfg(feature = "oauth")]
+pub(crate) async fn bearer_gate(shared: &Shared, req: &HttpRequest) -> Result<Bearing, Box<Resp>> {
+    let Some(server) = shared.config.oauth.as_ref() else {
+        return Ok(None);
+    };
+    match oauth::gate(server, req, shared.config.trust_proxy).await {
+        Ok(bearer) => Ok(Some(bearer)),
+        Err(resp) => {
+            let mut resp = finish(*resp, req, &shared.config);
+            apply_edge_policy(&mut resp, &shared.config, req, None);
+            Err(Box::new(resp))
+        }
+    }
+}
+
+#[cfg(not(feature = "oauth"))]
+pub(crate) async fn bearer_gate(
+    _shared: &Shared,
+    _req: &HttpRequest,
+) -> Result<Bearing, Box<Resp>> {
+    Ok(())
+}
+
+/// [`answer_admitted`] under what [`bearer_gate`] decided.
+pub(crate) async fn answer_bearing(
+    shared: &Shared,
+    req: HttpRequest,
+    destination: Destination,
+    bearer: Bearing,
+) -> Reply {
+    #[cfg(feature = "oauth")]
+    if let Some(bearer) = bearer {
+        return oauth::BEARER
+            .scope(bearer, answer_admitted(shared, req, destination))
+            .await;
+    }
+    #[cfg(not(feature = "oauth"))]
+    let () = bearer;
     answer_admitted(shared, req, destination).await
 }
 
@@ -1879,7 +1943,7 @@ fn route_table(shared: &Shared) -> Arc<RouteTable> {
 /// `?description` face and dispatch alike (ledger #879), and an upload before a byte of it is
 /// spilled. Nothing below has run, so a refused request learns nothing about what is behind
 /// the door. `Some` is the finished refusal.
-fn refuse_admission(shared: &Shared, req: &HttpRequest) -> Option<Resp> {
+pub(crate) fn refuse_admission(shared: &Shared, req: &HttpRequest) -> Option<Resp> {
     let refusal = shared.config.admit_fn.as_ref().and_then(|f| f(req))?;
     let mut resp = finish(refusal_resp(&refusal), req, &shared.config);
     apply_edge_policy(&mut resp, &shared.config, req, None);
@@ -2106,7 +2170,13 @@ async fn respond(shared: &Shared, req: &HttpRequest, iri: Iri, routing: Option<&
         // the connection through the host's hook (a session cookie → a passkey → an IRI),
         // never off the payload — the same rule as `client`, for the same reason. Not
         // authority: the capability above already decided what this request may do.
-        if let Some(principal) = shared.config.principal_fn.as_ref().and_then(|f| f(req)) {
+        // Under an accepted bearer token, nobody: the token's subject is not mapped to a
+        // principal, and a session cookie beside it must not lend its name.
+        let principal = match token_capability() {
+            Some(_) => None,
+            None => shared.config.principal_fn.as_ref().and_then(|f| f(req)),
+        };
+        if let Some(principal) = principal {
             request = request.with_arg("principal", ArgRef::Inline(principal.into_bytes()));
         }
     }
@@ -2325,15 +2395,37 @@ fn post_redirect(
 /// one principal's answer from another's. Nothing is minted under a root capability (root
 /// names nobody), or for an answer core cannot carry verbatim (not an absolute IRI, over 512
 /// bytes, holding `*`); the stamped `principal` argument on a write is unchanged either way.
+///
+/// Under the OAuth role, a request with an accepted token resolves under the token's grants
+/// and names no principal: the host's `PrincipalFn` is not asked, so a token never runs under
+/// the name a session cookie beside it carries.
 fn request_capability(shared: &Shared, req: &HttpRequest, matched: Option<&Matched>) -> Capability {
-    let capability = match matched.and_then(|m| m.cap.as_ref()) {
-        Some(scopes) => Capability::scoped(scopes.clone()),
-        None => (shared.cap_fn)(req),
+    request_capability_under(shared, req, matched, token_capability())
+}
+
+/// [`request_capability`] with the accepted token's capability passed by hand.
+pub(crate) fn request_capability_under(
+    shared: &Shared,
+    req: &HttpRequest,
+    matched: Option<&Matched>,
+    token: Option<Capability>,
+) -> Capability {
+    let has_token = token.is_some();
+    let capability = match (matched.and_then(|m| m.cap.as_ref()), token) {
+        (Some(scopes), _) => Capability::scoped(scopes.clone()),
+        (None, Some(token)) => token,
+        (None, None) => (shared.cap_fn)(req),
     };
-    match shared.config.principal_fn.as_ref().and_then(|f| f(req)) {
-        Some(principal) => capability.with_principal(&principal).unwrap_or(capability),
-        None => capability,
-    }
+    let capability = if has_token {
+        capability
+    } else {
+        match shared.config.principal_fn.as_ref().and_then(|f| f(req)) {
+            Some(principal) => capability.with_principal(&principal).unwrap_or(capability),
+            None => capability,
+        }
+    };
+    note_challenge(shared, req, matched, has_token, &capability);
+    capability
 }
 
 /// The actions of `desc` that the capability-scoped action manifold offers `cap` at `iri`.
@@ -3205,6 +3297,45 @@ fn error_resp(config: &EdgeConfig, e: &ikigai_core::Error) -> Resp {
     error_resp_allowing(config, e, None)
 }
 
+/// The capability of the request's accepted bearer token, under the OAuth role.
+pub(crate) fn token_capability() -> Option<Capability> {
+    #[cfg(feature = "oauth")]
+    return oauth::token_capability();
+    #[cfg(not(feature = "oauth"))]
+    None
+}
+
+/// The capability of an accepted bearer token in what [`bearer_gate`] decided, passed by
+/// hand where the answer does not run under the role's task-local (an upload's plan).
+pub(crate) fn bearing_capability(bearing: &Bearing) -> Option<Capability> {
+    #[cfg(feature = "oauth")]
+    return bearing.as_ref().and_then(|b| b.capability.clone());
+    #[cfg(not(feature = "oauth"))]
+    {
+        let () = bearing;
+        None
+    }
+}
+
+/// Under the OAuth role, record whether a `403` for this request stays plain: the route pinned
+/// its own capability (a token could not help), or, with no token, the host's own sign-in
+/// shaped it ([`shaped_by_credentials`]: a page may read `401` as "signed out").
+pub(crate) fn note_challenge(
+    shared: &Shared,
+    req: &HttpRequest,
+    matched: Option<&Matched>,
+    token: bool,
+    cap: &Capability,
+) {
+    #[cfg(feature = "oauth")]
+    if oauth::active() {
+        let pinned = matched.and_then(|m| m.cap.as_ref()).is_some();
+        oauth::note_plain(pinned || (!token && shaped_by_credentials(shared, req, matched, cap)));
+    }
+    #[cfg(not(feature = "oauth"))]
+    let _ = (shared, req, matched, token, cap);
+}
+
 /// [`error_resp`] with the resource's `Allow` list at hand, for a `405`.
 fn error_resp_allowing(config: &EdgeConfig, e: &ikigai_core::Error, allow: Option<&str>) -> Resp {
     let status = error_status(e);
@@ -3226,6 +3357,8 @@ fn error_resp_allowing(config: &EdgeConfig, e: &ikigai_core::Error, allow: Optio
     if status == 405 {
         resp.allow = allow.map(str::to_string);
     }
+    #[cfg(feature = "oauth")]
+    oauth::challenge_denied(&mut resp);
     resp
 }
 

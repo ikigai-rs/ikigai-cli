@@ -46,9 +46,8 @@
 
 use crate::door::{refusal, render, reply, unread, HttpDoorBody};
 use crate::{
-    answer_admitted, apply_edge_policy, error_resp, finish, path_segments, refuse_admission,
-    request_capability, route_table, shape_binds, HttpRequest, Matched, Resp, Shared,
-    DEFAULT_BODY_TIMEOUT,
+    apply_edge_policy, error_resp, finish, path_segments, request_capability_under, route_table,
+    shape_binds, Bearing, HttpRequest, Matched, Resp, Shared, DEFAULT_BODY_TIMEOUT,
 };
 use bytes::Buf;
 use futures_core::Stream;
@@ -218,23 +217,24 @@ pub(crate) struct Plan {
 /// The plan for `head`, when it is an upload to spill: a `POST` or `PUT` to an upload route,
 /// with a body, from a caller holding a disk grant whose Sink can read what is held for it (a
 /// principal, or root). `None` takes the request the ordinary way.
-pub(crate) fn plan(shared: &Shared, head: &HttpRequest) -> Option<Plan> {
-    let uploads = shared.uploads.as_ref()?;
-    if !matches!(head.method.as_str(), "POST" | "PUT") {
-        return None;
-    }
-    let max = uploads.max_body_bytes(&head.path)?;
-    // No length and no chunking is no body: nothing to spill.
-    if head.header("content-length").is_none() && head.header("transfer-encoding").is_none() {
-        return None;
-    }
+///
+/// It is made after admission and the OAuth role's check, under the capability they decided:
+/// `bearing` is passed by hand, so a path that forgets it does not compile. A request with an
+/// accepted token is planned under the token's grants alone.
+pub(crate) fn plan(shared: &Shared, head: &HttpRequest, bearing: &Bearing) -> Option<Plan> {
+    let max = candidate(shared, head)?;
     let matched = route_table(shared).match_path(&head.path);
     // A route that refuses the path (a strict `{var}`) answers `400` the ordinary way, without
     // a byte of the body written to disk first.
     if matched.as_ref().is_some_and(|m| m.iri.is_err()) {
         return None;
     }
-    let cap = request_capability(shared, head, matched.as_ref());
+    let cap = request_capability_under(
+        shared,
+        head,
+        matched.as_ref(),
+        crate::bearing_capability(bearing),
+    );
     if !cap.satisfies(CAP_STREAM_SPILL) {
         return None;
     }
@@ -253,6 +253,22 @@ pub(crate) fn plan(shared: &Shared, head: &HttpRequest) -> Option<Plan> {
     })
 }
 
+/// The route's bound when `head` may be an upload to spill (a `POST` or `PUT` with a body to an
+/// upload route), before admission or any capability is decided: the door admits it and checks
+/// its token first, then [`plan`]s it.
+pub(crate) fn candidate(shared: &Shared, head: &HttpRequest) -> Option<u64> {
+    let uploads = shared.uploads.as_ref()?;
+    if !matches!(head.method.as_str(), "POST" | "PUT") {
+        return None;
+    }
+    let max = uploads.max_body_bytes(&head.path)?;
+    // No length and no chunking is no body: nothing to spill.
+    if head.header("content-length").is_none() && head.header("transfer-encoding").is_none() {
+        return None;
+    }
+    Some(max)
+}
+
 /// Spill `body`, then answer `head` with the Sink issued over its content id. Every refusal
 /// is a finished answer (an error page for a browser, the edge policy applied) given before
 /// the body was read to its end, so the connection closes after it.
@@ -261,16 +277,15 @@ pub(crate) async fn exchange<B>(
     head: HttpRequest,
     body: B,
     plan: Plan,
+    bearer: Bearing,
 ) -> http::Response<HttpDoorBody>
 where
     B: Body + Send + 'static,
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    // Admitted, and its token checked, before it was planned (see `door::exchange`).
     let refuse = |resp: Resp| refused(shared, &head, plan.matched.as_ref(), resp);
-    if let Some(admission) = refuse_admission(shared, &head) {
-        return unread(render(admission));
-    }
     let Some(uploads) = shared.uploads.as_ref() else {
         return refuse(Resp::text(500, "Internal Server Error", "no upload routes"));
     };
@@ -348,7 +363,9 @@ where
         }
     };
     let id: ContentId = held.id();
-    let out = reply(answer_admitted(shared, head, crate::Destination::Route(Some(id))).await);
+    let out = reply(
+        crate::answer_bearing(shared, head, crate::Destination::Route(Some(id)), bearer).await,
+    );
     // The answer is built: let the spill go. A body the answer still reads holds its own
     // handle on it.
     drop(held);

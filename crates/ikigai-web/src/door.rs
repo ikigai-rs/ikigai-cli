@@ -117,9 +117,30 @@ where
         Ok(head) => head,
         Err(refused) => return unread(render(*refused)),
     };
-    // An upload route, for a caller that may spill: the body goes to disk as it arrives.
-    if let Some(plan) = upload::plan(shared, &head) {
-        return upload::exchange(shared, head, body, plan).await;
+    // An upload route: admit it and check its token first, then plan it under the capability
+    // they decided. For a caller that may spill, the body goes to disk as it arrives; a refused
+    // token is answered before a byte of it is written.
+    if upload::candidate(shared, &head).is_some() {
+        if let Some(admission) = crate::refuse_admission(shared, &head) {
+            return unread(render(admission));
+        }
+        #[allow(
+            clippy::let_unit_value,
+            reason = "`Bearing` is `()` without the oauth feature"
+        )]
+        let bearer = match crate::bearer_gate(shared, &head).await {
+            Ok(bearer) => bearer,
+            Err(refused) => return unread(render(*refused)),
+        };
+        if let Some(plan) = upload::plan(shared, &head, &bearer) {
+            return upload::exchange(shared, head, body, plan, bearer).await;
+        }
+        return match read_body(&shared.config, &mut head, body).await {
+            Ok(()) => reply(
+                crate::answer_bearing(shared, head, crate::Destination::Route(None), bearer).await,
+            ),
+            Err(refused) => unread(intake_error(shared, &head, *refused)),
+        };
     }
     match read_body(&shared.config, &mut head, body).await {
         Ok(()) => reply(answer(shared, head, crate::Destination::Route(None)).await),

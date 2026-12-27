@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**`ikigai-web` can act as an OAuth 2 resource server** (ledger #4246, #3645), behind the new
+`oauth` feature, off by default. A host turns it on, builds an `ikigai_web::ResourceServer` with
+a named issuer, the address of its key set and this door's audience, and sets
+`EdgeConfig::oauth`. Nothing changes for a host that does neither: `Refusal` is unchanged, and the
+new `EdgeConfig` field exists only with the feature and defaults to `None`. See
+`crates/ikigai-web/CHANGELOG.md`.
+
 ## 0.8.2
 
 Every workspace member moves to 0.8.2 in lockstep, a patch. Nothing persisted changes.
