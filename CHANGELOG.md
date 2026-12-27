@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-**`ikigai-web` can act as an OAuth 2 resource server** (ledger #4246, #3645). This is off unless
-a host turns it on. A host builds an `ikigai_web::ResourceServer` with a named issuer, the
-address of its key set and this door's audience, then plugs its `admit_fn` and `cap_fn` into the
-door. `Refusal` gains a `challenge` field (the `WWW-Authenticate` value) and accepts `401`. A
-host that builds a `Refusal` with a struct literal adds `challenge: None`. See
+**`ikigai-web` can act as an OAuth 2 resource server** (ledger #4246, #3645), behind the new
+`oauth` feature, off by default. A host turns it on, builds an `ikigai_web::ResourceServer` with
+a named issuer, the address of its key set and this door's audience, and sets
+`EdgeConfig::oauth`. Nothing changes for a host that does neither: `Refusal` is unchanged, and the
+new `EdgeConfig` field exists only with the feature and defaults to `None`. See
 `crates/ikigai-web/CHANGELOG.md`.
 
 ## 0.8.2

@@ -242,7 +242,6 @@ impl OriginCheck {
             Some(Refusal {
                 status: 403,
                 reason: reason.to_string(),
-                challenge: None,
             })
         };
         let (Ok(origin), Ok(site)) = (only(req, "origin"), only(req, "sec-fetch-site")) else {

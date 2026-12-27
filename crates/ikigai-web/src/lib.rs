@@ -87,6 +87,7 @@ pub use stream::StreamFailed;
 mod entity;
 mod error_page;
 mod h1;
+#[cfg(feature = "oauth")]
 pub mod oauth;
 mod origin;
 pub mod push;
@@ -101,6 +102,7 @@ pub use entity::{
     with_headers, EndpointHeader, HeaderRefusal, HTTP_ENTITY, MAX_HEADER_BLOCK, MAX_HEADER_LINES,
     MAX_HEADER_VALUE,
 };
+#[cfg(feature = "oauth")]
 pub use oauth::{ResourceServer, Verified};
 pub use origin::{InvalidOrigin, OriginCheck};
 pub use push::{PushConfig, DEFAULT_PUSH_PATH};
@@ -250,14 +252,11 @@ pub type PrincipalFn = Arc<dyn Fn(&HttpRequest) -> Option<String> + Send + Sync>
 /// refused client is told. Returned by an [`AdmitFn`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    /// One of `400`, `401`, `403`, `404`, `421` or `429`; any other value is answered `403`,
-    /// so a typo cannot turn a refusal into a success.
+    /// One of `400`, `403`, `404`, `421` or `429`; any other value is answered `403`, so a
+    /// typo cannot turn a refusal into a success.
     pub status: u16,
     /// The body of the refusal, as `text/plain`.
     pub reason: String,
-    /// The `WWW-Authenticate` value sent with the refusal, if any: the bearer challenge
-    /// (RFC 6750 §3) the [`oauth`] role answers a refused token with. `None` sends none.
-    pub challenge: Option<String>,
 }
 
 /// Decide, from the request alone and BEFORE anything else answers it, whether the door
@@ -293,7 +292,6 @@ pub struct Refusal {
 ///     (req.header("host") != Some("localhost")).then(|| Refusal {
 ///         status: 421,
 ///         reason: "this server answers only to localhost".to_string(),
-///         challenge: None,
 ///     })
 /// });
 /// let config = EdgeConfig { admit_fn: Some(admit), ..EdgeConfig::default() };
@@ -402,7 +400,6 @@ pub type AroundFn =
 fn refusal_resp(refusal: &Refusal) -> Resp {
     let (status, phrase) = match refusal.status {
         400 => (400, "Bad Request"),
-        401 => (401, "Unauthorized"),
         404 => (404, "Not Found"),
         421 => (421, "Misdirected Request"),
         429 => (429, "Too Many Requests"),
@@ -411,20 +408,15 @@ fn refusal_resp(refusal: &Refusal) -> Resp {
     // The class the decided status table (ledger #1546) gives the status: `403` is the
     // caller's capability, `429` a stated wait, the rest a wrong request.
     let class = match status {
-        401 | 403 => FailureClass::Denied,
+        403 => FailureClass::Denied,
         429 => FailureClass::RetryAfter,
         _ => FailureClass::Permanent,
     };
-    let mut resp = Resp {
+    Resp {
         refusal: Some(refusal.clone()),
         class: Some(class),
         ..Resp::text(status, phrase, &refusal.reason)
-    };
-    if let Some(challenge) = &refusal.challenge {
-        resp.headers
-            .push(("WWW-Authenticate".to_string(), challenge.clone()));
     }
-    resp
 }
 
 /// What an [`ErrorPageFn`] is shown of the error it may write a page for. Fields are added as
@@ -633,6 +625,12 @@ pub struct EdgeConfig {
     /// its reads depend on is cut. `None` (the default) serves no stream, and the path is
     /// routed like any other. See [`push`].
     pub push: Option<PushConfig>,
+    /// The OAuth 2 resource-server role (feature `oauth`, ledger #4246): bearer access tokens
+    /// from the issuers it names, checked once per request after [`admit_fn`](Self::admit_fn),
+    /// and its metadata (RFC 9728) served at its address. `None` (the default) changes
+    /// nothing. See [`oauth`].
+    #[cfg(feature = "oauth")]
+    pub oauth: Option<Arc<oauth::ResourceServer>>,
     /// Send credential-shaped reads as `private, no-store`, preserving kernel caching,
     /// ETags and conditional requests. This overrides endpoint Cache-Control headers too.
     /// Default `false` keeps the usual expiry projection.
@@ -802,6 +800,8 @@ impl Default for EdgeConfig {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             push: None,
+            #[cfg(feature = "oauth")]
+            oauth: None,
             private_no_store: false,
             error_body: ErrorBody::Text,
             error_page: None,
@@ -1875,6 +1875,58 @@ async fn answer(shared: &Shared, req: HttpRequest, destination: Destination) -> 
     if let Some(refused) = refuse_admission(shared, &req) {
         return Reply::Whole(refused);
     }
+    match bearer_gate(shared, &req).await {
+        Ok(bearer) => answer_bearing(shared, req, destination, bearer).await,
+        Err(resp) => Reply::Whole(*resp),
+    }
+}
+
+/// What the OAuth role (when built and configured) decided about an admitted request.
+#[cfg(feature = "oauth")]
+pub(crate) type Bearing = Option<oauth::Bearer>;
+#[cfg(not(feature = "oauth"))]
+pub(crate) type Bearing = ();
+
+/// The OAuth role's step, after admission and before anything else answers: its metadata,
+/// a refused token, or what the request is answered under. Without the role, nothing.
+#[cfg(feature = "oauth")]
+pub(crate) async fn bearer_gate(shared: &Shared, req: &HttpRequest) -> Result<Bearing, Box<Resp>> {
+    let Some(server) = shared.config.oauth.as_ref() else {
+        return Ok(None);
+    };
+    match oauth::gate(server, req).await {
+        Ok(bearer) => Ok(Some(bearer)),
+        Err(resp) => {
+            let mut resp = finish(*resp, req, &shared.config);
+            apply_edge_policy(&mut resp, &shared.config, req, None);
+            Err(Box::new(resp))
+        }
+    }
+}
+
+#[cfg(not(feature = "oauth"))]
+pub(crate) async fn bearer_gate(
+    _shared: &Shared,
+    _req: &HttpRequest,
+) -> Result<Bearing, Box<Resp>> {
+    Ok(())
+}
+
+/// [`answer_admitted`] under what [`bearer_gate`] decided.
+pub(crate) async fn answer_bearing(
+    shared: &Shared,
+    req: HttpRequest,
+    destination: Destination,
+    bearer: Bearing,
+) -> Reply {
+    #[cfg(feature = "oauth")]
+    if let Some(bearer) = bearer {
+        return oauth::BEARER
+            .scope(bearer, answer_admitted(shared, req, destination))
+            .await;
+    }
+    #[cfg(not(feature = "oauth"))]
+    let () = bearer;
     answer_admitted(shared, req, destination).await
 }
 
@@ -2340,7 +2392,7 @@ fn post_redirect(
 fn request_capability(shared: &Shared, req: &HttpRequest, matched: Option<&Matched>) -> Capability {
     let capability = match matched.and_then(|m| m.cap.as_ref()) {
         Some(scopes) => Capability::scoped(scopes.clone()),
-        None => (shared.cap_fn)(req),
+        None => token_capability().unwrap_or_else(|| (shared.cap_fn)(req)),
     };
     match shared.config.principal_fn.as_ref().and_then(|f| f(req)) {
         Some(principal) => capability.with_principal(&principal).unwrap_or(capability),
@@ -3218,6 +3270,14 @@ fn error_resp(config: &EdgeConfig, e: &ikigai_core::Error) -> Resp {
 }
 
 /// [`error_resp`] with the resource's `Allow` list at hand, for a `405`.
+/// The capability of the request's accepted bearer token, under the OAuth role.
+fn token_capability() -> Option<Capability> {
+    #[cfg(feature = "oauth")]
+    return oauth::token_capability();
+    #[cfg(not(feature = "oauth"))]
+    None
+}
+
 fn error_resp_allowing(config: &EdgeConfig, e: &ikigai_core::Error, allow: Option<&str>) -> Resp {
     let status = error_status(e);
     let reason = reason_phrase(status);
@@ -3238,6 +3298,8 @@ fn error_resp_allowing(config: &EdgeConfig, e: &ikigai_core::Error, allow: Optio
     if status == 405 {
         resp.allow = allow.map(str::to_string);
     }
+    #[cfg(feature = "oauth")]
+    oauth::challenge_denied(&mut resp);
     resp
 }
 
@@ -5385,7 +5447,6 @@ mod tests {
             (req.header("host") != Some("localhost")).then(|| Refusal {
                 status,
                 reason: "refused at the door".to_string(),
-                challenge: None,
             })
         });
         EdgeConfig {

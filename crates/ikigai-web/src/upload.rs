@@ -46,9 +46,8 @@
 
 use crate::door::{refusal, render, reply, unread, HttpDoorBody};
 use crate::{
-    answer_admitted, apply_edge_policy, error_resp, finish, path_segments, refuse_admission,
-    request_capability, route_table, shape_binds, HttpRequest, Matched, Resp, Shared,
-    DEFAULT_BODY_TIMEOUT,
+    apply_edge_policy, error_resp, finish, path_segments, refuse_admission, request_capability,
+    route_table, shape_binds, HttpRequest, Matched, Resp, Shared, DEFAULT_BODY_TIMEOUT,
 };
 use bytes::Buf;
 use futures_core::Stream;
@@ -271,6 +270,14 @@ where
     if let Some(admission) = refuse_admission(shared, &head) {
         return unread(render(admission));
     }
+    #[allow(
+        clippy::let_unit_value,
+        reason = "`Bearing` is `()` without the oauth feature"
+    )]
+    let bearer = match crate::bearer_gate(shared, &head).await {
+        Ok(bearer) => bearer,
+        Err(refused) => return unread(render(*refused)),
+    };
     let Some(uploads) = shared.uploads.as_ref() else {
         return refuse(Resp::text(500, "Internal Server Error", "no upload routes"));
     };
@@ -348,7 +355,9 @@ where
         }
     };
     let id: ContentId = held.id();
-    let out = reply(answer_admitted(shared, head, crate::Destination::Route(Some(id))).await);
+    let out = reply(
+        crate::answer_bearing(shared, head, crate::Destination::Route(Some(id)), bearer).await,
+    );
     // The answer is built: let the spill go. A body the answer still reads holds its own
     // handle on it.
     drop(held);

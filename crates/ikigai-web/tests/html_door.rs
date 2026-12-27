@@ -242,7 +242,6 @@ async fn a_door_composes_the_check_with_its_own_admission() {
             return Some(ikigai_web::Refusal {
                 status: 421,
                 reason: "wrong host".into(),
-                challenge: None,
             });
         }
         check.check(req)

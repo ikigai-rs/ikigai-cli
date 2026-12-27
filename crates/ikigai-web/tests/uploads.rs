@@ -364,7 +364,6 @@ async fn unread_answers_reach_eof() {
         Some(ikigai_web::Refusal {
             status: 403,
             reason: "refused at admission".into(),
-            challenge: None,
         })
     });
     let door = upload_door_as("unread", Some(4096), None, Some(ALICE), Some(deny)).await;

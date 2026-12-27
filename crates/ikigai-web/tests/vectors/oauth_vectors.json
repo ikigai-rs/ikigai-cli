@@ -1,6 +1,6 @@
 {
-  "about": "OAuth 2 resource-server vectors (ledger #4246), in the shape of ikigai-http's tests/vectors. The Ed25519 key is a TEST key generated with `openssl genpkey -algorithm ed25519` for these vectors only; it protects nothing. Times are fixed: valid tokens are issued at 2100-01-01T00:00Z (the library reads the system clock and has no injectable one, and a token is valid from its iat on because nbf is absent; the 'good' cases rely on exp only). Kept ASCII, eol=lf.",
-  "version": 1,
+  "about": "OAuth 2 resource-server vectors (ledger #4246), in the shape of ikigai-http's tests/vectors. The Ed25519 key is a TEST key generated with `openssl genpkey -algorithm ed25519` for these vectors only; it protects nothing. Times are offsets from the moment a case is run: a claim written {\"from_now\": N} is the current Unix time plus N seconds, so any language can replay the file against its own clock. Kept ASCII, eol=lf.",
+  "version": 2,
   "resource": "https://door.example/api",
   "issuer": "https://issuer.example",
   "jwks_uri": "https://issuer.example/jwks.json",
@@ -34,8 +34,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -56,8 +60,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -78,8 +86,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "none",
@@ -100,8 +112,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "hs256-public-key",
@@ -122,8 +138,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://other.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -143,8 +163,12 @@
       "claims": {
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -165,8 +189,12 @@
         "iss": "https://evil.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -187,8 +215,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -209,8 +241,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 946684800,
-        "exp": 946685100,
+        "iat": {
+          "from_now": -600
+        },
+        "exp": {
+          "from_now": -300
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -231,10 +267,16 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read",
-        "nbf": 4102444800
+        "nbf": {
+          "from_now": 120
+        }
       },
       "sign": "key",
       "expect": {
@@ -254,8 +296,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -276,8 +322,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "tasks:read",
         "cnf": {
           "jkt": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
@@ -301,8 +351,12 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102448400,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 3600
+        },
         "scope": "tasks:read"
       },
       "sign": "key",
@@ -323,9 +377,91 @@
         "iss": "https://issuer.example",
         "sub": "urn:example:alice",
         "aud": "https://door.example/api",
-        "iat": 4102444800,
-        "exp": 4102445100,
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 300
+        },
         "scope": "admin urn:cap:root"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 200,
+        "error": null
+      }
+    },
+    {
+      "name": "iat-in-the-future",
+      "source": "RFC 9068 section 4 (iat); ledger #4246 rework point 6",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": {
+          "from_now": 3600
+        },
+        "exp": {
+          "from_now": 3900
+        },
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "exp-beyond-the-limit",
+      "source": "ledger #4246 rework point 6 (exp further from now than the maximum lifetime)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": {
+          "from_now": 0
+        },
+        "exp": {
+          "from_now": 301
+        },
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 401,
+        "error": "invalid_token"
+      }
+    },
+    {
+      "name": "iat-within-tolerance",
+      "source": "ledger #4246 rework point 6 (small clock skew is tolerated)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": {
+          "from_now": 20
+        },
+        "exp": {
+          "from_now": 280
+        },
+        "scope": "tasks:read"
       },
       "sign": "key",
       "expect": {

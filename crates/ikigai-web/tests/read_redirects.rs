@@ -111,7 +111,6 @@ async fn admission_and_bounded_intake_refuse_before_redirecting() {
         Some(ikigai_web::Refusal {
             status: 403,
             reason: "admission refused".into(),
-            challenge: None,
         })
     }));
     for method in ["GET", "HEAD"] {
