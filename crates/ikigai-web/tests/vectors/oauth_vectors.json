@@ -1,6 +1,6 @@
 {
   "about": "OAuth 2 resource-server vectors (ledger #4246), in the shape of ikigai-http's tests/vectors. The Ed25519 key is a TEST key generated with `openssl genpkey -algorithm ed25519` for these vectors only; it protects nothing. Times are offsets from the moment a case is run: a claim written {\"from_now\": N} is the current Unix time plus N seconds, so any language can replay the file against its own clock. Kept ASCII, eol=lf.",
-  "version": 2,
+  "version": 3,
   "resource": "https://door.example/api",
   "issuer": "https://issuer.example",
   "jwks_uri": "https://issuer.example/jwks.json",
@@ -462,6 +462,61 @@
           "from_now": 280
         },
         "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 200,
+        "error": null
+      }
+    },
+    {
+      "name": "iat-ahead-full-lifetime",
+      "source": "ledger #4246 second rework point 4 (iat one second ahead, five-minute life)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": {
+          "from_now": 1
+        },
+        "exp": {
+          "from_now": 301
+        },
+        "scope": "tasks:read"
+      },
+      "sign": "key",
+      "expect": {
+        "status": 200,
+        "error": null
+      }
+    },
+    {
+      "name": "nbf-equals-iat-ahead",
+      "source": "ledger #4246 second rework point 4 (nbf equal to an iat one second ahead)",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "at+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://issuer.example",
+        "sub": "urn:example:alice",
+        "aud": "https://door.example/api",
+        "iat": {
+          "from_now": 1
+        },
+        "exp": {
+          "from_now": 301
+        },
+        "scope": "tasks:read",
+        "nbf": {
+          "from_now": 1
+        }
       },
       "sign": "key",
       "expect": {

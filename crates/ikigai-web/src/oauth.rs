@@ -21,29 +21,42 @@
 //! registered claims are checked by the library. This module sets what the library does not
 //! do by default:
 //!
-//! - the accepted algorithms are asymmetric only ([`ASYMMETRIC`]); `HS*` and `none` are
-//!   refused before a key is looked up, and `DecodingKey::from_secret` is never called;
+//! - the accepted algorithms are asymmetric only (ES256, ES384, EdDSA, PS256-512, RS256-512);
+//!   `HS*` and `none` are refused before a key is looked up, and `DecodingKey::from_secret` is
+//!   never called;
 //! - the header's `typ` must be `at+jwt` or `application/at+jwt` (RFC 9068 §4);
 //! - the issuer is picked by the token's own `iss`, which the library then verifies; a token
 //!   naming an issuer the host did not configure causes no fetch;
 //! - the expected `iss` and `aud` are set, and both are in `required_spec_claims` with `exp`,
 //!   `iat` and `sub`, so a token without an `aud` is refused rather than skipped;
-//! - a key whose `use` is not `sig`, or whose `alg` differs from the token's, is refused;
-//! - a token issued more than [`IAT_TOLERANCE`] in the future, one whose `exp` is further from
-//!   now than the host's maximum lifetime, and one whose `exp - iat` exceeds it are refused;
+//! - of the keys sharing the token's `kid`, the one used is meant for signatures (`use` absent
+//!   or `sig`, `key_ops` absent or holding `verify`), names the token's `alg` or none, and is of
+//!   the algorithm's key type; a key the library cannot read is skipped, not fatal to the set;
+//! - clocks may disagree by [`CLOCK_TOLERANCE`]: a token whose `iat` or `nbf` lies up to that far
+//!   ahead is accepted, and its `exp` may lie up to the host's maximum lifetime plus that far
+//!   from now. `exp - iat` is held to the maximum lifetime exactly, and an expired token is given
+//!   no tolerance. Dates are whole seconds: a fractional `iat`, `exp` or `nbf` is refused;
 //! - a token with a `cnf` claim (bound to a key, RFC 7800) is refused until the door can check
 //!   that binding.
 //!
-//! Plain bearer tokens are accepted only over TLS or from a loopback peer: the host says the
-//! door is reached over TLS with [`ResourceServer::over_tls`].
+//! Plain bearer tokens are accepted only over TLS or from a loopback peer; see
+//! [`ResourceServer::over_tls`] for how a proxy changes that.
+//!
+//! A request with an accepted token runs under its grants and **no principal**: the host's
+//! `PrincipalFn` is not asked, so a token sent beside another person's session cookie never runs
+//! under that person's name. Mapping a token's subject to a principal is a later item. One
+//! consequence: an upload under a token is not spilled to disk (a hold must name its reader),
+//! and is read into memory under the door's body bound like any other request.
 //!
 //! The key set is fetched through ikigai-http's [`HttpTransport`] with a deadline
 //! ([`DEFAULT_FETCH_TIMEOUT`]), and kept for [`DEFAULT_KEYS_MAX_AGE`], after which it is
-//! fetched again. When it cannot be, the old set is kept for [`DEFAULT_KEYS_GRACE`] more and
+//! fetched again. A key-set address must be `https` (or `http` on a loopback host); an issuer
+//! with another address is never fetched and its tokens are refused. When it cannot be, the old set is kept for [`DEFAULT_KEYS_GRACE`] more and
 //! then the issuer's tokens are refused. A token naming a key id the set does not hold causes
 //! at most one new fetch per [`min_refetch`](ResourceServer::min_refetch) window, so a stream
 //! of bad tokens cannot make the door call the issuer each time; requests that arrive during a
-//! fetch wait for it and share its answer.
+//! fetch wait for it and share its answer. The fetch runs as its own task, so a client that
+//! hangs up while waiting does not cancel it.
 //!
 //! **wasm32:** `jsonwebtoken` needs getrandom's `wasm_js` feature there. Only the final
 //! application should turn it on; this library does not.
@@ -53,15 +66,16 @@
 use crate::HttpRequest;
 use ikigai_core::Capability;
 use ikigai_http::{HttpTransport, Method};
-use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm, PublicKeyUse};
+use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
 
 /// The algorithms a token may be signed with: asymmetric only.
-pub const ASYMMETRIC: &[Algorithm] = &[
+const ASYMMETRIC: &[Algorithm] = &[
     Algorithm::ES256,
     Algorithm::ES384,
     Algorithm::EdDSA,
@@ -78,8 +92,10 @@ pub const ASYMMETRIC: &[Algorithm] = &[
 /// never raise it.
 pub const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(300);
 
-/// How far in the future a token's `iat` may lie, for clocks that disagree a little.
-pub const IAT_TOLERANCE: Duration = Duration::from_secs(30);
+/// How far the issuer's clock may run ahead of the door's: a token's `iat` and `nbf` may lie
+/// this far in the future, and its `exp` this far beyond now plus the maximum lifetime. An
+/// expired token is given none of it.
+pub const CLOCK_TOLERANCE: Duration = Duration::from_secs(30);
 
 /// The shortest time between two key-set fetches for one issuer.
 pub const DEFAULT_MIN_REFETCH: Duration = Duration::from_secs(60);
@@ -103,7 +119,8 @@ pub const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 
 #[derive(Default)]
 struct KeyState {
-    set: Option<JwkSet>,
+    /// The keys of the last set fetched, each one the library could read.
+    set: Option<Vec<Jwk>>,
     /// When the set was last fetched successfully.
     fetched_at: Option<Instant>,
     /// When a fetch was last started.
@@ -113,10 +130,13 @@ struct KeyState {
 struct Issuer {
     name: String,
     jwks_uri: String,
+    /// Whether `jwks_uri` may be fetched: `https`, or `http` on a loopback host.
+    jwks_ok: bool,
     state: RwLock<KeyState>,
-    /// Held across a fetch: a request that needs one while another runs waits for it and
-    /// then reads its result instead of starting its own.
-    fetching: tokio::sync::Mutex<()>,
+    /// Held across a fetch, by the fetch's own task: a request that needs one while another
+    /// runs waits for it and then reads its result instead of starting its own, and a request
+    /// that goes away does not cancel it.
+    fetching: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One door's resource-server configuration. Build it and put it in
@@ -126,7 +146,7 @@ pub struct ResourceServer {
     resource: String,
     metadata_url: String,
     metadata_path: String,
-    issuers: Vec<Issuer>,
+    issuers: Vec<Arc<Issuer>>,
     scopes: HashMap<String, Vec<String>>,
     max_lifetime: Duration,
     min_refetch: Duration,
@@ -139,6 +159,7 @@ pub struct ResourceServer {
 
 /// A token the door accepted: only what the grants need. Never holds the token itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Verified {
     /// The `iss` the token came from.
     pub issuer: String,
@@ -151,6 +172,7 @@ pub struct Verified {
 /// A token the door refused: the status RFC 6750 §3.1 gives its error, and a sentence that
 /// names no secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Refused {
     /// `400` (`invalid_request`) or `401` (`invalid_token`).
     pub status: u16,
@@ -162,6 +184,7 @@ pub struct Refused {
 
 /// What [`ResourceServer::check`] decided about a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Checked {
     /// The request carries no bearer token: the host's own `CapFn` decides.
     NoToken,
@@ -169,6 +192,72 @@ pub enum Checked {
     Verified(Verified),
     /// A token this door refuses.
     Refused(Refused),
+}
+
+/// A `resource` that [`ResourceServer::new`] refuses, with the sentence saying why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvalidResource {
+    /// Why it is refused.
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for InvalidResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+
+impl std::error::Error for InvalidResource {}
+
+/// The resource identifier must be an absolute `https` URL with no query and no fragment
+/// (RFC 9728 §2, RFC 8707 §2), and nothing that could break out of a quoted header value.
+fn check_resource(resource: &str) -> Result<(), InvalidResource> {
+    let bad = |reason| Err(InvalidResource { reason });
+    let Some(rest) = resource.strip_prefix("https://") else {
+        return bad("The resource must be an absolute https URL.");
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return bad("The resource must name a host.");
+    }
+    if resource
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\')
+    {
+        return bad(
+            "The resource must not hold a space, a quote, a backslash or a control character.",
+        );
+    }
+    if resource.contains('#') {
+        return bad("The resource must not have a fragment.");
+    }
+    if resource.contains('?') {
+        return bad("The resource must not have a query.");
+    }
+    Ok(())
+}
+
+/// Whether a key-set address may be fetched: `https`, or `http` on a loopback host.
+fn jwks_uri_ok(uri: &str) -> bool {
+    if uri.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = uri.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[derive(serde::Deserialize)]
@@ -204,11 +293,16 @@ const fn invalid(reason: &'static str) -> Checked {
 
 impl ResourceServer {
     /// A resource server for the door whose resource identifier (its audience, RFC 8707) is
-    /// `resource`, an absolute `https` URL. Key sets are fetched through `transport`.
-    pub fn new(resource: impl Into<String>, transport: Arc<dyn HttpTransport>) -> Self {
+    /// `resource`: an absolute `https` URL with no query, no fragment, and no space, quote or
+    /// control character, or it is refused here. Key sets are fetched through `transport`.
+    pub fn new(
+        resource: impl Into<String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Self, InvalidResource> {
         let resource = resource.into();
+        check_resource(&resource)?;
         let (metadata_url, metadata_path) = metadata_url_for(&resource);
-        ResourceServer {
+        Ok(ResourceServer {
             resource,
             metadata_url,
             metadata_path,
@@ -221,17 +315,21 @@ impl ResourceServer {
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
             over_tls: false,
             transport,
-        }
+        })
     }
 
-    /// Trust the issuer named `issuer` (its `iss`), whose key set is at `jwks_uri`.
+    /// Trust the issuer named `issuer` (its `iss`), whose key set is at `jwks_uri`. The
+    /// address must be `https`, or `http` on a loopback host; otherwise it is never fetched and
+    /// the issuer's tokens are refused.
     pub fn issuer(mut self, issuer: impl Into<String>, jwks_uri: impl Into<String>) -> Self {
-        self.issuers.push(Issuer {
+        let jwks_uri = jwks_uri.into();
+        self.issuers.push(Arc::new(Issuer {
             name: issuer.into(),
-            jwks_uri: jwks_uri.into(),
+            jwks_ok: jwks_uri_ok(&jwks_uri),
+            jwks_uri,
             state: RwLock::new(KeyState::default()),
-            fetching: tokio::sync::Mutex::new(()),
-        });
+            fetching: Arc::new(tokio::sync::Mutex::new(())),
+        }));
         self
     }
 
@@ -283,8 +381,16 @@ impl ResourceServer {
         self
     }
 
-    /// Say that the door is reached over TLS (directly or through a proxy the host controls).
-    /// Without it, a bearer token is accepted only from a loopback peer.
+    /// Say that the door is reached over TLS directly. Without it, a bearer token is accepted
+    /// only from a loopback peer.
+    ///
+    /// Loopback is not proof of a private connection behind a proxy: a proxy on the same
+    /// machine makes every public request look like loopback. So when the door's
+    /// [`trust_proxy`](crate::EdgeConfig::trust_proxy) is on, the forwarded protocol decides,
+    /// whatever this says: a token is accepted only on a request the proxy marks
+    /// `X-Forwarded-Proto: https`. When it is off, a loopback request that carries
+    /// `X-Forwarded-For`, `X-Forwarded-Proto` or `Forwarded` came through a proxy, and its
+    /// token is refused unless this is set.
     pub fn over_tls(mut self, over_tls: bool) -> Self {
         self.over_tls = over_tls;
         self
@@ -310,17 +416,14 @@ impl ResourceServer {
             "authorization_servers": self.issuers.iter().map(|i| &i.name).collect::<Vec<_>>(),
             "bearer_methods_supported": ["header"],
             "scopes_supported": scopes,
-            "resource_signing_alg_values_supported": ASYMMETRIC
-                .iter()
-                .map(|a| format!("{a:?}"))
-                .collect::<Vec<_>>(),
         })
         .to_string()
     }
 
     /// The `WWW-Authenticate` value for a refusal: `error` is `None` for a request that sent no
-    /// token (RFC 6750 §3.1).
-    pub fn challenge(&self, error: Option<(&str, &str)>) -> String {
+    /// token (RFC 6750 §3.1). Its text is the crate's own: the resource was checked when given,
+    /// and the error and its sentence are constants.
+    pub(crate) fn challenge(&self, error: Option<(&str, &str)>) -> String {
         let mut value = format!("Bearer resource_metadata=\"{}\"", self.metadata_url);
         if let Some((error, why)) = error {
             value.push_str(&format!(", error=\"{error}\", error_description=\"{why}\""));
@@ -332,14 +435,40 @@ impl ResourceServer {
     /// fetches an issuer's keys when a token first needs them.
     pub async fn refresh(&self) {
         for issuer in &self.issuers {
-            let _held = issuer.fetching.lock().await;
-            self.fetch(issuer).await;
+            let held = issuer.fetching.clone().lock_owned().await;
+            self.fetch(issuer, held).await;
         }
     }
 
     /// Check the request's bearer token, fetching the issuer's keys when they are missing,
     /// aged, or lack the token's key id (at most once per window).
+    ///
+    /// Called directly, this takes the door to be reached without a proxy (`trust_proxy`
+    /// off); the door itself passes its own setting.
     pub async fn check(&self, req: &HttpRequest) -> Checked {
+        self.check_with(req, false).await
+    }
+
+    /// Whether a bearer token may be accepted on this request: see [`over_tls`](Self::over_tls).
+    fn private_enough(&self, req: &HttpRequest, trust_proxy: bool) -> bool {
+        if trust_proxy {
+            return req
+                .header("x-forwarded-proto")
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
+        }
+        if self.over_tls {
+            return true;
+        }
+        let forwarded = req.headers.iter().any(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "x-forwarded-for" | "x-forwarded-proto" | "forwarded"
+            )
+        });
+        !forwarded && req.peer.is_some_and(|p| p.is_loopback())
+    }
+
+    pub(crate) async fn check_with(&self, req: &HttpRequest, trust_proxy: bool) -> Checked {
         let mut authorizations = req
             .headers
             .iter()
@@ -359,7 +488,7 @@ impl ResourceServer {
             // Another scheme: not ours, the host's own `CapFn` decides.
             _ => return Checked::NoToken,
         };
-        if !self.over_tls && !req.peer.is_some_and(|p| p.is_loopback()) {
+        if !self.private_enough(req, trust_proxy) {
             return refuse(
                 400,
                 "invalid_request",
@@ -388,31 +517,38 @@ impl ResourceServer {
         let Some(issuer) = named.and_then(|iss| self.issuers.iter().find(|i| i.name == iss)) else {
             return invalid("The access token is from an issuer this door does not trust.");
         };
-        let jwk = match self.key(issuer, kid).await {
-            Ok(jwk) => jwk,
+        if !issuer.jwks_ok {
+            return invalid(
+                "The access token's issuer publishes its keys at an address that is not https.",
+            );
+        }
+        let candidates = match self.key(issuer, kid).await {
+            Ok(candidates) => candidates,
             Err(refused) => return refused,
         };
-        if jwk
-            .common
-            .public_key_use
-            .as_ref()
-            .is_some_and(|u| *u != PublicKeyUse::Signature)
-        {
-            return invalid("The access token's signing key is not meant for signatures.");
+        let mut key = None;
+        let mut why = "The access token's signing key is not usable.";
+        for jwk in &candidates {
+            match fits(jwk, header.alg) {
+                Ok(()) => match DecodingKey::from_jwk(jwk) {
+                    Ok(k) => {
+                        key = Some(k);
+                        break;
+                    }
+                    Err(_) => why = "The access token's signing key is not usable.",
+                },
+                Err(reason) => why = reason,
+            }
         }
-        if jwk
-            .common
-            .key_algorithm
-            .is_some_and(|a| a != KeyAlgorithm::from(header.alg))
-        {
-            return invalid("The access token's algorithm is not its key's.");
-        }
-        let Ok(key) = DecodingKey::from_jwk(&jwk) else {
-            return invalid("The access token's signing key is not usable.");
+        let Some(key) = key else {
+            return invalid(why);
         };
         let mut validation = Validation::new(header.alg);
         validation.algorithms = vec![header.alg];
-        validation.leeway = 0;
+        // The tolerance applies to `nbf` (and `exp`), and `reject_tokens_expiring_in_less_than`
+        // takes it back from `exp`: an expired token is given none.
+        validation.leeway = CLOCK_TOLERANCE.as_secs();
+        validation.reject_tokens_expiring_in_less_than = CLOCK_TOLERANCE.as_secs();
         validation.validate_nbf = true;
         validation.set_issuer(&[&issuer.name]);
         validation.set_audience(&[&self.resource]);
@@ -439,11 +575,14 @@ impl ResourceServer {
         }
         // The library's own clock, the one it checks `exp` and `nbf` against.
         let now = jsonwebtoken::get_current_timestamp();
-        if claims.iat > now.saturating_add(IAT_TOLERANCE.as_secs()) {
+        let tolerance = CLOCK_TOLERANCE.as_secs();
+        if claims.iat > now.saturating_add(tolerance) {
             return invalid("The access token says it was issued in the future.");
         }
         let max = self.max_lifetime.as_secs();
-        if claims.exp.saturating_sub(claims.iat) > max || claims.exp > now.saturating_add(max) {
+        if claims.exp.saturating_sub(claims.iat) > max
+            || claims.exp > now.saturating_add(max).saturating_add(tolerance)
+        {
             return invalid("The access token lives longer than this door accepts.");
         }
         Checked::Verified(Verified {
@@ -479,14 +618,17 @@ impl ResourceServer {
         Capability::scoped(self.grants(verified))
     }
 
-    /// The issuer's key `kid`, fetching the set when it is missing, aged or lacks the key.
-    async fn key(&self, issuer: &Issuer, kid: &str) -> Result<Jwk, Checked> {
-        if let Some(jwk) = self.usable(issuer, kid, false)? {
-            return Ok(jwk);
+    /// The issuer's keys named `kid`, fetching the set when it is missing, aged or lacks the
+    /// key.
+    async fn key(&self, issuer: &Arc<Issuer>, kid: &str) -> Result<Vec<Jwk>, Checked> {
+        if let Some(keys) = self.usable(issuer, kid, false)? {
+            return Ok(keys);
         }
         {
-            // One fetch at a time per issuer; whoever waited here reads the result.
-            let _held = issuer.fetching.lock().await;
+            // One fetch at a time per issuer; whoever waited here reads the result. The guard
+            // moves into the fetch's task, so it is held until the fetch ends even when this
+            // request is dropped, and the next waiter then reads what it fetched.
+            let held = issuer.fetching.clone().lock_owned().await;
             let may_fetch = issuer
                 .state
                 .read()
@@ -494,18 +636,18 @@ impl ResourceServer {
                 .tried_at
                 .is_none_or(|t| t.elapsed() >= self.min_refetch);
             if may_fetch && self.usable(issuer, kid, false)?.is_none() {
-                self.fetch(issuer).await;
+                self.fetch(issuer, held).await;
             }
         }
         match self.usable(issuer, kid, true)? {
-            Some(jwk) => Ok(jwk),
+            Some(keys) => Ok(keys),
             None => Err(invalid("The access token's signing key is not known.")),
         }
     }
 
     /// The key from the current set when the set may be used without a fetch. With `last`, an
     /// aged set within its grace is still used (a fetch was just tried or is not allowed yet).
-    fn usable(&self, issuer: &Issuer, kid: &str, last: bool) -> Result<Option<Jwk>, Checked> {
+    fn usable(&self, issuer: &Issuer, kid: &str, last: bool) -> Result<Option<Vec<Jwk>>, Checked> {
         let state = issuer.state.read().unwrap();
         let (Some(set), Some(at)) = (&state.set, state.fetched_at) else {
             return if last {
@@ -527,26 +669,96 @@ impl ResourceServer {
         if age >= self.keys_max_age && !last {
             return Ok(None);
         }
-        Ok(set.find(kid).cloned())
+        let named: Vec<Jwk> = set
+            .iter()
+            .filter(|k| k.common.key_id.as_deref() == Some(kid))
+            .cloned()
+            .collect();
+        Ok((!named.is_empty()).then_some(named))
     }
 
     /// Fetch one issuer's key set within the deadline and keep it; a failed fetch keeps the
-    /// old set. The caller holds `issuer.fetching`.
-    async fn fetch(&self, issuer: &Issuer) {
-        issuer.state.write().unwrap().tried_at = Some(Instant::now());
-        let fetched = tokio::time::timeout(self.fetch_timeout, fetch_set(&*self.transport, issuer))
-            .await
-            .ok()
-            .flatten();
-        if let Some(set) = fetched {
-            let mut state = issuer.state.write().unwrap();
-            state.set = Some(set);
-            state.fetched_at = Some(Instant::now());
+    /// old set. `held` is the issuer's fetch guard: the fetch runs as its own task holding it,
+    /// so it finishes for whoever is still waiting even when the caller goes away.
+    async fn fetch(&self, issuer: &Arc<Issuer>, held: tokio::sync::OwnedMutexGuard<()>) {
+        if !issuer.jwks_ok {
+            return;
         }
+        issuer.state.write().unwrap().tried_at = Some(Instant::now());
+        let issuer = Arc::clone(issuer);
+        let transport = Arc::clone(&self.transport);
+        let deadline = self.fetch_timeout;
+        let task = tokio::spawn(async move {
+            let _held = held;
+            let fetched = tokio::time::timeout(deadline, fetch_set(&*transport, &issuer))
+                .await
+                .ok()
+                .flatten();
+            if let Some(set) = fetched {
+                let mut state = issuer.state.write().unwrap();
+                state.set = Some(set);
+                state.fetched_at = Some(Instant::now());
+            }
+        });
+        let _ = task.await;
     }
 }
 
-async fn fetch_set(transport: &dyn HttpTransport, issuer: &Issuer) -> Option<JwkSet> {
+/// Whether `jwk` may check a token signed with `alg`: meant for signatures, naming that
+/// algorithm or none, and of its key type. The refusal's sentence when not.
+fn fits(jwk: &Jwk, alg: Algorithm) -> Result<(), &'static str> {
+    if jwk
+        .common
+        .public_key_use
+        .as_ref()
+        .is_some_and(|u| *u != PublicKeyUse::Signature)
+    {
+        return Err("The access token's signing key is not meant for signatures.");
+    }
+    if jwk
+        .common
+        .key_operations
+        .as_ref()
+        .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
+    {
+        return Err("The access token's signing key is not meant for checking signatures.");
+    }
+    if jwk
+        .common
+        .key_algorithm
+        .is_some_and(|a| a != KeyAlgorithm::from(alg))
+    {
+        return Err("The access token's algorithm is not its key's.");
+    }
+    let kind_fits = match &jwk.algorithm {
+        AlgorithmParameters::EllipticCurve(_) => {
+            matches!(alg, Algorithm::ES256 | Algorithm::ES384)
+        }
+        AlgorithmParameters::RSA(_) => matches!(
+            alg,
+            Algorithm::RS256
+                | Algorithm::RS384
+                | Algorithm::RS512
+                | Algorithm::PS256
+                | Algorithm::PS384
+                | Algorithm::PS512
+        ),
+        AlgorithmParameters::OctetKeyPair(_) => alg == Algorithm::EdDSA,
+        _ => false,
+    };
+    if !kind_fits {
+        return Err("The access token's algorithm is not its key's.");
+    }
+    Ok(())
+}
+
+/// A key set read key by key: one the library cannot read is skipped, not fatal to the rest.
+#[derive(serde::Deserialize)]
+struct LooseSet {
+    keys: Vec<serde_json::Value>,
+}
+
+async fn fetch_set(transport: &dyn HttpTransport, issuer: &Issuer) -> Option<Vec<Jwk>> {
     let request = ikigai_http::HttpRequest {
         method: Method::Get,
         url: issuer.jwks_uri.clone(),
@@ -558,7 +770,14 @@ async fn fetch_set(transport: &dyn HttpTransport, issuer: &Issuer) -> Option<Jwk
         return None;
     }
     let body = response.body.collect(MAX_JWKS_BYTES).await.ok()?;
-    serde_json::from_slice::<JwkSet>(&body).ok()
+    let loose = serde_json::from_slice::<LooseSet>(&body).ok()?;
+    Some(
+        loose
+            .keys
+            .into_iter()
+            .filter_map(|k| serde_json::from_value::<Jwk>(k).ok())
+            .collect(),
+    )
 }
 
 /// RFC 9728 §3.1: the well-known path is inserted between the host and the resource's path.
@@ -579,6 +798,10 @@ pub(crate) struct Bearer {
     pub(crate) server: Arc<ResourceServer>,
     /// The capability of an accepted token; `None` when the request sent none.
     pub(crate) capability: Option<Capability>,
+    /// Set as the capability is decided: a `403` stays plain, with no challenge, because the
+    /// route pinned its own capability (a token could not help), or because the host's own
+    /// sign-in shaped it (a page may read `401` as "signed out").
+    pub(crate) plain: Cell<bool>,
 }
 
 tokio::task_local! {
@@ -590,6 +813,16 @@ pub(crate) fn token_capability() -> Option<Capability> {
     BEARER.try_with(|b| b.capability.clone()).ok().flatten()
 }
 
+/// Whether the role is on for the request being answered.
+pub(crate) fn active() -> bool {
+    BEARER.try_with(|_| ()).is_ok()
+}
+
+/// Record how a `403` for the request being answered is to be given: plain, or challenged.
+pub(crate) fn note_plain(plain: bool) {
+    let _ = BEARER.try_with(|b| b.plain.set(plain));
+}
+
 /// A `403` for a denied capability, under the role: a token's becomes `insufficient_scope`,
 /// and a request with no token is challenged with `401`.
 pub(crate) fn challenge_denied(resp: &mut crate::Resp) {
@@ -597,6 +830,9 @@ pub(crate) fn challenge_denied(resp: &mut crate::Resp) {
         return;
     }
     let _ = BEARER.try_with(|b| {
+        if b.plain.get() {
+            return;
+        }
         let challenge = if b.capability.is_some() {
             b.server.challenge(Some((
                 "insufficient_scope",
@@ -617,25 +853,36 @@ pub(crate) fn challenge_denied(resp: &mut crate::Resp) {
 pub(crate) async fn gate(
     server: &Arc<ResourceServer>,
     req: &HttpRequest,
+    trust_proxy: bool,
 ) -> Result<Bearer, Box<crate::Resp>> {
     if req.path == server.metadata_path {
+        const ALLOW: &str = "GET, HEAD, OPTIONS";
         if req.method == "GET" || req.method == "HEAD" {
             let mut resp = crate::Resp::text(200, "OK", &server.metadata_document());
             resp.content_type = "application/json".to_string();
             return Err(Box::new(resp));
         }
-        let mut resp = crate::Resp::text(405, "Method Not Allowed", "Use GET or HEAD.");
-        resp.allow = Some("GET, HEAD".to_string());
+        if req.method == "OPTIONS" {
+            // A browser's preflight: the host's CORS policy, applied to every answer of the
+            // door, adds the `Access-Control-*` headers when it allows the origin.
+            let mut resp = crate::Resp::status(204, "No Content");
+            resp.allow = Some(ALLOW.to_string());
+            return Err(Box::new(resp));
+        }
+        let mut resp = crate::Resp::text(405, "Method Not Allowed", "Use GET, HEAD or OPTIONS.");
+        resp.allow = Some(ALLOW.to_string());
         return Err(Box::new(resp));
     }
-    match server.check(req).await {
+    match server.check_with(req, trust_proxy).await {
         Checked::NoToken => Ok(Bearer {
             server: server.clone(),
             capability: None,
+            plain: Cell::new(false),
         }),
         Checked::Verified(verified) => Ok(Bearer {
             server: server.clone(),
             capability: Some(server.capability(&verified)),
+            plain: Cell::new(false),
         }),
         Checked::Refused(refused) => {
             let phrase = if refused.status == 400 {

@@ -156,6 +156,7 @@ fn good_with(v: &Value, edit: impl FnOnce(&mut Value)) -> String {
 
 fn builder(v: &Value, keys: Arc<Keys>) -> ResourceServer {
     let mut rs = ResourceServer::new(v["resource"].as_str().unwrap(), keys)
+        .unwrap()
         .issuer(
             v["issuer"].as_str().unwrap(),
             v["jwks_uri"].as_str().unwrap(),
@@ -230,6 +231,7 @@ async fn every_vector_is_decided_as_it_says() {
                 }
                 assert!(r.reason.ends_with('.'), "{name}: a sentence");
             }
+            other => panic!("{name}: {other:?}"),
         }
     }
 }
@@ -392,6 +394,7 @@ async fn the_issuer_is_picked_by_the_tokens_own_iss() {
         Some(vec![v["key"]["jwk"].clone()]),
     );
     let rs = ResourceServer::new(v["resource"].as_str().unwrap(), keys.clone())
+        .unwrap()
         .issuer("https://a.example", "https://a.example/jwks.json")
         .issuer("https://b.example", "https://b.example/jwks.json");
     let from_b = good_with(&v, |c| c["claims"]["iss"] = "https://b.example".into());
@@ -464,6 +467,11 @@ fn metadata_names_the_resource_and_its_issuers() {
     assert_eq!(doc["resource"], "https://door.example/api");
     assert_eq!(doc["authorization_servers"][0], "https://issuer.example");
     assert_eq!(doc["scopes_supported"][0], "tasks:read");
+    // RFC 9728 names here the algorithms the resource signs its own answers with: none.
+    assert!(
+        doc.get("resource_signing_alg_values_supported").is_none(),
+        "{doc}"
+    );
     assert_eq!(
         rs.metadata_url(),
         "https://door.example/.well-known/oauth-protected-resource/api"
@@ -645,4 +653,367 @@ async fn a_door_without_the_role_is_unchanged() {
     assert_eq!(header(&resp, "www-authenticate"), None, "{resp}");
     let resp = send(addr, &get("/.well-known/oauth-protected-resource/api", "")).await;
     assert!(!resp.starts_with("HTTP/1.1 200"), "{resp}");
+}
+
+// ---- Second rework (ledger #4246, 2026-12-27). ----
+
+/// A door over `kernel()` and the vectors' issuer, with an extra scope row, the host's
+/// `cap_fn`, and `edit` applied to its config.
+async fn door_as(
+    v: &Value,
+    keys: Arc<Keys>,
+    rows: &[(&str, &[&str])],
+    cap_fn: CapFn,
+    edit: impl FnOnce(&mut EdgeConfig),
+) -> std::net::SocketAddr {
+    let mut rs = builder(v, keys);
+    for (scope, grants) in rows {
+        rs = rs.scope(*scope, grants.iter().copied());
+    }
+    let mut config = EdgeConfig {
+        oauth: Some(Arc::new(rs)),
+        ..EdgeConfig::default()
+    };
+    edit(&mut config);
+    start(kernel(), config, cap_fn).await
+}
+
+fn scoped_cap(grants: &'static [&'static str]) -> CapFn {
+    Arc::new(move |_req: &HttpRequest| Capability::scoped(grants.iter().copied()))
+}
+
+fn with_scope(v: &Value, scope: &str) -> String {
+    good_with(v, |c| c["claims"]["scope"] = scope.into())
+}
+
+const LISTEN: &str = "urn:cap:kernel:listen";
+
+/// Point 1: the event stream listens under the token's capability, the host's only without one.
+#[tokio::test]
+async fn the_event_stream_listens_under_the_token() {
+    let v = vectors();
+    let rows: &[(&str, &[&str])] = &[("events", &[LISTEN, "urn:cap:tasks:read"])];
+    let push = |c: &mut EdgeConfig| c.push = Some(ikigai_web::PushConfig::default());
+    let ask = |tok: &str| {
+        format!(
+            "GET /_ikigai/push?path=/t/tasks HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {tok}\r\n\r\n"
+        )
+    };
+    // A token without the listen grant is refused, though the host's fallback has it.
+    let addr = door_as(
+        &v,
+        keys_for(&v),
+        rows,
+        scoped_cap(&[LISTEN, "urn:cap:tasks:read"]),
+        push,
+    )
+    .await;
+    let resp = send(addr, ask(&with_scope(&v, "tasks:read")).as_bytes()).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(
+        header(&resp, "www-authenticate")
+            .unwrap()
+            .contains("insufficient_scope"),
+        "{resp}"
+    );
+    // A token with it opens the stream, though the fallback has not.
+    let addr = door_as(&v, keys_for(&v), rows, scoped_cap(&[]), push).await;
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    sock.write_all(ask(&with_scope(&v, "events")).as_bytes())
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(head.contains("text/event-stream"), "{head}");
+}
+
+/// Point 3: a client that hangs up during the first key fetch does not cancel it.
+#[tokio::test]
+async fn a_client_that_hangs_up_does_not_cancel_the_key_fetch() {
+    let v = vectors();
+    let keys = keys_for(&v);
+    *keys.delay.lock().unwrap() = Some(Duration::from_millis(400));
+    let addr = door_as(&v, keys.clone(), &[], cookie_cap(), |_| {}).await;
+    let good = token(&v, &case(&v, "good-token"));
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(&get(
+            "/t/tasks",
+            &format!("Authorization: Bearer {good}\r\n"),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Hangs up while the fetch runs.
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let resp = send(
+        addr,
+        &get("/t/tasks", &format!("Authorization: Bearer {good}\r\n")),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(keys.calls(v["jwks_uri"].as_str().unwrap()), 1);
+}
+
+/// Point 5: loopback is not proof of a private connection behind a proxy.
+#[tokio::test]
+async fn a_proxied_loopback_request_is_not_private() {
+    let v = vectors();
+    let rs = builder(&v, keys_for(&v));
+    let good = token(&v, &case(&v, "good-token"));
+    for (name, value) in [
+        ("x-forwarded-for", "203.0.113.7"),
+        ("x-forwarded-proto", "http"),
+        ("forwarded", "for=203.0.113.7"),
+    ] {
+        let mut req = bearer(&good);
+        req.headers.push((name.into(), value.into()));
+        let r = refused(rs.check(&req).await);
+        assert_eq!((r.status, r.error), (400, "invalid_request"), "{name}");
+        // Unless the host said the door is reached over TLS.
+        let tls = builder(&v, keys_for(&v)).over_tls(true);
+        assert!(
+            matches!(tls.check(&req).await, Checked::Verified(_)),
+            "{name}"
+        );
+    }
+    // Behind a trusted proxy the forwarded protocol decides, `over_tls` or not.
+    for over_tls in [false, true] {
+        let keys = keys_for(&v);
+        let mut rs = builder(&v, keys);
+        rs = rs.over_tls(over_tls);
+        let mut config = EdgeConfig {
+            oauth: Some(Arc::new(rs)),
+            trust_proxy: true,
+            ..EdgeConfig::default()
+        };
+        config.max_connections = 16;
+        let addr = start(kernel(), config, cookie_cap()).await;
+        let auth = format!("Authorization: Bearer {good}\r\n");
+        let resp = send(
+            addr,
+            &get("/t/tasks", &format!("{auth}X-Forwarded-Proto: http\r\n")),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "over_tls {over_tls}: {resp}"
+        );
+        let resp = send(addr, &get("/t/tasks", &auth)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "over_tls {over_tls}: {resp}"
+        );
+        let resp = send(
+            addr,
+            &get("/t/tasks", &format!("{auth}X-Forwarded-Proto: https\r\n")),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "over_tls {over_tls}: {resp}"
+        );
+    }
+}
+
+/// Point 7: a key address that is not https, off loopback, is never fetched.
+#[tokio::test]
+async fn a_plain_http_key_address_is_refused_and_never_fetched() {
+    let v = vectors();
+    let keys = Arc::new(Keys::default());
+    keys.serve(
+        "http://issuer.example/jwks.json",
+        Some(vec![v["key"]["jwk"].clone()]),
+    );
+    let rs = ResourceServer::new("https://door.example/api", keys.clone())
+        .unwrap()
+        .issuer("https://issuer.example", "http://issuer.example/jwks.json")
+        .scope("tasks:read", ["urn:cap:tasks:read"]);
+    let good = token(&v, &case(&v, "good-token"));
+    let r = refused(rs.check(&bearer(&good)).await);
+    assert_eq!(r.status, 401);
+    assert!(r.reason.contains("not https"), "{}", r.reason);
+    assert_eq!(keys.calls.lock().unwrap().len(), 0);
+    // On a loopback host, http is allowed.
+    keys.serve(
+        "http://127.0.0.1:9/jwks.json",
+        Some(vec![v["key"]["jwk"].clone()]),
+    );
+    let rs = ResourceServer::new("https://door.example/api", keys.clone())
+        .unwrap()
+        .issuer("https://issuer.example", "http://127.0.0.1:9/jwks.json");
+    assert!(matches!(
+        rs.check(&bearer(&good)).await,
+        Checked::Verified(_)
+    ));
+}
+
+/// Point 8: the resource is checked once, when it is given.
+#[test]
+fn a_bad_resource_is_refused_when_given() {
+    let keys: Arc<dyn HttpTransport> = Arc::new(Keys::default());
+    for bad in [
+        "http://door.example/api",
+        "door.example/api",
+        "https://door.example/api#x",
+        "https://door.example/api?x=1",
+        "https://door.example/a\"pi",
+        "https://door.example/a pi",
+        "https://door.example/a\npi",
+        "https://",
+    ] {
+        assert!(ResourceServer::new(bad, keys.clone()).is_err(), "{bad:?}");
+    }
+    assert!(ResourceServer::new("https://door.example/api", keys).is_ok());
+}
+
+/// Point 9: a route that pins its own capability keeps its plain 403.
+#[tokio::test]
+async fn a_pinned_route_keeps_its_plain_403() {
+    let v = vectors();
+    let routes = ikigai_web::RouteTable::new(vec![ikigai_web::Route {
+        redirect: None,
+        pattern: "/pinned".into(),
+        iri_template: "urn:t:admin".into(),
+        cap: Some(vec!["urn:cap:tasks:read".into()]),
+        cors: None,
+        csp: None,
+    }]);
+    let addr = door_as(&v, keys_for(&v), &[], cookie_cap(), |c| c.routes = routes).await;
+    let good = token(&v, &case(&v, "good-token"));
+    for extra in [String::new(), format!("Authorization: Bearer {good}\r\n")] {
+        let resp = send(addr, &get("/pinned", &extra)).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert_eq!(header(&resp, "www-authenticate"), None, "{resp}");
+    }
+}
+
+/// Point 10: an unreadable key is skipped; of keys sharing a `kid`, the fitting one is used;
+/// a key whose `key_ops` lacks `verify` is refused.
+#[tokio::test]
+async fn keys_are_chosen_one_by_one() {
+    let v = vectors();
+    let good = token(&v, &case(&v, "good-token"));
+    let url = v["jwks_uri"].as_str().unwrap().to_string();
+    let serve = |set: Vec<Value>| {
+        let keys = Arc::new(Keys::default());
+        keys.serve(&url, Some(set));
+        builder(&v, keys)
+    };
+    let unreadable = serde_json::json!({ "kty": "nonsense", "kid": "x" });
+    let rs = serve(vec![unreadable, v["key"]["jwk"].clone()]);
+    assert!(matches!(
+        rs.check(&bearer(&good)).await,
+        Checked::Verified(_)
+    ));
+    let enc = jwk(&v, |k| k["use"] = "enc".into());
+    let other_kind = serde_json::json!({
+        "kty": "EC", "crv": "P-256", "kid": "test-key-1", "use": "sig",
+        "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+        "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"
+    });
+    let rs = serve(vec![enc, other_kind, v["key"]["jwk"].clone()]);
+    assert!(matches!(
+        rs.check(&bearer(&good)).await,
+        Checked::Verified(_)
+    ));
+    let sign_only = jwk(&v, |k| k["key_ops"] = serde_json::json!(["sign"]));
+    let rs = serve(vec![sign_only]);
+    let r = refused(rs.check(&bearer(&good)).await);
+    assert_eq!(
+        r.reason,
+        "The access token's signing key is not meant for checking signatures."
+    );
+    let verify = jwk(&v, |k| k["key_ops"] = serde_json::json!(["verify"]));
+    let rs = serve(vec![verify]);
+    assert!(matches!(
+        rs.check(&bearer(&good)).await,
+        Checked::Verified(_)
+    ));
+}
+
+/// Point 12: a browser's preflight at the metadata address passes under the host's CORS.
+#[tokio::test]
+async fn the_metadata_answers_a_preflight() {
+    let v = vectors();
+    let addr = door_as(&v, keys_for(&v), &[], cookie_cap(), |c| {
+        c.cors.allowed_origins = vec!["https://app.example".into()];
+    })
+    .await;
+    let raw = "OPTIONS /.well-known/oauth-protected-resource/api HTTP/1.1\r\nHost: x\r\n\
+               Connection: close\r\nOrigin: https://app.example\r\n\
+               Access-Control-Request-Method: GET\r\n\r\n";
+    let resp = send(addr, raw.as_bytes()).await;
+    assert!(resp.starts_with("HTTP/1.1 204"), "{resp}");
+    assert_eq!(
+        header(&resp, "access-control-allow-origin"),
+        Some("https://app.example"),
+        "{resp}"
+    );
+    assert!(
+        header(&resp, "access-control-allow-methods")
+            .unwrap()
+            .contains("GET"),
+        "{resp}"
+    );
+}
+
+/// Point 13: a signed-in person who lacks a grant keeps the plain 403.
+#[tokio::test]
+async fn a_signed_in_person_without_the_grant_keeps_the_403() {
+    let v = vectors();
+    let addr = door(&v).await;
+    let resp = send(addr, &get("/t/admin", "Cookie: session=ok\r\n")).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert_eq!(header(&resp, "www-authenticate"), None, "{resp}");
+    // Signed out, the same request is challenged.
+    let resp = send(addr, &get("/t/admin", "")).await;
+    assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+    assert_eq!(header(&resp, "www-authenticate"), Some(METADATA), "{resp}");
+}
+
+/// Point 14: a token never runs under the name a session cookie beside it carries.
+#[tokio::test]
+async fn a_token_never_borrows_another_persons_name() {
+    let v = vectors();
+    let whoami = FnEndpoint::new("whoami", |inv: &Invocation<'_>| {
+        let who = inv.capability.principal().unwrap_or("nobody").to_string();
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            who.into_bytes(),
+        ))
+    })
+    .with_description(
+        Description::new("whoami")
+            .verb(Verb::Source)
+            .requires("urn:cap:tasks:read"),
+    );
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel
+    let kernel = Arc::new(Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:t:whoami"), whoami),
+    )));
+    let named: ikigai_web::PrincipalFn = Arc::new(|req: &HttpRequest| {
+        (req.header("cookie") == Some("session=ok")).then(|| "urn:example:bob".to_string())
+    });
+    let config = EdgeConfig {
+        oauth: Some(Arc::new(builder(&v, keys_for(&v)))),
+        principal_fn: Some(named),
+        ..EdgeConfig::default()
+    };
+    let addr = start(kernel, config, cookie_cap()).await;
+    let resp = send(addr, &get("/t/whoami", "Cookie: session=ok\r\n")).await;
+    assert_eq!(split(&resp).1, "urn:example:bob", "{resp}");
+    let good = token(&v, &case(&v, "good-token"));
+    let both = format!("Cookie: session=ok\r\nAuthorization: Bearer {good}\r\n");
+    let resp = send(addr, &get("/t/whoami", &both)).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(split(&resp).1, "nobody", "{resp}");
 }

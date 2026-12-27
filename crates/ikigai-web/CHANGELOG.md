@@ -24,6 +24,23 @@
   the host's `CapFn` (a session cookie keeps working). If that is refused, the answer is a `401`
   with a challenge that carries no `error`. A token without the grant gets a `403` with
   `insufficient_scope`. Scope becomes grants only through the host's table.
+- Under the role, the event stream listens under an accepted token's capability, and an upload
+  is admitted and its token checked before it is planned, so the spill is decided under the
+  token. A token's request names no principal: the host's `PrincipalFn` is not asked. As a
+  result an upload under a token is not spilled (a hold must name its reader). A signed-in
+  person who lacks a grant, and a route that pins its own capability, keep the plain `403`.
+- The key fetch runs as its own task, so a client that hangs up does not cancel it. Clock
+  tolerance (`CLOCK_TOLERANCE`, 30 s, replacing `IAT_TOLERANCE`) applies to `iat`, `nbf` and how
+  far `exp` lies from now; an expired token gets none. Fractional dates are refused.
+- Behind a trusted proxy (`trust_proxy`), the forwarded protocol decides whether a token is
+  accepted; without one, a loopback request carrying forwarding headers is refused unless
+  `over_tls` is set. A key-set address must be `https` (or `http` on a loopback host).
+- `ResourceServer::new` now checks the resource and returns `Result<_, InvalidResource>`; a
+  query is refused. The metadata no longer lists `resource_signing_alg_values_supported`.
+  `challenge` and `ASYMMETRIC` are private; `Verified`, `Refused` and `Checked` are
+  `#[non_exhaustive]`. An unreadable key in a set is skipped; of keys sharing a `kid`, the one
+  that fits the token is used; a key whose `key_ops` lacks `verify` is refused. The metadata
+  address answers `OPTIONS` for a browser's preflight.
 - Token introspection (RFC 7662) is not here; it is its own item. On wasm32, `jsonwebtoken`
   needs getrandom's `wasm_js` feature, which only the final application should enable.
 

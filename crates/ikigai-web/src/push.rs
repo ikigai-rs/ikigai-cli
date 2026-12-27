@@ -448,7 +448,12 @@ pub(crate) fn open(
     };
     // The capability this request's reads resolve under — never widened here (see the module
     // docs: adding `CAP_LISTEN` would move the listener into another cache partition).
-    let cap = (shared.cap_fn)(req);
+    // Under the OAuth role, an accepted token's capability; the host's only when there is
+    // none.
+    let token = crate::token_capability();
+    let has_token = token.is_some();
+    let cap = token.unwrap_or_else(|| (shared.cap_fn)(req));
+    crate::note_challenge(shared, req, None, has_token, &cap);
     let listener = match shared.kernel.listen(subs.listen_spec(push.queue), &cap) {
         Ok(listener) => listener,
         Err(e) => {

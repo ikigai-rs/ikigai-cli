@@ -60,13 +60,13 @@ futures-core = "0.3"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"], optional = true }
 serde = { workspace = true, optional = true }
 
-# The accept loop classifies its errors by errno (EMFILE, ENFILE, ECONNABORTED, …), which
-# `io::ErrorKind` does not name: `EMFILE` has no kind of its own (ledger #720).
 [features]
 # The OAuth 2 resource-server role (`ikigai_web::oauth`, ledger #4246). Off by default:
 # `jsonwebtoken` and its crypto crates join a host's build only when it turns this on.
 oauth = ["dep:jsonwebtoken", "dep:serde"]
 
+# The accept loop classifies its errors by errno (EMFILE, ENFILE, ECONNABORTED, …), which
+# `io::ErrorKind` does not name: `EMFILE` has no kind of its own (ledger #720).
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
