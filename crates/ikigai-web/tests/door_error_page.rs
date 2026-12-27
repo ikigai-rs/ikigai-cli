@@ -266,6 +266,7 @@ async fn an_admission_refusal_reaches_the_hook() {
         Some(Refusal {
             status: 403,
             reason: "not from here".to_string(),
+            challenge: None,
         })
     });
     let (hook, seen) = recording(Some(DOOR_PAGE));
@@ -283,6 +284,7 @@ async fn an_admission_refusal_reaches_the_hook() {
         Some(Refusal {
             status: 403,
             reason: "not from here".to_string()
+            challenge: None,
         })
     );
     assert_eq!(seen[0].error_kind, None);

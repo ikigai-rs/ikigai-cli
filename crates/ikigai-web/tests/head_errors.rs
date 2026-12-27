@@ -58,6 +58,7 @@ async fn an_admission_refusal() {
         Some(Refusal {
             status: 421,
             reason: "this server answers only to localhost".to_string(),
+            challenge: None,
         })
     });
     let addr = door(EdgeConfig {

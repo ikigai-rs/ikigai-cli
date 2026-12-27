@@ -95,6 +95,7 @@ async fn an_admission_refusal_is_a_page_too() {
         Some(Refusal {
             status: 421,
             reason: "this server answers only to localhost".to_string(),
+            challenge: None,
         })
     });
     let config = EdgeConfig {

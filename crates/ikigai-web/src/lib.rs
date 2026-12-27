@@ -87,6 +87,7 @@ pub use stream::StreamFailed;
 mod entity;
 mod error_page;
 mod h1;
+pub mod oauth;
 mod origin;
 pub mod push;
 mod read_redirect;
@@ -100,6 +101,7 @@ pub use entity::{
     with_headers, EndpointHeader, HeaderRefusal, HTTP_ENTITY, MAX_HEADER_BLOCK, MAX_HEADER_LINES,
     MAX_HEADER_VALUE,
 };
+pub use oauth::{ResourceServer, Verified};
 pub use origin::{InvalidOrigin, OriginCheck};
 pub use push::{PushConfig, DEFAULT_PUSH_PATH};
 pub use source_limit::{source_key, SourceLimits, SourceRate, DEFAULT_MAX_SOURCES};
@@ -248,11 +250,14 @@ pub type PrincipalFn = Arc<dyn Fn(&HttpRequest) -> Option<String> + Send + Sync>
 /// refused client is told. Returned by an [`AdmitFn`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    /// One of `400`, `403`, `404`, `421` or `429`; any other value is answered `403`, so a
-    /// typo cannot turn a refusal into a success.
+    /// One of `400`, `401`, `403`, `404`, `421` or `429`; any other value is answered `403`,
+    /// so a typo cannot turn a refusal into a success.
     pub status: u16,
     /// The body of the refusal, as `text/plain`.
     pub reason: String,
+    /// The `WWW-Authenticate` value sent with the refusal, if any: the bearer challenge
+    /// (RFC 6750 §3) the [`oauth`] role answers a refused token with. `None` sends none.
+    pub challenge: Option<String>,
 }
 
 /// Decide, from the request alone and BEFORE anything else answers it, whether the door
@@ -288,6 +293,7 @@ pub struct Refusal {
 ///     (req.header("host") != Some("localhost")).then(|| Refusal {
 ///         status: 421,
 ///         reason: "this server answers only to localhost".to_string(),
+///         challenge: None,
 ///     })
 /// });
 /// let config = EdgeConfig { admit_fn: Some(admit), ..EdgeConfig::default() };
@@ -396,6 +402,7 @@ pub type AroundFn =
 fn refusal_resp(refusal: &Refusal) -> Resp {
     let (status, phrase) = match refusal.status {
         400 => (400, "Bad Request"),
+        401 => (401, "Unauthorized"),
         404 => (404, "Not Found"),
         421 => (421, "Misdirected Request"),
         429 => (429, "Too Many Requests"),
@@ -404,15 +411,20 @@ fn refusal_resp(refusal: &Refusal) -> Resp {
     // The class the decided status table (ledger #1546) gives the status: `403` is the
     // caller's capability, `429` a stated wait, the rest a wrong request.
     let class = match status {
-        403 => FailureClass::Denied,
+        401 | 403 => FailureClass::Denied,
         429 => FailureClass::RetryAfter,
         _ => FailureClass::Permanent,
     };
-    Resp {
+    let mut resp = Resp {
         refusal: Some(refusal.clone()),
         class: Some(class),
         ..Resp::text(status, phrase, &refusal.reason)
+    };
+    if let Some(challenge) = &refusal.challenge {
+        resp.headers
+            .push(("WWW-Authenticate".to_string(), challenge.clone()));
     }
+    resp
 }
 
 /// What an [`ErrorPageFn`] is shown of the error it may write a page for. Fields are added as

@@ -51,6 +51,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 ikigai-http = { workspace = true }
 # A streamed body is futures-core's `Stream`; the door polls it frame by frame.
 futures-core = "0.3"
+# The OAuth 2 resource-server role (`oauth`, ledger #4246): JWT access-token signatures,
+# algorithms and registered claims are checked by this library, never by our own code. Chosen in
+# ikigai-http's docs/research/http-security-libraries.md. `rust_crypto` is the pure-Rust backend;
+# `use_pem` (the default) is left off, since keys come from a JWK set. On wasm32 it needs
+# getrandom's `wasm_js` feature, which only the final application should turn on: this library
+# does not enable it.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+serde = { workspace = true }
 
 # The accept loop classifies its errors by errno (EMFILE, ENFILE, ECONNABORTED, …), which
 # `io::ErrorKind` does not name: `EMFILE` has no kind of its own (ledger #720).

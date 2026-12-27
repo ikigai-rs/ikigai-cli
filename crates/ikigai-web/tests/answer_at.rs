@@ -297,6 +297,7 @@ async fn intake_then_admission_before_description() {
                 Some(Refusal {
                     status: 403,
                     reason: "no access".into(),
+                    challenge: None,
                 })
             })),
             around_fn: Some(Arc::new(|_, _| panic!("around before admission"))),
