@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.8.2
+
+Every workspace member moves to 0.8.2 in lockstep, a patch. Nothing persisted changes.
+`ikigai-web` and `ikigai-wire` list their own changes in `crates/*/CHANGELOG.md`; the ones a
+host may notice are a `415` with `Accept-Patch` where an unsupported `PATCH` type used to get a
+`412`, and a `413` a sending client can read to its end.
 
 **A streamed QUIC call no longer waits forever for a peer that allows no call** (ledger #5271;
-`ikigai-quic`, a patch: 0.8.1 -> 0.8.2). If a peer accepted the connection but granted no stream,
+`ikigai-quic`). If a peer accepted the connection but granted no stream,
 a streamed call (`QuicResolver::issue_streamed`) waited for it forever. The client's keep-alive
 pings were acknowledged, so the connection never went idle. Now one call deadline covers the
 whole opening of a streamed call: the redial, opening the stream, writing the request and

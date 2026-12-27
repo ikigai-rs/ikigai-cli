@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.2
 
 Additive, for a patch release (ledger #5115, door tracing step 1).
 
