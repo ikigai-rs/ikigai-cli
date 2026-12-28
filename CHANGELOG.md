@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**MCP version negotiation** (ledger #5374): clients requesting `2025-03-26` now
+receive `2024-11-05` and its tool result format. The server continues to offer
+`2025-06-18` for newer or unknown versions and when no version is supplied.
+
 **`ikigai-web` can act as an OAuth 2 resource server** (ledger #4246, #3645), behind the new
 `oauth` feature, off by default. A host turns it on, builds an `ikigai_web::ResourceServer` with
 a named issuer, the address of its key set and this door's audience, and sets
