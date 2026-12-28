@@ -25,9 +25,11 @@ use crate::{action_to_tool, parse_tool_name, ToolFilter};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Known older revisions negotiate the legacy revision; all others use the preferred one.
+/// 2025-03-26 is not offered because this server does not support its batches.
 fn protocol_version(msg: &Value) -> &'static str {
     match msg["params"]["protocolVersion"].as_str() {
-        Some(LEGACY_PROTOCOL_VERSION) => LEGACY_PROTOCOL_VERSION,
+        Some(LEGACY_PROTOCOL_VERSION | "2025-03-26") => LEGACY_PROTOCOL_VERSION,
         _ => PROTOCOL_VERSION,
     }
 }
@@ -1472,6 +1474,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stdio_march_revision_uses_legacy_tool_shapes() {
+        let kernel = evidence_kernel(1);
+        let cap = Capability::scoped(["urn:cap:evidence:read"]);
+        let run = |version: &str| {
+            let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+                              "params":{"protocolVersion":version}});
+            let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+            let mut call = evidence_call();
+            call["id"] = json!(3);
+            let input = format!("{init}\n{list}\n{call}\n");
+            let mut output = Vec::new();
+            serve_io(&kernel, &cap, input.as_bytes(), &mut output).unwrap();
+            let replies: Vec<Value> = std::str::from_utf8(&output)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(replies.len(), 3);
+            replies
+        };
+        let legacy = run(LEGACY_PROTOCOL_VERSION);
+        let march = run("2025-03-26");
+        assert_eq!(march, legacy);
+        assert_eq!(
+            march[0]["result"]["protocolVersion"],
+            LEGACY_PROTOCOL_VERSION
+        );
+        assert!(march[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "composite__source"));
+        assert_eq!(march[2]["result"], tool_text("part".to_owned()));
+    }
+
     /// An endpoint with an OPTIONAL by-value argument, echoing what reached it.
     #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn pick_kernel() -> Kernel {
@@ -1910,6 +1948,29 @@ mod tests {
             br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"a":1,"a":2}}"#,
         )
         .is_none());
+    }
+
+    #[test]
+    fn initialize_negotiates_known_revisions() {
+        for (requested, expected) in [
+            (Some("2024-11-05"), LEGACY_PROTOCOL_VERSION),
+            (Some("2025-03-26"), LEGACY_PROTOCOL_VERSION),
+            (Some("2025-06-18"), PROTOCOL_VERSION),
+            (Some("2026-01-01"), PROTOCOL_VERSION),
+            (Some("garbage"), PROTOCOL_VERSION),
+            (None, PROTOCOL_VERSION),
+        ] {
+            let mut msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize"});
+            if let Some(version) = requested {
+                msg["params"] = json!({"protocolVersion": version});
+            }
+            let reply =
+                handle(&kernel(), &Capability::root(), &ToolFilter::default(), &msg).unwrap();
+            assert_eq!(
+                reply["result"]["protocolVersion"], expected,
+                "requested {requested:?}"
+            );
+        }
     }
 
     #[test]
