@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+For a patch release (ledger #5463), the codec enables only postcard's `alloc` feature.
+This removes the dependencies on `heapless` and `atomic-polyfill`.
+
+**Upgrade:** the wire format is unchanged. No migration is needed.
+
 ## 0.8.2
 
 Additive, for a patch release (ledger #5115, door tracing step 1).

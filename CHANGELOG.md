@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+**`ikigai-wire`** (ledger #5463) no longer pulls in `heapless` or `atomic-polyfill`
+through postcard. This patch leaves the wire format unchanged.
+
 **`ikigai-web` event streams under a door's principal** (ledger #5416): a page served through a
 door that sets `EdgeConfig::principal_fn` now hears cuts on `/_ikigai/push`; before, the stream
 opened and stayed quiet. Additive, a patch. See `crates/ikigai-web/CHANGELOG.md`.
