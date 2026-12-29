@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+**`curve25519-dalek` 5.0.0 → 5.1.1 in the lock** (ledger #5309, RUSTSEC-2026-0620). The
+advisory covers the AVX-512 backend on x86_64 builds that turn it on; for signatures, its worst
+stated result is that a valid signature is refused. The 5.x line is reached through
+`ed25519-dalek` 3 by `ikigai-web` with its `oauth` feature (`jsonwebtoken`) and by `ikigai-p2p`
+with `p2p` (`libp2p-identity`). The `ikigai` binary links neither under any feature. Only the
+lock changes. The `curve25519-dalek` 4.1.3 that `ed25519-dalek` 2 brings in, which the
+`ikigai` binary does link, is also covered by this advisory and is not moved here.
+
 **MCP version negotiation** (ledger #5374): clients requesting `2025-03-26` now
 receive `2024-11-05` and its tool result format. The server continues to offer
 `2025-06-18` for newer or unknown versions and when no version is supplied.
