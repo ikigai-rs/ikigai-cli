@@ -4,9 +4,10 @@
 //! One `GET` of [`PushConfig::path`] answers `text/event-stream` and stays open. Behind it
 //! sits exactly one core cut listener ([`Kernel::listen`](ikigai_core::Kernel::listen)),
 //! registered under **the capability the host's [`CapFn`](crate::CapFn) grants this very
-//! request** — the same capability its reads resolve under, so the listener sits in the same
-//! cache partition as the page's own reads and hears the cuts those reads rest on, and nothing
-//! else. Every cut it hears becomes one `cut` event; the page re-fetches what the event names,
+//! request**, with the person [`EdgeConfig::principal_fn`](crate::EdgeConfig::principal_fn)
+//! names minted into it exactly as for a read — the same capability its reads resolve under
+//! (one shared function builds both), so the listener sits in the same cache partition as the
+//! page's own reads and hears the cuts those reads rest on, and nothing else. Every cut it hears becomes one `cut` event; the page re-fetches what the event names,
 //! and those re-fetches are cheap because an unchanged fragment revalidates to a bodyless
 //! `304` against its `ETag`.
 //!
@@ -21,6 +22,11 @@
 //!   and an event names only entries it cached (core's rule, see `ikigai_core::listen`). So an
 //!   anonymous stream hears exactly what anonymous reads rest on: a thread only a signed-in
 //!   session has read is never heard by it, and neither are that session's entries.
+//! - When the door names who is asking ([`EdgeConfig::principal_fn`](crate::EdgeConfig::principal_fn)),
+//!   the stream is that person's: it hears the cuts their reads rest on, and never another
+//!   person's, even when `CapFn` grants both the same scopes (ledger #5416; through 0.8.2 such
+//!   a stream heard nothing). A request whose `principal_fn` answers `None` streams as
+//!   nobody, like its reads; under the OAuth role a token's stream names no one.
 //! - A route that pins its own capability (`Route::cap`) resolves its reads in THAT
 //!   capability's partition, which the stream (under `CapFn`) does not share, so reads through
 //!   such a route are not heard.
@@ -446,14 +452,12 @@ pub(crate) fn open(
         Ok(subs) => subs,
         Err(why) => return refuse(Resp::text(400, "Bad Request", &why)),
     };
-    // The capability this request's reads resolve under — never widened here (see the module
+    // The capability this request's reads resolve under, from the one function they use
+    // (with the door's principal minted in, ledger #5416) — never widened here (see the module
     // docs: adding `CAP_LISTEN` would move the listener into another cache partition).
-    // Under the OAuth role, an accepted token's capability; the host's only when there is
-    // none.
-    let token = crate::token_capability();
-    let has_token = token.is_some();
-    let cap = token.unwrap_or_else(|| (shared.cap_fn)(req));
-    crate::note_challenge(shared, req, None, has_token, &cap);
+    // Under the OAuth role, an accepted token's capability, naming no principal; the host's
+    // only when there is none.
+    let cap = crate::request_capability_under(shared, req, None, crate::token_capability());
     let listener = match shared.kernel.listen(subs.listen_spec(push.queue), &cap) {
         Ok(listener) => listener,
         Err(e) => {
@@ -1115,6 +1119,84 @@ mod tests {
         assert!(escaped.contains("{name}"), "{escaped}");
         let fine = Stream::open(addr, "?path=/c/a", "").await;
         assert!(fine.seen.starts_with("HTTP/1.1 200 "), "{}", fine.seen);
+    }
+
+    /// A door that names who is signed in (ledger #5416): `X-Who: alice` is
+    /// `urn:test:alice`, `X-Who: bob` is `urn:test:bob`, and anyone else is nobody. The
+    /// capability `door()` grants is the same for all three (anonymous, holding `LISTEN`).
+    fn naming(push: PushConfig) -> EdgeConfig {
+        EdgeConfig {
+            principal_fn: Some(Arc::new(|req: &HttpRequest| {
+                req.header("x-who").map(|who| format!("urn:test:{who}"))
+            })),
+            ..pushing(push)
+        }
+    }
+
+    /// A GET or PUT through the edge as `who` (an `X-Who` header), no cookie.
+    async fn http_as(addr: SocketAddr, method: &str, path: &str, who: &str, body: &str) -> String {
+        roundtrip(
+            addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: x\r\nX-Who: {who}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_stream_hears_reads_of_the_person_the_door_names() {
+        let (addr, _kernel) = serve(naming(PushConfig::default())).await;
+        // The page reads a cacheable cell as alice, then opens its stream for that path.
+        let read = http_as(addr, "GET", "/test/cell/a", "alice", "").await;
+        assert!(read.ends_with("\r\n-"), "{read}");
+        let mut stream = Stream::open(addr, "?path=/test/cell/a", "X-Who: alice\r\n").await;
+        assert!(stream.seen.starts_with("HTTP/1.1 200 "), "{}", stream.seen);
+        let write = http_as(addr, "PUT", "/test/cell/a", "alice", "7").await;
+        assert!(write.starts_with("HTTP/1.1 204 "), "{write}");
+
+        stream.until("event: cut\n").await;
+        let cuts = stream.cuts();
+        assert_eq!(cuts.len(), 1, "{}", stream.seen);
+        assert_eq!(cuts[0]["thread"], "urn:test:cell:a");
+        assert_eq!(cuts[0]["paths"], serde_json::json!(["/test/cell/a"]));
+    }
+
+    #[tokio::test]
+    async fn two_people_never_hear_each_others_reads() {
+        let (addr, _kernel) = serve(naming(PushConfig::default())).await;
+        let mut alice = Stream::open(addr, "", "X-Who: alice\r\n").await;
+        let mut bob = Stream::open(addr, "", "X-Who: bob\r\n").await;
+        // Each reads a cell the other does not, and both read `c`.
+        http_as(addr, "GET", "/test/cell/a", "alice", "").await;
+        http_as(addr, "GET", "/test/cell/b", "bob", "").await;
+        http_as(addr, "GET", "/test/cell/c", "alice", "").await;
+        http_as(addr, "GET", "/test/cell/c", "bob", "").await;
+        // Written in this order; cuts arrive in sequence order, so once a stream has sent the
+        // cut of `c` it has sent every earlier cut it heard.
+        for cell in ["a", "b", "c"] {
+            let path = format!("/test/cell/{cell}");
+            let write = http(addr, "PUT", &path, "", "x").await;
+            assert!(write.starts_with("HTTP/1.1 204 "), "{write}");
+        }
+        alice.until("urn:test:cell:c").await;
+        bob.until("urn:test:cell:c").await;
+        let threads = |s: &Stream| {
+            serde_json::Value::Array(s.cuts().iter().map(|c| c["thread"].clone()).collect())
+        };
+        assert_eq!(
+            threads(&alice),
+            serde_json::json!(["urn:test:cell:a", "urn:test:cell:c"]),
+            "{}",
+            alice.seen
+        );
+        assert_eq!(
+            threads(&bob),
+            serde_json::json!(["urn:test:cell:b", "urn:test:cell:c"]),
+            "{}",
+            bob.seen
+        );
     }
 
     #[tokio::test]

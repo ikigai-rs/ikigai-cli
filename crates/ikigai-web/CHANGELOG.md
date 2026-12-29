@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **An event stream hears the person the door names** (ledger #5416). With
+  `EdgeConfig::principal_fn` set, `/_ikigai/push` opened its listener under the bare `CapFn`
+  capability while reads resolved under that capability with the principal minted in, so the
+  stream answered `ready` and then heard nothing. It now opens under the capability a read of the
+  same request gets, built by the same function. Each signed-in person's stream hears only the
+  cuts their own reads rest on. Token streams under the OAuth role are unchanged, and a route that
+  pins its own capability is still not heard. Hosts whose `CapFn` minted the principal itself (the
+  names console's workaround) are unaffected.
 - **OAuth 2 resource-server role** (`ikigai_web::oauth`, feature `oauth`, off by default, ledger
   #4246). Set `EdgeConfig::oauth` to a `ResourceServer` and the door checks each request's bearer
   token once, after `admit_fn`: a JWT access token (RFC 9068) checked by `jsonwebtoken` 12
