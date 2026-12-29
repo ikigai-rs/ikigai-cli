@@ -1117,6 +1117,84 @@ mod tests {
         assert!(fine.seen.starts_with("HTTP/1.1 200 "), "{}", fine.seen);
     }
 
+    /// A door that names who is signed in (ledger #5416): `X-Who: alice` is
+    /// `urn:test:alice`, `X-Who: bob` is `urn:test:bob`, and anyone else is nobody. The
+    /// capability `door()` grants is the same for all three (anonymous, holding `LISTEN`).
+    fn naming(push: PushConfig) -> EdgeConfig {
+        EdgeConfig {
+            principal_fn: Some(Arc::new(|req: &HttpRequest| {
+                req.header("x-who").map(|who| format!("urn:test:{who}"))
+            })),
+            ..pushing(push)
+        }
+    }
+
+    /// A GET or PUT through the edge as `who` (an `X-Who` header), no cookie.
+    async fn http_as(addr: SocketAddr, method: &str, path: &str, who: &str, body: &str) -> String {
+        roundtrip(
+            addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: x\r\nX-Who: {who}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_stream_hears_reads_of_the_person_the_door_names() {
+        let (addr, _kernel) = serve(naming(PushConfig::default())).await;
+        // The page reads a cacheable cell as alice, then opens its stream for that path.
+        let read = http_as(addr, "GET", "/test/cell/a", "alice", "").await;
+        assert!(read.ends_with("\r\n-"), "{read}");
+        let mut stream = Stream::open(addr, "?path=/test/cell/a", "X-Who: alice\r\n").await;
+        assert!(stream.seen.starts_with("HTTP/1.1 200 "), "{}", stream.seen);
+        let write = http_as(addr, "PUT", "/test/cell/a", "alice", "7").await;
+        assert!(write.starts_with("HTTP/1.1 204 "), "{write}");
+
+        stream.until("event: cut\n").await;
+        let cuts = stream.cuts();
+        assert_eq!(cuts.len(), 1, "{}", stream.seen);
+        assert_eq!(cuts[0]["thread"], "urn:test:cell:a");
+        assert_eq!(cuts[0]["paths"], serde_json::json!(["/test/cell/a"]));
+    }
+
+    #[tokio::test]
+    async fn two_people_never_hear_each_others_reads() {
+        let (addr, _kernel) = serve(naming(PushConfig::default())).await;
+        let mut alice = Stream::open(addr, "", "X-Who: alice\r\n").await;
+        let mut bob = Stream::open(addr, "", "X-Who: bob\r\n").await;
+        // Each reads a cell the other does not, and both read `c`.
+        http_as(addr, "GET", "/test/cell/a", "alice", "").await;
+        http_as(addr, "GET", "/test/cell/b", "bob", "").await;
+        http_as(addr, "GET", "/test/cell/c", "alice", "").await;
+        http_as(addr, "GET", "/test/cell/c", "bob", "").await;
+        // Written in this order; cuts arrive in sequence order, so once a stream has sent the
+        // cut of `c` it has sent every earlier cut it heard.
+        for cell in ["a", "b", "c"] {
+            let path = format!("/test/cell/{cell}");
+            let write = http(addr, "PUT", &path, "", "x").await;
+            assert!(write.starts_with("HTTP/1.1 204 "), "{write}");
+        }
+        alice.until("urn:test:cell:c").await;
+        bob.until("urn:test:cell:c").await;
+        let threads = |s: &Stream| {
+            serde_json::Value::Array(s.cuts().iter().map(|c| c["thread"].clone()).collect())
+        };
+        assert_eq!(
+            threads(&alice),
+            serde_json::json!(["urn:test:cell:a", "urn:test:cell:c"]),
+            "{}",
+            alice.seen
+        );
+        assert_eq!(
+            threads(&bob),
+            serde_json::json!(["urn:test:cell:b", "urn:test:cell:c"]),
+            "{}",
+            bob.seen
+        );
+    }
+
     #[tokio::test]
     async fn without_push_configured_the_path_is_an_ordinary_route() {
         let (addr, _kernel) = serve(EdgeConfig::default()).await;
