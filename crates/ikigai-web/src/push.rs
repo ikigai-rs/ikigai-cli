@@ -4,9 +4,10 @@
 //! One `GET` of [`PushConfig::path`] answers `text/event-stream` and stays open. Behind it
 //! sits exactly one core cut listener ([`Kernel::listen`](ikigai_core::Kernel::listen)),
 //! registered under **the capability the host's [`CapFn`](crate::CapFn) grants this very
-//! request** — the same capability its reads resolve under, so the listener sits in the same
-//! cache partition as the page's own reads and hears the cuts those reads rest on, and nothing
-//! else. Every cut it hears becomes one `cut` event; the page re-fetches what the event names,
+//! request**, with the person [`EdgeConfig::principal_fn`](crate::EdgeConfig::principal_fn)
+//! names minted into it exactly as for a read — the same capability its reads resolve under
+//! (one shared function builds both), so the listener sits in the same cache partition as the
+//! page's own reads and hears the cuts those reads rest on, and nothing else. Every cut it hears becomes one `cut` event; the page re-fetches what the event names,
 //! and those re-fetches are cheap because an unchanged fragment revalidates to a bodyless
 //! `304` against its `ETag`.
 //!
@@ -21,6 +22,11 @@
 //!   and an event names only entries it cached (core's rule, see `ikigai_core::listen`). So an
 //!   anonymous stream hears exactly what anonymous reads rest on: a thread only a signed-in
 //!   session has read is never heard by it, and neither are that session's entries.
+//! - When the door names who is asking ([`EdgeConfig::principal_fn`](crate::EdgeConfig::principal_fn)),
+//!   the stream is that person's: it hears the cuts their reads rest on, and never another
+//!   person's, even when `CapFn` grants both the same scopes (ledger #5416; through 0.8.2 such
+//!   a stream heard nothing). A request whose `principal_fn` answers `None` streams as
+//!   nobody, like its reads; under the OAuth role a token's stream names no one.
 //! - A route that pins its own capability (`Route::cap`) resolves its reads in THAT
 //!   capability's partition, which the stream (under `CapFn`) does not share, so reads through
 //!   such a route are not heard.
@@ -446,14 +452,12 @@ pub(crate) fn open(
         Ok(subs) => subs,
         Err(why) => return refuse(Resp::text(400, "Bad Request", &why)),
     };
-    // The capability this request's reads resolve under — never widened here (see the module
+    // The capability this request's reads resolve under, from the one function they use
+    // (with the door's principal minted in, ledger #5416) — never widened here (see the module
     // docs: adding `CAP_LISTEN` would move the listener into another cache partition).
-    // Under the OAuth role, an accepted token's capability; the host's only when there is
-    // none.
-    let token = crate::token_capability();
-    let has_token = token.is_some();
-    let cap = token.unwrap_or_else(|| (shared.cap_fn)(req));
-    crate::note_challenge(shared, req, None, has_token, &cap);
+    // Under the OAuth role, an accepted token's capability, naming no principal; the host's
+    // only when there is none.
+    let cap = crate::request_capability_under(shared, req, None, crate::token_capability());
     let listener = match shared.kernel.listen(subs.listen_spec(push.queue), &cap) {
         Ok(listener) => listener,
         Err(e) => {

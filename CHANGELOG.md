@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**`ikigai-web` event streams under a door's principal** (ledger #5416): a page served through a
+door that sets `EdgeConfig::principal_fn` now hears cuts on `/_ikigai/push`; before, the stream
+opened and stayed quiet. Additive, a patch. See `crates/ikigai-web/CHANGELOG.md`.
+
 **Workspace and UI watchers** (ledger #5370): temporary staging names from file writes
 no longer appear as kernel threads. Rename destinations and external edits and deletes still
 invalidate their cached reads. Requires `ikigai-fs` 0.7.1 for its staging-name predicate.
