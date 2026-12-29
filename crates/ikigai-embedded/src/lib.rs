@@ -10783,10 +10783,10 @@ mod tests {
         );
         assert!(kernel.is_cached(&source("notes.txt"), &cap));
         std::fs::remove_file(root.join("notes.txt")).unwrap();
-        #[allow(clippy::disallowed_methods)]
+        #[allow(clippy::disallowed_methods)] // a test's bound on a real wait
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while kernel.is_cached(&source("notes.txt"), &cap) {
-            #[allow(clippy::disallowed_methods)]
+            #[allow(clippy::disallowed_methods)] // a test's bound on a real wait
             {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -10800,7 +10800,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
+    #[allow(clippy::disallowed_methods)] // internal: a test's kernel routes no user arguments; the wait is bounded by a real clock
     fn workspace_sink_does_not_expose_staging_threads() {
         use std::time::{Duration, Instant};
         let root = std::env::temp_dir().join(format!("ikigai-stage-{}", std::process::id()));
@@ -10849,7 +10849,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn staging_rename_cuts_the_real_destination() {
         use notify::event::{Event, EventKind, ModifyKind, RenameMode};
         let root = std::env::temp_dir().join(format!("ikigai-rename-{}", std::process::id()));
@@ -10875,7 +10875,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn rename_cuts_the_old_name_too() {
         use notify::event::{Event, EventKind, ModifyKind, RenameMode};
         let root = std::env::temp_dir().join(format!("ikigai-rename-old-{}", std::process::id()));

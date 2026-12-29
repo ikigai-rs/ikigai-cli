@@ -268,7 +268,7 @@ mod watcher_tests {
     use std::sync::Arc;
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
     fn rename_skips_staging_name_but_cuts_both_ui_threads_for_destination() {
         let root = std::env::temp_dir();
         let kernel = Kernel::new(Arc::new(ikigai_fs::cacheable_space(&root)));
