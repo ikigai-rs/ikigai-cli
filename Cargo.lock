@@ -3529,9 +3529,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-fs"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3f72aee4ecc4356e9a1bb48742634acbda33ead8cbd00d40d2f5ad75d5a9a5"
+checksum = "46ddd50adfb1393538a9d50a0571097e164786b6be4c841d0a82e24e5dc70799"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

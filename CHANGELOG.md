@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**Workspace and UI watchers** (ledger #5370): temporary staging names from file writes
+no longer appear as kernel threads. Rename destinations and external edits and deletes still
+invalidate their cached reads. Requires `ikigai-fs` 0.7.1 for its staging-name predicate.
+
 **`curve25519-dalek` 5.0.0 → 5.1.1 in the lock** (ledger #5309, RUSTSEC-2026-0620). The
 advisory covers the AVX-512 backend on x86_64 builds that turn it on; for signatures, its worst
 stated result is that a valid signature is refused. The 5.x line is reached through
