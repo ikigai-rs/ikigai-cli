@@ -230,26 +230,69 @@ pub(super) fn watch(
         let (Ok(event), Some(kernel)) = (event, kernel.upgrade()) else {
             return;
         };
-        if event.need_rescan() {
-            for thread in crate::cached_threads(&kernel, ikigai_ui::DIR)
-                .into_iter()
-                .chain(crate::cached_threads(&kernel, DISK))
-            {
-                kernel.cut(thread);
-            }
-        } else if !event.kind.is_access() {
-            for path in &event.paths {
-                if let Some(thread) = crate::file_thread(&prefix, path) {
-                    let resource = thread.replacen("urn:file:", ikigai_ui::DIR, 1);
-                    kernel.cut(disk_thread(&resource));
-                    kernel.cut(resource);
-                }
-            }
-        }
+        react_to_event(&kernel, &prefix, &event);
     })
     .map_err(|e| e.to_string())?;
     watcher
         .watch(&root, RecursiveMode::Recursive)
         .map_err(|e| format!("{}: {e}", root.display()))?;
     Ok(Some(watcher))
+}
+
+fn react_to_event(kernel: &Kernel, prefix: &std::path::Path, event: &notify::Event) {
+    if event.need_rescan() {
+        for thread in crate::cached_threads(kernel, ikigai_ui::DIR)
+            .into_iter()
+            .chain(crate::cached_threads(kernel, DISK))
+        {
+            kernel.cut(thread);
+        }
+    } else if !event.kind.is_access() {
+        for path in &event.paths {
+            if crate::is_staging_path(path) {
+                continue;
+            }
+            if let Some(thread) = crate::file_thread(prefix, path) {
+                let resource = thread.replacen("urn:file:", ikigai_ui::DIR, 1);
+                kernel.cut(disk_thread(&resource));
+                kernel.cut(resource);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+    use notify::event::{Event, EventKind, ModifyKind, RenameMode};
+    use std::sync::Arc;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
+    fn rename_skips_staging_name_but_cuts_both_ui_threads_for_destination() {
+        let root = std::env::temp_dir();
+        let kernel = Kernel::new(Arc::new(ikigai_fs::cacheable_space(&root)));
+        react_to_event(
+            &kernel,
+            &root,
+            &Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(root.join(".ikigai-fs-0123456789abcdef0123456789abcdef.tmp"))
+                .add_path(root.join("notes.txt")),
+        );
+        let request = ikigai_core::Request::new(
+            ikigai_core::Verb::Source,
+            ikigai_core::Iri::parse("urn:kernel:threads").unwrap(),
+        );
+        let (answer, _) = ikigai_resolve::Resolver::issue(&kernel, request).unwrap();
+        let threads = String::from_utf8(answer.bytes).unwrap();
+        assert!(!threads.contains(".ikigai-fs-"), "{threads}");
+        assert!(
+            threads.contains(&format!("{}notes.txt", ikigai_ui::DIR)),
+            "{threads}"
+        );
+        assert!(
+            threads.contains(&disk_thread(&format!("{}notes.txt", ikigai_ui::DIR))),
+            "{threads}"
+        );
+    }
 }

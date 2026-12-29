@@ -7455,10 +7455,20 @@ fn react_to_file_event(kernel: &Kernel, root: &Path, event: &notify::Event) {
         return; // a read doesn't change content
     }
     for path in &event.paths {
+        if is_staging_path(path) {
+            continue;
+        }
         if let Some(thread) = file_thread(root, path) {
             kernel.cut(thread);
         }
     }
+}
+
+// Non-UTF-8 names cannot match ikigai-fs's ASCII staging-name format.
+fn is_staging_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(ikigai_fs::is_staging_name)
 }
 
 /// Every `urn:file:` dependency a resident cache entry hangs from, read from the cache's
@@ -10754,6 +10764,16 @@ mod tests {
             "watcher should cut the thread within 30s of an out-of-band change"
         );
 
+        // Drain the edit's events before caching the answer used to observe deletion.
+        block_on(kernel.issue(source("barrier.txt"), &cap)).unwrap();
+        assert!(wait_for_out_of_band_cut(
+            &kernel,
+            &root,
+            "barrier.txt",
+            b"b",
+            &cap
+        ));
+
         // A fresh read now sees v2.
         assert_eq!(
             block_on(kernel.issue(source("notes.txt"), &cap))
@@ -10761,6 +10781,122 @@ mod tests {
                 .bytes,
             b"v2"
         );
+        assert!(kernel.is_cached(&source("notes.txt"), &cap));
+        std::fs::remove_file(root.join("notes.txt")).unwrap();
+        #[allow(clippy::disallowed_methods)] // a test's bound on a real wait
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while kernel.is_cached(&source("notes.txt"), &cap) {
+            #[allow(clippy::disallowed_methods)] // a test's bound on a real wait
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "delete was not observed"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(block_on(kernel.issue(source("notes.txt"), &cap)).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // internal: a test's kernel routes no user arguments; the wait is bounded by a real clock
+    fn workspace_sink_does_not_expose_staging_threads() {
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("ikigai-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let kernel = Arc::new(Kernel::new(Arc::new(ikigai_fs::cacheable_space(&root))));
+        let _watch = WorkspaceWatch::start(Arc::downgrade(&kernel), root.clone()).unwrap();
+        let cap = Capability::root();
+        block_on(
+            kernel.issue(
+                Request::new(Verb::Sink, Iri::parse("urn:file:notes.txt").unwrap())
+                    .with_arg("content", ArgRef::Inline(b"hello".to_vec())),
+                &cap,
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("barrier.txt"), b"barrier").unwrap();
+        let threads = || {
+            String::from_utf8(
+                block_on(kernel.issue(
+                    Request::new(Verb::Source, Iri::parse("urn:kernel:threads").unwrap()),
+                    &cap,
+                ))
+                .unwrap()
+                .bytes,
+            )
+            .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let observed = loop {
+            let result = threads();
+            if result.contains("urn:file:barrier.txt") {
+                break result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "barrier was not observed: {result}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            !observed.contains(".ikigai-fs-"),
+            "staging thread leaked: {observed}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
+    fn staging_rename_cuts_the_real_destination() {
+        use notify::event::{Event, EventKind, ModifyKind, RenameMode};
+        let root = std::env::temp_dir().join(format!("ikigai-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), b"old").unwrap();
+        let kernel = Kernel::new(Arc::new(ikigai_fs::cacheable_space(&root)));
+        let cap = Capability::root();
+        let source = Request::new(Verb::Source, Iri::parse("urn:file:notes.txt").unwrap());
+        block_on(kernel.issue(source.clone(), &cap)).unwrap();
+        assert!(kernel.is_cached(&source, &cap));
+        std::fs::write(root.join("notes.txt"), b"new").unwrap();
+        react_to_file_event(
+            &kernel,
+            &root,
+            &Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(root.join(".ikigai-fs-0123456789abcdef0123456789abcdef.tmp"))
+                .add_path(root.join("notes.txt")),
+        );
+        assert!(!kernel.is_cached(&source, &cap));
+        assert_eq!(block_on(kernel.issue(source, &cap)).unwrap().bytes, b"new");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
+    fn rename_cuts_the_old_name_too() {
+        use notify::event::{Event, EventKind, ModifyKind, RenameMode};
+        let root = std::env::temp_dir().join(format!("ikigai-rename-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        let kernel = Kernel::new(Arc::new(ikigai_fs::cacheable_space(&root)));
+        let cap = Capability::root();
+        let source = Request::new(Verb::Source, Iri::parse("urn:file:old.txt").unwrap());
+        block_on(kernel.issue(source.clone(), &cap)).unwrap();
+        assert!(kernel.is_cached(&source, &cap));
+        std::fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+        react_to_file_event(
+            &kernel,
+            &root,
+            &Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(root.join("old.txt"))
+                .add_path(root.join("new.txt")),
+        );
+        assert!(!kernel.is_cached(&source, &cap));
+        assert!(block_on(kernel.issue(source, &cap)).is_err());
         std::fs::remove_dir_all(&root).ok();
     }
 
