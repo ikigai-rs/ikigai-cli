@@ -1490,7 +1490,7 @@ pub fn connect_with(
     // wrapped every mounted *call* off-thread and left the dial here still panics on the
     // first resolve — measured in gonk 2026-09-16, and the reason `drive` is used here
     // rather than a bare `runtime.block_on`.
-    let (endpoint, connection) = drive(&runtime, async move {
+    let dialed = drive(&runtime, async move {
         let bind: SocketAddr = if addr.is_ipv6() {
             "[::]:0"
         } else {
@@ -1504,7 +1504,17 @@ pub fn connect_with(
         endpoint.set_default_client_config(config);
         let connection = dial(&endpoint, addr).await?;
         io::Result::Ok((endpoint, connection))
-    })??;
+    });
+    let (endpoint, connection) = match dialed.and_then(|answer| answer) {
+        Ok(dialed) => dialed,
+        Err(e) => {
+            // ⚠ A FAILED DIAL drops `runtime` here, before a `QuicResolver` exists to do it
+            // carefully, and a runtime's own drop blocks: on a caller's runtime thread that
+            // is a panic in place of the error (ledger #5506). This does not wait.
+            runtime.shutdown_background();
+            return Err(e);
+        }
+    };
     Ok(QuicResolver {
         runtime: Some(runtime),
         wire: Arc::new(Wire {
@@ -4785,6 +4795,24 @@ mod runtime_reentrancy {
         });
         assert_eq!(answer, "OK");
         server.join().unwrap();
+    }
+
+    /// A dial that FAILS inside a runtime is an error, not a panic (ledger #5506). A mount
+    /// marked `--pending` dials on first use, from the HTTP door's own async handler: with
+    /// the peer down, the panic dropped the browser's connection with no answer at all.
+    #[test]
+    fn a_failed_dial_inside_someone_elses_runtime_is_an_error() {
+        // Bound and never read, so nothing answers and no other process can take the port.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap();
+        let (client_id, server_id) = (generate(), generate());
+        let caller = Runtime::new().unwrap();
+        let failed = caller.block_on(async move {
+            tokio::spawn(async move { connect(addr, &client_id, &server_id.cert_pem).is_err() })
+                .await
+                .expect("a failed dial must not panic the caller's worker")
+        });
+        assert!(failed);
     }
 
     /// A panicking endpoint must cost ONE CALL, not the connection — and the caller must

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**A mounted QUIC peer that is down is an error, not a dropped connection** (ledger #5506). A
+`--pending` mount dials on first use. When that dial failed inside a door (`serve --http`), the
+request's task panicked and the client got an empty reply. The door now answers 503, and the next
+read dials again.
+
 **`ikigai-web` `?description` lists what the door accepts** (ledger #5424): a write is
 listed under `post` and `put`, and `patch` where the caller may also read. Inputs the door supplies (`received`, `client`,
 `principal`, `content-type`) are left out, and the responses include 409, 412 and the other
