@@ -716,10 +716,22 @@ ikigai serve quic://0.0.0.0:4434 --name layers
     - A key held in memory: no `<key>.before-hybrid` is written there. Keep the old STORED
       credential (the one with only the X25519 identity) when you store the new one, and put it
       back.
-    - The state, either way: move the contents of `<state>/.before-hybrid-<time>/` back into
-      `<state>/`, then delete the emptied `.before-hybrid-<time>` folder.
+    - The state, either way: STOP the door first. `<state>/` still holds the upgraded files,
+      sealed to the hybrid key, which 0.8.2 cannot open: moving the copy over them stops on
+      folders that are not empty, and merging the two leaves files 0.8.2 cannot read, so it
+      does not start. Move everything else out first, and only then move the copy back:
 
-    Entries written after the upgrade are not in those copies.
+      ```sh
+      S=<state>
+      mkdir "$S.after-hybrid"
+      find "$S" -mindepth 1 -maxdepth 1 ! -name '.before-hybrid-*' ! -name host.lock -exec mv {} "$S.after-hybrid/" \;
+      B=$(ls -d "$S"/.before-hybrid-* | tail -1)
+      find "$B" -mindepth 1 -maxdepth 1 -exec mv {} "$S/" \;
+      rmdir "$B"
+      ```
+
+    Entries written after the upgrade stay in `<state>.after-hybrid`, sealed to the hybrid key:
+    the old release does not have them.
 - **Startup banner** names each hosted layer and its model, where the state is and which of the
   three channels chose it, the recipient (`age1…`, the public half) the state is sealed to and which
   channel named the key, and the surface gains `+ layers`. `--layers-state`, `--layers-key` or

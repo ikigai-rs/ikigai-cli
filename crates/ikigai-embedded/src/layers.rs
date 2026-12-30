@@ -59,8 +59,23 @@
 //!   public recipient the STORED key must begin with.
 //! - **Going back** (0.8.2 cannot read a hybrid key, so the key and the program change
 //!   together): restore `<key>.before-hybrid`, or for a key in memory, where none is written,
-//!   the old stored credential; move `<state>/.before-hybrid-<time>/`'s contents back and
-//!   delete the emptied folder.
+//!   the old stored credential. Then stop the door and move everything else in `<state>/`
+//!   out FIRST: it is sealed to the hybrid key, so moving the copy over it stops on folders
+//!   that are not empty, and a merge leaves files that keep 0.8.2 from starting. Only then
+//!   move the copy back:
+//!
+//!   ```sh
+//!   S=<state>
+//!   mkdir "$S.after-hybrid"
+//!   find "$S" -mindepth 1 -maxdepth 1 ! -name '.before-hybrid-*' ! -name host.lock \
+//!       -exec mv {} "$S.after-hybrid/" \;
+//!   B=$(ls -d "$S"/.before-hybrid-* | tail -1)
+//!   find "$B" -mindepth 1 -maxdepth 1 -exec mv {} "$S/" \;
+//!   rmdir "$B"
+//!   ```
+//!
+//!   Entries written after the upgrade stay in `<state>.after-hybrid`; the old release does
+//!   not have them.
 //!
 //! The default is per INSTANCE because a layer host is one host per state directory, and the
 //! host enforces it: [`ikigai_layers::Host::open`] holds `<state>/host.lock` exclusively while

@@ -21,9 +21,22 @@ start, saying both ways:
 
 Going back to 0.8.2: the key and the program change together, since 0.8.2 cannot read a hybrid
 key. A key file on disk: restore `<key>.before-hybrid`. A key held in memory has no
-`.before-hybrid` copy: keep the old stored credential and put it back. Either way, move the
-contents of `<state>/.before-hybrid-<time>/` back into `<state>/` and delete the emptied
-`.before-hybrid-<time>` folder. Entries written after the upgrade are not in those copies.
+`.before-hybrid` copy: keep the old stored credential and put it back. Either way, stop the
+door, then move everything else in `<state>/` out first (it is sealed to the hybrid key, which
+0.8.2 cannot open; moving the copy over it stops on folders that are not empty, and merging
+leaves files that keep 0.8.2 from starting), and only then move the copy back:
+
+```sh
+S=<state>
+mkdir "$S.after-hybrid"
+find "$S" -mindepth 1 -maxdepth 1 ! -name '.before-hybrid-*' ! -name host.lock -exec mv {} "$S.after-hybrid/" \;
+B=$(ls -d "$S"/.before-hybrid-* | tail -1)
+find "$B" -mindepth 1 -maxdepth 1 -exec mv {} "$S/" \;
+rmdir "$B"
+```
+
+Entries written after the upgrade stay in `<state>.after-hybrid`, and the old release does not
+have them.
 Also from 0.14.1: `last=` reads and a byte bound on answers. From 0.14.2: feeds as RSS 2.0
 (`as=application/rss+xml` on `urn:layer:{layer}:graph`); a write's feed event can be read at once
 (ledger #5495); and a full hourly limit on the public join or the enrollment lobby is now a
