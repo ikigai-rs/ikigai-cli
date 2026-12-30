@@ -2100,3 +2100,48 @@ fn layers_reseal_refuses_a_key_on_tmpfs_outside_the_named_folders() {
     assert_eq!(snapshot(state), state_before, "the state");
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// ledger #5505: `--layers-reseal` over a key that already begins hybrid and is held in memory
+/// goes ahead (nothing in the key changes), and warns in one line that the STORED key must
+/// begin with this public recipient, naming it. No key material is printed.
+#[test]
+fn layers_reseal_over_a_hybrid_key_in_memory_names_the_recipient_the_stored_key_needs() {
+    let old = state_as_013_wrote_it("hybrid-in-memory", |home| {
+        home.join("runtime").join("ikigai").join("layers.key")
+    });
+    let (home, certs, key) = (&old.home, &old.certs, &old.key);
+    let runtime = home.join("runtime");
+    let classical = std::fs::read_to_string(key).unwrap();
+    let hybrid = age::pq::Identity::generate();
+    let secret = age::secrecy::ExposeSecret::expose_secret(&hybrid.to_string()).to_string();
+    write(key.clone(), &format!("{secret}\n{classical}\n"));
+    #[cfg(unix)]
+    std::fs::set_permissions(key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let written = std::fs::read(key).unwrap();
+    let recipient = hybrid.to_public().to_string();
+    let (s, k) = (old.state.to_str().unwrap(), key.to_str().unwrap());
+    let banner = start_or_refuse_env(
+        home,
+        certs,
+        &["--layers-state", s, "--layers-key", k, "--layers-reseal"],
+        &[("XDG_RUNTIME_DIR", runtime.as_path())],
+    )
+    .expect("a key that already begins hybrid is resealed to");
+    let warning: Vec<&str> = banner
+        .lines()
+        .filter(|l| l.contains("warning") && l.contains("STORED key"))
+        .collect();
+    assert_eq!(warning.len(), 1, "one warning line: {banner}");
+    assert!(warning[0].contains(&recipient), "{banner}");
+    assert!(warning[0].contains("$XDG_RUNTIME_DIR"), "{banner}");
+    assert!(
+        !banner.contains("AGE-SECRET-KEY"),
+        "no key material: {banner}"
+    );
+    assert_eq!(
+        std::fs::read(key).unwrap(),
+        written,
+        "the key is not rewritten"
+    );
+    let _ = std::fs::remove_dir_all(home);
+}
