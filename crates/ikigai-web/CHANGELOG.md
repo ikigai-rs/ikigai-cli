@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **`?description` lists what the door accepts** (ledger #5424). A Sink was listed as `post`
+  only. It is now listed under every method the door takes for it: `post` and `put` with the
+  action's inputs as the body, and, for a caller who may read there too, `patch` with an
+  `application/merge-patch+json` body. The
+  methods come from the same table as `Allow`. An input the door supplies itself on that verb is
+  no longer listed: `principal` on every verb, `received` and `client` on a write, and
+  `content-type` on a Sink. Before, a Sink's body schema and a read's parameters asked for them.
+  The responses were always 200, 400 and 404. Now each operation lists the statuses the door can
+  give for its method: 304 on a read; 204, 409, 412 and 413 on a write; 303 after a redirecting
+  route's `POST`; 415 and 422 on a PATCH; 403, 406 and 410 on any method; and 429 when per-source
+  limits are on. The statuses named by the action's declared `failures` classes (core's
+  `FailureClass`) are added too. A status an endpoint sets through an `HTTP_ENTITY` envelope
+  (such as 201) is not listed, because core has no way for a contract to declare one.
+  Generated clients now see `put` and `patch` operations, and they no longer see the provenance
+  fields.
 - **An event stream hears the person the door names** (ledger #5416). With
   `EdgeConfig::principal_fn` set, `/_ikigai/push` opened its listener under the bare `CapFn`
   capability while reads resolved under that capability with the principal minted in, so the
