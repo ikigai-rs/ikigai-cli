@@ -675,7 +675,7 @@ ikigai serve quic://0.0.0.0:4434 --name layers
 - **Encryption at rest** (ikigai-cli 0.1.67+, ikigai-layers 0.3.0): every file the
   host writes is age ciphertext sealed to the host's key, so the files, a backup of them or an
   image of the disk say nothing without it. The key is an age identity FILE
-  (`age-keygen -o layers.key`), named by `--layers-key <file>` on `serve`, else
+  (`age-keygen -pq -o layers.key`), named by `--layers-key <file>` on `serve`, else
   `layers.key = "<file>"` in `config.toml` (instance-scoped as `<name>.layers.key`; relative to
   the config home, a leading `~` to `$HOME`). It is **required**: a door that hosts layers and
   names no key refuses to start, a file that is missing or holds no identity is refused naming
@@ -690,6 +690,49 @@ ikigai serve quic://0.0.0.0:4434 --name layers
   key: put the new identity first in the key file and keep the old one after it, start once with
   `--layers-reseal`, then drop the old line. A directory under the state directory that no layer
   definition names is not the host's state, and is neither read nor sealed.
+- **A hybrid key, from ikigai-layers 0.14** (ledger #5505): the key file's FIRST identity must be a
+  post-quantum hybrid one (`AGE-SECRET-KEY-PQ-1…`, from `age-keygen -pq`); older X25519 identities
+  may follow it, so files sealed to them still open. A door over a key file that begins with an
+  X25519 identity (what every earlier release used) **will not start** until a one-time step is
+  done, and its refusal says both ways:
+  - **A key file on disk is upgraded in place**: start the door ONCE with `--layers-reseal`. It
+    copies the key file to `<key>.before-hybrid`, writes a new hybrid identity on its first line
+    with the old lines after it, copies the state directory to `<state>/.before-hybrid-<time>/`,
+    and seals every file to the new identity. Later starts leave the flag off.
+  - **A key handed over in memory must be changed where it is stored first.** When the key file
+    resolves under `/run`, `/var/run`, `/dev/shm`, `$XDG_RUNTIME_DIR` or `$CREDENTIALS_DIRECTORY`
+    (on Linux, also any file on `tmpfs` or `ramfs`), `--layers-reseal` is refused and changes
+    nothing: an upgrade there would put the new identity in memory, seal every file to it, and
+    lose it when the door stops. With age 1.3.0 or newer (`-pq` arrived there), run
+    `age-keygen -pq -o new.key`, put its line FIRST in the STORED key (the encrypted credential,
+    or wherever the key is copied from at each start) with the old identity after it, store
+    that, delete `new.key`, and start once with `--layers-reseal`. A reseal with a key that
+    already begins hybrid, in memory, warns once with the public recipient the STORED key must
+    begin with.
+  - **Going back** to an earlier release (0.8.2 or before, which cannot read a hybrid identity or
+    a file sealed to one) means putting back both the key and the state. The key and the program
+    change together: never run 0.8.2 over the hybrid key. (This release over the old key is
+    the one-time upgrade above: a plain start is refused, `--layers-reseal` upgrades it.)
+    - A key file on disk: restore it from `<key>.before-hybrid`.
+    - A key held in memory: no `<key>.before-hybrid` is written there. Keep the old STORED
+      credential (the one with only the X25519 identity) when you store the new one, and put it
+      back.
+    - The state, either way: STOP the door first. `<state>/` still holds the upgraded files,
+      sealed to the hybrid key, which 0.8.2 cannot open: moving the copy over them stops on
+      folders that are not empty, and merging the two leaves files 0.8.2 cannot read, so it
+      does not start. Move everything else out first, and only then move the copy back:
+
+      ```sh
+      S=<state>
+      mkdir "$S.after-hybrid"
+      find "$S" -mindepth 1 -maxdepth 1 ! -name '.before-hybrid-*' ! -name host.lock -exec mv {} "$S.after-hybrid/" \;
+      B=$(ls -d "$S"/.before-hybrid-* | tail -1)
+      find "$B" -mindepth 1 -maxdepth 1 -exec mv {} "$S/" \;
+      rmdir "$B"
+      ```
+
+    Entries written after the upgrade stay in `<state>.after-hybrid`, sealed to the hybrid key:
+    the old release does not have them.
 - **Startup banner** names each hosted layer and its model, where the state is and which of the
   three channels chose it, the recipient (`age1…`, the public half) the state is sealed to and which
   channel named the key, and the surface gains `+ layers`. `--layers-state`, `--layers-key` or

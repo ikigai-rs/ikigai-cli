@@ -167,7 +167,7 @@ fn configure_door(home: &Path, certs: &Path) {
         &format!("edge = \"{fingerprint}\"\n"),
     );
     let key = home.join("state.key");
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     write(
         key.clone(),
         age::secrecy::ExposeSecret::expose_secret(&identity.to_string()),

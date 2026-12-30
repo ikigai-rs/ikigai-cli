@@ -478,11 +478,11 @@ fn a_token_bound_to_a_removed_client_is_refused_under_a_default() {
     std::fs::write(&clients, serde_json::to_string_pretty(&enrolled).unwrap()).unwrap();
 
     // The layer host seals its state to an age identity (ikigai-layers 0.3.0, ledger #2011): a
-    // throwaway one, as `age-keygen -o` would write it.
+    // throwaway one, as `age-keygen -pq -o` would write it.
     let key = home.join("state.key");
     write(
         key.clone(),
-        age::secrecy::ExposeSecret::expose_secret(&age::x25519::Identity::generate().to_string()),
+        age::secrecy::ExposeSecret::expose_secret(&age::pq::Identity::generate().to_string()),
     );
     #[cfg(unix)]
     std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();

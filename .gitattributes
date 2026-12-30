@@ -6,3 +6,6 @@
 crates/ikigai-mcp/tests/vectors/*.json text eol=lf
 # Wire v10 stream vectors (ledger #2242), pinned verbatim by the faces: LF on every checkout.
 crates/ikigai-wire/tests/vectors/*.json text eol=lf
+# Layer state as ikigai-layers 0.13.0 wrote it (ledger #5505): age ciphertext, byte for byte, so
+# no checkout may rewrite a line ending in it.
+crates/ikigai-cli/tests/fixtures/layers-v0.13.0/state/** -text

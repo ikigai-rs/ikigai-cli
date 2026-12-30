@@ -112,9 +112,10 @@ usage:
                                <name>.layers.state; relative to the config home) in config.toml,
                                else ~/.ikigai/layers/<name>. No environment variable names it.
                                The state is SEALED AT REST (age): --layers-key <file> names the
-                               host's age identity (`age-keygen -o <file>`), else `layers.key`
-                               (<name>.layers.key) in config.toml. Required: without one the
-                               door refuses to start, and a wrong key is refused at open
+                               host's age identity (`age-keygen -pq -o <file>`), else
+                               `layers.key` (<name>.layers.key) in config.toml. Required:
+                               without one the door refuses to start, and a wrong key is
+                               refused at open
   ikigai space-reseal          seal every tuple under <file root>/spaces that is in the clear (or
                                sealed to an older key) with the SPACE KEY, in place; stop the
                                daemon first. The space key (an age identity, `age-keygen -o`) is
@@ -127,7 +128,16 @@ usage:
                                --layers-key identity, then serve. Also rotates the key (new
                                identity first in the file, the old after it; drop the old line
                                after). Safe to rerun: it resumes a stopped run and changes
-                               nothing over sealed state; later starts leave it off
+                               nothing over sealed state; later starts leave it off.
+                               Since ikigai-layers 0.14 the key must begin with a hybrid
+                               identity (`age-keygen -pq`); a door over an X25519 key will
+                               not start until this is done once. A key file on disk is
+                               upgraded in place (copies kept: <key>.before-hybrid and
+                               <state>/.before-hybrid-<time>/). A key handed over in memory
+                               (/run, /var/run, /dev/shm, $XDG_RUNTIME_DIR,
+                               $CREDENTIALS_DIRECTORY) is refused: change it where it is
+                               stored first (`age-keygen -pq`, its line first, the old after
+                               it), then start once with this flag
                                A layer door serves ONLY its layers: none of the general served
                                surface (host, files, intake, links, passkey), and it refuses to
                                start with a mount or a ceiling that opens another face
@@ -560,8 +570,9 @@ enum Mode {
         /// `--layers-key <path>` (absolute): the age identity file the layer host seals its
         /// state with (ikigai-layers 0.3.0, ledger #2011).
         layers_key: Option<std::path::PathBuf>,
-        /// `--layers-reseal`: seal a plaintext state directory in place (and rotate the key)
-        /// on this start, then serve (`ikigai_layers::Migration::Reseal`).
+        /// `--layers-reseal`: seal a plaintext state directory in place, rotate the key, and
+        /// upgrade a key file on disk to a hybrid identity on this start, then serve
+        /// (`ikigai_layers::Migration::Reseal`); refused for a key handed over in memory.
         layers_reseal: bool,
         /// `--layers-https <addr>`: also serve the layers' participant verbs over HTTPS there
         /// (ledger #1371). See `front.rs`.
@@ -1777,7 +1788,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
             }
             if arg == "--layers-key" {
                 let file = argv.next().ok_or_else(|| {
-                    "--layers-key needs a file (an age identity, as `age-keygen -o` writes one)"
+                    "--layers-key needs a file (an age identity, as `age-keygen -pq -o <file>` writes one)"
                         .to_string()
                 })?;
                 if layers_key.is_some() {
@@ -5251,6 +5262,17 @@ fn serve_quic(
                 eprintln!(
                     "ikigai: layers: --layers-reseal: every state file is sealed to that \
                      recipient now; later starts leave the flag off (rerunning it is safe)"
+                );
+            }
+            if let Some(why) = &hosted.reseal_over_memory {
+                // The public recipient only: never key material.
+                eprintln!(
+                    "ikigai: layers: --layers-reseal: warning: the key file {} is {why}, so it \
+                     is treated as a key handed over in memory: the STORED key (wherever it is copied from at \
+                     each start) must begin with the identity of public recipient {}, or what \
+                     was sealed now cannot be read after the door stops",
+                    hosted.key.display(),
+                    hosted.recipient
                 );
             }
             let lobbies = hosted.host.lobbies();
