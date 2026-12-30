@@ -5,9 +5,12 @@
 //! ikigai-layers 0.14.2 offers RSS on the feed's `graph` resource, not on `entries`
 //! (`FEED_GRAPH_FACES` in its `endpoints.rs`: Turtle, JSON-LD, RSS), so that is what is read.
 //!
-//! The `-c` client prints the answer's bytes, not its media type, so the face is checked by what
-//! only the RSS face answers: an XML document whose root is `<rss version='2.0'>`, with a
-//! `<channel>` and an `<item>`; the Turtle and JSON-LD faces have neither.
+//! The `-c` client prints the answer's bytes, not its media type, so through it the face is
+//! checked by what only the RSS face answers: an XML document whose root is `<rss
+//! version='2.0'>`, with a `<channel>` and an `<item>`; the Turtle and JSON-LD faces have
+//! neither. The media type itself is pinned by asking once more as the same reader over the
+//! QUIC client library (`ikigai_quic::connect`, as `layers_https.rs` does), where the answer's
+//! `repr_type.media_type` must be `application/rss+xml`.
 //!
 //! ★ HERMETIC BY THE CHILD'S ENVIRONMENT, as `layers_serve.rs` is. Every door binds port 0 and
 //! the test reads the bound port off its banner. The key is a throwaway hybrid identity.
@@ -19,6 +22,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+
+use ikigai_core::{ArgRef, Iri, Request, Verb};
+use ikigai_resolve::Resolver as _;
 
 /// How long a door gets to print its banner. A watchdog, not a performance assertion.
 const PATIENCE: Duration = Duration::from_secs(90);
@@ -353,4 +359,28 @@ fn a_reader_sources_a_public_feed_as_rss_over_quic() {
         rss.contains(&format!("<title>{title}</title>")),
         "the entry's title: {rss}"
     );
+
+    // The same read as bob over the QUIC client library, which keeps the answer's media type.
+    let read = |file: &str| std::fs::read_to_string(certs.join(file)).unwrap();
+    let identity = ikigai_quic::Identity {
+        cert_pem: read("clients/bob.crt"),
+        key_pem: read("clients/bob.key"),
+    };
+    let addr: std::net::SocketAddr = target
+        .trim_start_matches("quic://")
+        .parse()
+        .unwrap_or_else(|e| panic!("a socket address in {target}: {e}"));
+    let quic = ikigai_quic::connect(addr, &identity, &read("server.crt")).expect("bob over QUIC");
+    let request = Request::new(Verb::Source, Iri::parse("urn:layer:news:graph").unwrap())
+        .with_arg("as", ArgRef::Inline(b"application/rss+xml".to_vec()));
+    let (answer, _) = quic
+        .issue(request)
+        .expect("bob reads the feed as RSS over QUIC");
+    assert_eq!(
+        answer.repr_type.media_type, "application/rss+xml",
+        "the RSS face's media type"
+    );
+    let body = String::from_utf8(answer.bytes.to_vec()).expect("RSS is UTF-8");
+    assert_eq!(body.matches("<item>").count(), 1, "one item: {body}");
+    assert!(body.contains(&format!("<title>{title}</title>")), "{body}");
 }
