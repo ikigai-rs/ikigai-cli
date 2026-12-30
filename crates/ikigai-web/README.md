@@ -176,7 +176,8 @@ Every refusal is a sentence. A client that names `text/html` in `Accept` and pre
 `text/plain` (a browser navigating) gets that sentence as a minimal, accessible HTML page
 (`lang`, a title, a `main` landmark, a heading naming the status, the message escaped, no
 style or script); every other client gets `text/plain` as before. Both carry `Vary: Accept`.
-A door that chose `ErrorBody::Json` keeps JSON.
+A door that chose `ErrorBody::Json` keeps JSON, and one that chose `ErrorBody::ByAccept`
+answers JSON to a program that prefers it (see the error bodies table below).
 
 A door can write that page itself (ledger #2025): `EdgeConfig::error_page` takes an
 `ErrorPageFn`, `Fn(&HttpRequest, &ErrorView) -> Option<String>`, shown the status, the
@@ -318,7 +319,26 @@ These features belong to the listener.
   unresolved path, `depth` and `target` for a nesting refusal). `ikigai_web::error_json`
   renders it, so a host can produce the same body elsewhere. Refusals the edge makes on
   its own (`405`, `406`, `413`, a strict route variable's `400`) stay `text/plain`. A
-  `text/plain` body is a page for a browser (see "Errors as pages, and HEAD" above).
+  `text/plain` body is a page for a browser (see "Errors as pages, and HEAD" above). A door
+  serving pages and an API from the same addresses sets `ErrorBody::ByAccept` (ledger #5417)
+  and each request chooses, as the table below says.
+
+  | Caller | `Text` (default) | `Json` | `ByAccept` |
+  |---|---|---|---|
+  | Browser (`Accept` names `text/html` over `text/plain`) | HTML page | JSON | HTML page |
+  | htmx (`HX-Request: true`) | sentence, or the minimal page if `Accept` names `text/html` over `text/plain` | JSON | sentence |
+  | Program preferring `application/json` (named, at a higher `q` than `text/html` and `text/plain`) | sentence | JSON | JSON |
+  | No `Accept`, `*/*`, or anything else | sentence | JSON | sentence |
+
+  The sentence is `text/plain; charset=utf-8`. Under `Json`, the edge's own refusals listed above
+  are the sentence or the page. Under `ByAccept`, every refusal the door makes goes through the
+  table: admission, `404`, `405`, `406`, `409`, `412`, `413`, `421`, `429` and `503`. A kernel
+  error's JSON is `error_json`'s object and the rate limit's is `Json`'s
+  `{"kind":"rate-limited",…}`, byte for byte. A refusal the door makes on its own carries
+  `{"kind","class","message"}`, where `kind` is the reason phrase in kebab case
+  (`method-not-allowed`). Every such answer carries `Vary: Accept, HX-Request`. The connection
+  cap's `503` is written before the request is read, so it is the `busy` response the host
+  passes.
 - **A write's answer:** a `PUT`/`POST` or `DELETE` whose endpoint answers with a
   representation is `200` with it — a take returns what it took — and an empty answer
   is `204`.

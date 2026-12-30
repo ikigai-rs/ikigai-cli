@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**`ikigai-web` refusals by `Accept`** (ledger #5417): with the new `ErrorBody::ByAccept` setting, a
+door answers a refusal as JSON to a program that prefers JSON, as a page to a browser, and as a
+sentence to htmx and anyone else, with `Vary: Accept`. It is off by default. Additive, a patch.
+See `crates/ikigai-web/CHANGELOG.md`.
+
 **`ikigai-web` `?description` lists what the door accepts** (ledger #5424): a write is
 listed under `post` and `put`, and `patch` where the caller may also read. Inputs the door supplies (`received`, `client`,
 `principal`, `content-type`) are left out, and the responses include 409, 412 and the other

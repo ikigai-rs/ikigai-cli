@@ -18,7 +18,10 @@ how to report a barrier. It is not a conformance claim. Adapted from the
   for a client that names `text/html` over `text/plain` (a browser); every other client gets the
   same sentence as text. A door that sets `EdgeConfig::error_page` writes that page itself for a
   browser's request; that page, its markup and its accessibility, is the door's (gonk's, say), and
-  this repository guarantees only the status and headers it is served with.
+  this repository guarantees only the status and headers it is served with. Under
+  `ErrorBody::ByAccept` (ledger #5417) a browser still gets the page; htmx (`HX-Request: true`)
+  gets the sentence as text so it is never shown a whole page or raw JSON; a client that prefers
+  `application/json` gets JSON.
 - **Redirect pages** from the HTTP door (`crates/ikigai-web/src/redirect_answer.rs`): the body of
   a read that an endpoint answers with core's typed redirect, for a client that does not follow it
   and names `text/html` over `text/plain`; every other client gets the same target as a sentence.
