@@ -2080,7 +2080,12 @@ async fn respond(shared: &Shared, req: &HttpRequest, iri: Iri, routing: Option<&
             .as_ref()
             .map(|d| offered_actions(kernel, &iri, d, &cap))
             .unwrap_or_default();
-        return describe_response(described.as_ref(), &offered, &req.path);
+        let door = DoorFacts {
+            methods: methods_of(declared),
+            redirects: matched.is_some_and(|m| m.redirect.is_some()),
+            rate_limited: config.source_limits.is_some(),
+        };
+        return describe_response(described.as_ref(), &offered, &req.path, &door);
     }
 
     if req.method == "OPTIONS" {
@@ -3239,7 +3244,15 @@ fn allow_header(verbs: &[Verb]) -> String {
     if verbs.is_empty() {
         return "GET, HEAD, OPTIONS".to_string();
     }
-    let mut methods: Vec<&str> = Vec::new();
+    let mut methods = methods_of(verbs);
+    methods.push("OPTIONS");
+    methods.join(", ")
+}
+
+/// The HTTP methods the door answers for `verbs` (OPTIONS aside): the inverse of
+/// [`verb_for_method`], and the one table both `Allow` and `?description` read.
+fn methods_of(verbs: &[Verb]) -> Vec<&'static str> {
+    let mut methods: Vec<&'static str> = Vec::new();
     if verbs.contains(&Verb::Source) {
         methods.push("GET");
         methods.push("HEAD");
@@ -3252,8 +3265,7 @@ fn allow_header(verbs: &[Verb]) -> String {
     if verbs.contains(&Verb::Delete) {
         methods.push("DELETE");
     }
-    methods.push("OPTIONS");
-    methods.join(", ")
+    methods
 }
 
 /// The kernel verb an HTTP method maps to. `None` for OPTIONS (handled specially) and
@@ -4130,6 +4142,7 @@ fn describe_response(
     desc: Option<&ikigai_core::Description>,
     offered: &[ikigai_core::ActionSpec],
     path: &str,
+    door: &DoorFacts,
 ) -> Resp {
     let projectable = offered
         .iter()
@@ -4137,7 +4150,8 @@ fn describe_response(
     let Some(desc) = desc.filter(|_| projectable) else {
         return Resp::text(404, "Not Found", "no such resource to describe");
     };
-    let body = serde_json::to_vec_pretty(&openapi_of(desc, offered, path)).unwrap_or_default();
+    let body =
+        serde_json::to_vec_pretty(&openapi_of(desc, offered, path, door)).unwrap_or_default();
     Resp {
         content_type: "application/vnd.oai.openapi+json; charset=utf-8".to_string(),
         body,
@@ -4146,85 +4160,117 @@ fn describe_response(
     }
 }
 
+/// What the door itself does at the described address, beside the contract: what
+/// [`openapi_of`] needs to describe the calls the door accepts and the answers it gives.
+struct DoorFacts {
+    /// The HTTP methods the door answers there ([`methods_of`] the declared verbs).
+    methods: Vec<&'static str>,
+    /// Whether a matched route redirects a successful form `POST` (`303`).
+    redirects: bool,
+    /// Whether per-source rate limits are on (`429`).
+    rate_limited: bool,
+}
+
 /// Project a [`Description`](ikigai_core::Description) to a minimal OpenAPI 3.1 document at
-/// `path`: one operation per action in `actions` (Source→get, Sink→post, Delete→delete), with
-/// a write verb's inputs as the request-body schema and a read verb's as query parameters.
-/// `actions` is the caller's offered subset, never simply `desc.action_specs()`.
+/// `path`: one operation per method the door takes for an action in `actions` (Source→get,
+/// Sink→post, put and patch, Delete→delete, each kept only when `door.methods` has it), with
+/// a Sink's inputs as the request-body schema (a patch's body is a merge patch) and the other
+/// verbs' as query parameters, never an input the door supplies itself ([`projected`]).
+/// `actions` is the caller's offered subset, never simply `desc.action_specs()`. Each
+/// operation lists the answers [`responses_of`] says the door can give for it.
 fn openapi_of(
     desc: &ikigai_core::Description,
     actions: &[ikigai_core::ActionSpec],
     path: &str,
+    door: &DoorFacts,
 ) -> serde_json::Value {
     use ikigai_core::Verb;
     use serde_json::{json, Map, Value};
 
     let mut ops = Map::new();
     for action in actions {
-        let method = match action.verb {
-            Verb::Source => "get",
-            Verb::Sink => "post",
-            Verb::Delete => "delete",
+        let methods: &[&str] = match action.verb {
+            Verb::Source => &["get"],
+            Verb::Sink => &["post", "put", "patch"],
+            Verb::Delete => &["delete"],
             _ => continue, // Meta / Exists aren't projected as HTTP operations
         };
-        let mut op = Map::new();
-        // A summary is required by strict linters; fall back to a synthesized one.
-        let summary = if action.summary.is_empty() {
-            format!("{} {path}", method.to_uppercase())
-        } else {
-            action.summary.clone()
-        };
-        op.insert("summary".to_string(), json!(summary));
-        op.insert("operationId".to_string(), json!(operation_id(method, path)));
-        if action.verb == Verb::Sink {
-            let (props, required) = schema_properties(action);
-            let schema = json!({ "type": "object", "properties": props, "required": required });
-            // ★ An ENVELOPE action (ledger #358, #1547) declares its body: the fields ARE the
-            // request body's properties and the carrier is the body itself, so it is no
-            // property. A form submission is urlencoded as often as it is JSON, and the
-            // contract says the fields are the carrier's either way.
-            let content = match envelope_carrier(action) {
-                Some(_) => json!({
-                    "application/json": { "schema": schema },
-                    "application/x-www-form-urlencoded": { "schema": schema },
-                }),
-                None => json!({ "application/json": { "schema": schema } }),
+        for method in methods
+            .iter()
+            .copied()
+            .filter(|m| door.methods.iter().any(|d| d.eq_ignore_ascii_case(m)))
+        {
+            let mut op = Map::new();
+            // A summary is required by strict linters; fall back to a synthesized one.
+            let summary = if action.summary.is_empty() {
+                format!("{} {path}", method.to_uppercase())
+            } else {
+                action.summary.clone()
             };
-            op.insert("requestBody".to_string(), json!({ "content": content }));
-        } else {
-            let params: Vec<Value> = action
-                .inputs
-                .iter()
-                .filter(|a| projected(a))
-                .map(|a| {
-                    let mut param = json!({
-                        "name": a.name,
-                        "in": "query",
-                        "required": a.required,
-                        "description": a.summary,
-                        "schema": arg_schema(a),
-                    });
-                    // A LIST argument (ledger #1547) may be repeated, `?graph=A&graph=B`,
-                    // which the door joins: OpenAPI's form style, exploded.
-                    if a.list.is_some() {
-                        param["style"] = json!("form");
-                        param["explode"] = json!(true);
-                    }
-                    param
+            op.insert("summary".to_string(), json!(summary));
+            op.insert("operationId".to_string(), json!(operation_id(method, path)));
+            if method == "patch" {
+                // A PATCH body is a merge patch of the current representation (RFC 7396),
+                // the one type `patch_strategy` takes, never the action's inputs.
+                op.insert(
+                    "requestBody".to_string(),
+                    json!({ "required": true, "content": {
+                        MERGE_PATCH_JSON: { "schema": { "type": "object" } }
+                    } }),
+                );
+            } else if action.verb == Verb::Sink {
+                let (props, required) = schema_properties(action);
+                let schema = json!({ "type": "object", "properties": props, "required": required });
+                // ★ An ENVELOPE action (ledger #358, #1547) declares its body: the fields ARE
+                // the request body's properties and the carrier is the body itself, so it is
+                // no property. A form submission is urlencoded as often as it is JSON, and
+                // the contract says the fields are the carrier's either way.
+                let content = match envelope_carrier(action) {
+                    Some(_) => json!({
+                        "application/json": { "schema": schema },
+                        "application/x-www-form-urlencoded": { "schema": schema },
+                    }),
+                    None => json!({ "application/json": { "schema": schema } }),
+                };
+                op.insert("requestBody".to_string(), json!({ "content": content }));
+            } else {
+                let params: Vec<Value> = action
+                    .inputs
+                    .iter()
+                    .filter(|a| projected(a, action.verb))
+                    .map(|a| {
+                        let mut param = json!({
+                            "name": a.name,
+                            "in": "query",
+                            "required": a.required,
+                            "description": a.summary,
+                            "schema": arg_schema(a),
+                        });
+                        // A LIST argument (ledger #1547) may be repeated, `?graph=A&graph=B`,
+                        // which the door joins: OpenAPI's form style, exploded.
+                        if a.list.is_some() {
+                            param["style"] = json!("form");
+                            param["explode"] = json!(true);
+                        }
+                        param
+                    })
+                    .collect();
+                if !params.is_empty() {
+                    op.insert("parameters".to_string(), json!(params));
+                }
+            }
+            let responses: Map<String, Value> = responses_of(method, action, door)
+                .into_iter()
+                .map(|status| {
+                    (
+                        status.to_string(),
+                        json!({ "description": reason_phrase(status) }),
+                    )
                 })
                 .collect();
-            if !params.is_empty() {
-                op.insert("parameters".to_string(), json!(params));
-            }
+            op.insert("responses".to_string(), Value::Object(responses));
+            ops.insert(method.to_string(), Value::Object(op));
         }
-        op.insert(
-            "responses".to_string(),
-            json!({
-                "200": { "description": "OK" },
-                "400": { "description": "Bad Request" },
-                "404": { "description": "Not Found" }
-            }),
-        );
-        ops.insert(method.to_string(), Value::Object(op));
     }
 
     let title = if desc.title.is_empty() {
@@ -4278,9 +4324,77 @@ const ADAPTER_OWNED: &[&str] = &["as", "content"];
 /// (`InputSource::Binding`, ledger #1065). A description is asked of a concrete path, so a
 /// template variable is already in it: listing it as a required query parameter (as this did)
 /// described a call that sends the value twice, and a client generated from it would.
-fn projected(input: &ikigai_core::ArgSpec) -> bool {
-    !ADAPTER_OWNED.contains(&input.name.as_str())
+///
+/// Nor one the DOOR supplies on `verb` (ledger #5424), by the same rules the door adds or
+/// drops them: `principal` on every verb ([`forwarded_query`]); `received` and `client` on a
+/// mutating verb ([`is_provenance`], stamped from the connection in `respond`); and
+/// `content-type` on a Sink, from the request's header. A read forwards `received` and
+/// `client` from its query string, so there they stay.
+fn projected(input: &ikigai_core::ArgSpec, verb: Verb) -> bool {
+    let name = input.name.as_str();
+    let door_supplied = name == "principal"
+        || (verb.is_mutating() && is_provenance(name))
+        || (verb == Verb::Sink && name == "content-type");
+    !ADAPTER_OWNED.contains(&name)
+        && !door_supplied
         && input.source != ikigai_core::InputSource::Binding
+}
+
+/// The statuses the door can answer `method` with for `action`, ascending (ledger #5424).
+///
+/// The door's own: a success (`200`; `204` for a write with no body), `304` on a read's
+/// `If-None-Match`, `303` after a routed form `POST` that redirects, `400` for a bad request
+/// or argument, `403` when the capability does not reach, `404`, `406` when no declared face
+/// is acceptable, `409` when the resource's state refuses a write, `410` for a retired
+/// resource, `412` for a failed `If-Match`/`If-None-Match` on a write, `413` for a body over
+/// the limit, `415` and `422` for a PATCH of another type or a malformed one, and `429` when
+/// per-source limits are on. Then the ones the contract's declared failure classes name
+/// ([`ikigai_core::Failures`], core's way for a contract to say how it fails), mapped as
+/// [`error_status`] maps them. An endpoint may answer any status through an `HTTP_ENTITY`
+/// envelope; core has no way for a contract to declare one, so none is listed.
+fn responses_of(
+    method: &str,
+    action: &ikigai_core::ActionSpec,
+    door: &DoorFacts,
+) -> std::collections::BTreeSet<u16> {
+    use ikigai_core::FailureClass;
+    let mut statuses: std::collections::BTreeSet<u16> =
+        [200, 400, 403, 404, 406, 410].into_iter().collect();
+    match method {
+        "get" => {
+            statuses.insert(304);
+        }
+        _ => {
+            statuses.extend([409, 412]);
+            if method != "delete" {
+                statuses.insert(413);
+            }
+            if method != "patch" {
+                statuses.insert(204);
+            }
+        }
+    }
+    if method == "patch" {
+        statuses.extend([415, 422]);
+    }
+    if method == "post" && door.redirects {
+        statuses.insert(303);
+    }
+    if door.rate_limited {
+        statuses.insert(429);
+    }
+    for class in action.failures.classes().unwrap_or_default() {
+        statuses.extend(match class {
+            FailureClass::Transient => &[503, 504][..],
+            FailureClass::RetryAfter => &[429],
+            FailureClass::OverBudget => &[422],
+            FailureClass::Denied => &[403],
+            FailureClass::Refused => &[502],
+            FailureClass::Unknown => &[500],
+            _ => &[],
+        });
+    }
+    statuses
 }
 
 /// The carrier of an ENVELOPE action (`Arguments::Envelope`, ledger #358): the input whose
@@ -4300,7 +4414,7 @@ fn schema_properties(action: &ikigai_core::ActionSpec) -> (serde_json::Value, Ve
     for a in action
         .inputs
         .iter()
-        .filter(|a| projected(a) && Some(a.name.as_str()) != carrier)
+        .filter(|a| projected(a, Verb::Sink) && Some(a.name.as_str()) != carrier)
     {
         props.insert(a.name.clone(), arg_schema(a));
         if a.required {
@@ -5209,7 +5323,53 @@ mod tests {
                     .envelope("content"),
             ),
         );
+        // ledger #5424: one read-only, one PUT-and-DELETE, and one POST-only contract, each
+        // declaring the names the door supplies itself, to hold `?description` to what the
+        // door accepts.
+        let quiet = |_inv: &Invocation<'_>| {
+            Ok(Representation::new(ReprType::new("text/plain"), Vec::new()))
+        };
+        let door_read = FnEndpoint::new("door-read", quiet).with_description(
+            Description::new("door-read").action(
+                ActionSpec::new(Verb::Source)
+                    .summary("read")
+                    .input(ArgSpec::new("q").optional())
+                    .input(ArgSpec::new("received").optional())
+                    .input(ArgSpec::new("principal").optional()),
+            ),
+        );
+        let door_put = FnEndpoint::new("door-put", quiet).with_description(
+            Description::new("door-put")
+                .action(
+                    ActionSpec::new(Verb::Sink)
+                        .summary("replace")
+                        .input(ArgSpec::new("slot"))
+                        .input(ArgSpec::new("received"))
+                        .input(ArgSpec::new("client"))
+                        .input(ArgSpec::new("principal"))
+                        .input(ArgSpec::new("content-type"))
+                        .input(ArgSpec::new("content"))
+                        .fails(ikigai_core::FailureClass::RetryAfter),
+                )
+                .action(
+                    ActionSpec::new(Verb::Delete)
+                        .summary("remove")
+                        .input(ArgSpec::new("received").optional()),
+                ),
+        );
+        let door_post = FnEndpoint::new("door-post", quiet).with_description(
+            Description::new("door-post").action(
+                ActionSpec::new(Verb::Sink)
+                    .summary("submit")
+                    .input(ArgSpec::new("note"))
+                    .input(ArgSpec::new("received"))
+                    .input(ArgSpec::new("content")),
+            ),
+        );
         let space = EndpointSpace::new()
+            .bind(Exact::new("urn:test:door-read"), door_read)
+            .bind(Exact::new("urn:test:door-put"), door_put)
+            .bind(Exact::new("urn:test:door-post"), door_post)
             .bind(Exact::new("urn:test:graphs"), graphs)
             .bind(Exact::new("urn:test:form"), form)
             .bind(UriTemplate::parse("urn:test:seg:{key}").unwrap(), seg)
@@ -7485,6 +7645,126 @@ mod tests {
         format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n")
     }
 
+    /// ledger #5424: `?description` lists what the door ACCEPTS. For one read-only, one
+    /// PUT-and-DELETE and one POST-only contract, every method is listed exactly when the door
+    /// answers it with something other than 405; no operation asks for an argument the door
+    /// supplies itself on that method (`principal` always; `received` and `client` on a write;
+    /// `content-type` and `content` on a Sink); and the responses carry the statuses the door
+    /// can give for that method, plus the ones the contract's declared failures name.
+    #[tokio::test]
+    async fn a_description_lists_what_the_door_accepts() {
+        let addr = start().await;
+        for path in ["/test/door-read", "/test/door-put", "/test/door-post"] {
+            let v = openapi_body(
+                &roundtrip(
+                    addr,
+                    &raw_request("GET", &format!("{path}?description"), "x"),
+                )
+                .await,
+            );
+            let ops = v["paths"][path]
+                .as_object()
+                .unwrap_or_else(|| panic!("an operations object: {v}"));
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                let listed = ops.contains_key(&method.to_ascii_lowercase());
+                let out = roundtrip(
+                    addr,
+                    &format!(
+                        "{method} {path} HTTP/1.1\r\nHost: x\r\n\
+                         Content-Type: application/merge-patch+json\r\n\
+                         Content-Length: 2\r\n\r\n{{}}"
+                    ),
+                )
+                .await;
+                let accepted = !out.starts_with("HTTP/1.1 405");
+                assert_eq!(
+                    listed, accepted,
+                    "{method} {path}: listed {listed}: {out}\n{v}"
+                );
+            }
+            for (method, op) in ops {
+                let mut asked: Vec<String> = op["parameters"]
+                    .as_array()
+                    .map(|ps| {
+                        ps.iter()
+                            .map(|p| p["name"].as_str().unwrap_or("").to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(content) = op["requestBody"]["content"].as_object() {
+                    for media in content.values() {
+                        if let Some(props) = media["schema"]["properties"].as_object() {
+                            asked.extend(props.keys().cloned());
+                        }
+                        if let Some(required) = media["schema"]["required"].as_array() {
+                            asked.extend(
+                                required.iter().filter_map(|r| r.as_str().map(String::from)),
+                            );
+                        }
+                    }
+                }
+                let write = method != "get";
+                for name in ["received", "client", "principal", "content-type", "content"] {
+                    let supplied = name == "principal" || write;
+                    assert!(
+                        !(supplied && asked.iter().any(|a| a == name)),
+                        "{method} {path} asks for `{name}`, which the door supplies: {v}"
+                    );
+                }
+                let responses = op["responses"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{method} {path} has responses: {v}"));
+                // Still OpenAPI: every response key is a three-digit status with a description.
+                for (status, r) in responses {
+                    assert!(
+                        status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()),
+                        "{method} {path}: {status}"
+                    );
+                    assert!(
+                        r["description"].is_string(),
+                        "{method} {path} {status}: {v}"
+                    );
+                }
+                let want: &[&str] = match method.as_str() {
+                    "get" => &["200", "304", "400", "403", "404", "406", "410"],
+                    "delete" => &["200", "204", "403", "404", "409", "410", "412"],
+                    "patch" => &["200", "403", "409", "412", "415", "422"],
+                    _ => &["200", "204", "400", "403", "404", "409", "410", "412"],
+                };
+                for status in want {
+                    assert!(
+                        responses.contains_key(*status),
+                        "{method} {path} lists {status}: {v}"
+                    );
+                }
+            }
+            match path {
+                "/test/door-read" => {
+                    let names: Vec<&str> = ops["get"]["parameters"]
+                        .as_array()
+                        .map(|ps| ps.iter().filter_map(|p| p["name"].as_str()).collect())
+                        .unwrap_or_default();
+                    // A read forwards `received` from the query; only `principal` is the door's.
+                    assert_eq!(names, ["q", "received"], "{v}");
+                }
+                "/test/door-put" => {
+                    let schema =
+                        &ops["put"]["requestBody"]["content"]["application/json"]["schema"];
+                    assert_eq!(schema["required"], serde_json::json!(["slot"]), "{v}");
+                    // The contract declares `retry-after`: core's way to name a failure.
+                    assert!(ops["put"]["responses"]["429"].is_object(), "{v}");
+                    assert!(ops["delete"]["parameters"].is_null(), "{v}");
+                }
+                _ => {
+                    let schema =
+                        &ops["post"]["requestBody"]["content"]["application/json"]["schema"];
+                    assert_eq!(schema["required"], serde_json::json!(["note"]), "{v}");
+                    assert!(ops["post"]["responses"]["429"].is_null(), "undeclared: {v}");
+                }
+            }
+        }
+    }
+
     /// A response's OpenAPI body, parsed.
     fn openapi_body(resp: &str) -> serde_json::Value {
         let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -7669,7 +7949,12 @@ mod tests {
         let ops = v["paths"]["/test/split"]
             .as_object()
             .expect("an operations object");
-        assert_eq!(ops.keys().collect::<Vec<_>>(), ["post"], "got: {v}");
+        // A Sink is every method the door takes for it (ledger #5424).
+        assert_eq!(
+            ops.keys().collect::<Vec<_>>(),
+            ["post", "put", "patch"],
+            "got: {v}"
+        );
 
         let both = start_with_cap(
             EdgeConfig::default(),
@@ -7685,7 +7970,11 @@ mod tests {
         let ops = v["paths"]["/test/split"]
             .as_object()
             .expect("an operations object");
-        assert_eq!(ops.keys().collect::<Vec<_>>(), ["get", "post"], "got: {v}");
+        assert_eq!(
+            ops.keys().collect::<Vec<_>>(),
+            ["get", "post", "put", "patch"],
+            "got: {v}"
+        );
     }
 
     #[tokio::test]

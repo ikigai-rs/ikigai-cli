@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**`ikigai-web` `?description` lists what the door accepts** (ledger #5424): a write is
+listed under `post`, `put` and `patch`. Inputs the door supplies (`received`, `client`,
+`principal`, `content-type`) are left out, and the responses include 409, 412 and the other
+statuses the door can give. See `crates/ikigai-web/CHANGELOG.md`.
+
 **`ikigai-wire`** (ledger #5463) no longer pulls in `heapless` or `atomic-polyfill`
 through postcard. This patch leaves the wire format unchanged.
 
