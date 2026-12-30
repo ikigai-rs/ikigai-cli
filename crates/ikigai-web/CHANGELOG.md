@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **A refusal as JSON to a program and as words to a page** (ledger #5417). `EdgeConfig::error_body`
+  picked one form for the whole door. Under `Json`, a browser without an error page and htmx were
+  shown raw JSON. Under `Text`, a program asking for JSON got a sentence. The new
+  `ErrorBody::ByAccept` chooses per request. A client that names `application/json` and
+  wants nothing more gets JSON. A tie goes to JSON, except with a named `text/html`, so the usual
+  `application/json, text/plain, */*` of an HTTP library counts as asking. The JSON is a kernel error's `error_json` object
+  or the rate limit's `rate-limited` object, exactly as `Json` writes them. A refusal the door
+  makes itself (405, 406, 412, 413, an admission refusal) gets `{"kind","class","message"}`, with
+  `kind` the reason phrase in kebab case. A browser gets the page, and htmx (`HX-Request: true`)
+  gets the sentence whatever its `Accept`. Everyone else also gets the sentence. These answers
+  carry `Vary: Accept, HX-Request`. `ErrorBody` was already `#[non_exhaustive]`, so the setting is
+  a third variant rather than a new field: it is one choice among the forms, and a variant cannot
+  be combined with `Json` in a way that means nothing. `Text` stays the default, so no present
+  door changes. Additive, a patch.
 - **`?description` lists what the door accepts** (ledger #5424). A Sink was listed as `post`
   only. It is now listed under every method the door takes for it: `post` and `put` with the
   action's inputs as the body, and, for a caller who may read there too, `patch` with an

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**`ikigai-web` refusals by `Accept`** (ledger #5417): with the new `ErrorBody::ByAccept` setting, a
+door answers a refusal as JSON to a program that prefers JSON, as a page to a browser, and as a
+sentence to htmx and anyone else, with `Vary: Accept`. It is off by default. Additive, a patch.
+See `crates/ikigai-web/CHANGELOG.md`.
+
 **⚠ A door with layers will NOT start on this version until a one-time step is done**
 (ledger #5505). `ikigai serve quic://` now hosts layers through ikigai-layers 0.14.2 (from
 0.13.0), which seals layer state only to a post-quantum hybrid identity: the key file's FIRST
