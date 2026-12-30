@@ -711,7 +711,8 @@ ikigai serve quic://0.0.0.0:4434 --name layers
     begin with.
   - **Going back** to an earlier release (0.8.2 or before, which cannot read a hybrid identity or
     a file sealed to one) means putting back both the key and the state. The key and the program
-    change together: never run 0.8.2 over the hybrid key, nor this release over the old one.
+    change together: never run 0.8.2 over the hybrid key. (This release over the old key is
+    the one-time upgrade above: a plain start is refused, `--layers-reseal` upgrades it.)
     - A key file on disk: restore it from `<key>.before-hybrid`.
     - A key held in memory: no `<key>.before-hybrid` is written there. Keep the old STORED
       credential (the one with only the X25519 identity) when you store the new one, and put it

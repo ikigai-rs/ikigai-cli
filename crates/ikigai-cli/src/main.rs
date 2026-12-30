@@ -5267,8 +5267,8 @@ fn serve_quic(
             if let Some(why) = &hosted.reseal_over_memory {
                 // The public recipient only: never key material.
                 eprintln!(
-                    "ikigai: layers: --layers-reseal: warning: the key file {} is {why}, so a \
-                     key handed over in memory: the STORED key (wherever it is copied from at \
+                    "ikigai: layers: --layers-reseal: warning: the key file {} is {why}, so it \
+                     is treated as a key handed over in memory: the STORED key (wherever it is copied from at \
                      each start) must begin with the identity of public recipient {}, or what \
                      was sealed now cannot be read after the door stops",
                     hosted.key.display(),

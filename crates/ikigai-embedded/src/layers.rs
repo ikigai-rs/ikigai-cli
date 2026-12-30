@@ -473,7 +473,8 @@ pub fn upgrade_both_ways() -> String {
 fn refuse_in_memory_upgrade(key: &Path, why: &str) -> String {
     format!(
         "{RESEAL_FLAG} refused, and nothing was changed: the state identity {} begins with an \
-         X25519 identity and is {why}, so a key handed over in memory. Upgrading it in place \
+         X25519 identity and is {why}, so it is treated as a key handed over in memory. \
+         Upgrading it in place \
          would write the new hybrid identity into memory, seal every state file to it, and lose \
          it when the door stops: nothing written after that could ever be read again. Instead, \
          {MEMORY_KEY_STEPS}",
