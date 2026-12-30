@@ -37,6 +37,24 @@
 //! the new identity FIRST in the file, keep the old one after it, start once with
 //! `--layers-reseal`, then drop the old line.
 //!
+//! **The key must begin with a post-quantum hybrid identity** (ikigai-layers 0.14, ledger
+//! #5505): `AGE-SECRET-KEY-PQ-1…`, as `age-keygen -pq` writes one. Older X25519 identities may
+//! follow it, so files sealed to them still open. A plain start over a key file whose first
+//! identity is X25519 (what every earlier release used) is refused, saying both ways out:
+//!
+//! - **A key file on disk is upgraded in place**: start ONCE with `--layers-reseal`. The host
+//!   copies the key file to `<key>.before-hybrid`, writes a new hybrid identity on its first
+//!   line (the old lines after it), copies the state directory to
+//!   `<state>/.before-hybrid-<time>/` and seals every file to the new identity.
+//! - **A key handed over in memory must be changed where it is stored first.** A deployment
+//!   that decrypts the key into `/run`, `/var/run`, `/dev/shm`, `$XDG_RUNTIME_DIR` or
+//!   `$CREDENTIALS_DIRECTORY` at each start (systemd's `LoadCredentialEncrypted`) has a key
+//!   file the host CAN write, so an in-place upgrade would put the new identity in memory,
+//!   seal every file to it, and lose it when the unit stops. [`open`] refuses
+//!   `--layers-reseal` over such a key, changing nothing ([`held_in_memory`]; on Linux also a
+//!   key on `tmpfs` or `ramfs`): run `age-keygen -pq`, put its line first in the STORED key
+//!   with the old identity after it, store that, and start once with `--layers-reseal`.
+//!
 //! The default is per INSTANCE because a layer host is one host per state directory, and the
 //! host enforces it: [`ikigai_layers::Host::open`] holds `<state>/host.lock` exclusively while
 //! the host lives and refuses a second host over the same directory, in this process or
@@ -81,8 +99,10 @@ pub const KEY_KEY: &str = "layers.key";
 /// The flag naming the host's age identity file, on `serve quic://`.
 pub const KEY_FLAG: &str = "--layers-key";
 
-/// The one-time flag that seals a state directory written before ikigai-layers 0.3.0 in place
-/// (and rotates the key), on `serve quic://`: [`ikigai_layers::Migration::Reseal`].
+/// The one-time flag that seals a state directory written before ikigai-layers 0.3.0 in place,
+/// rotates the key, and upgrades a key file that begins with an X25519 identity to a hybrid one
+/// (refused for a key handed over in memory: see the module docs), on `serve quic://`:
+/// [`ikigai_layers::Migration::Reseal`].
 pub const RESEAL_FLAG: &str = "--layers-reseal";
 
 /// The name the served root gives the layer space: the space answers what its host was
@@ -302,7 +322,7 @@ pub fn key_path_from(
     Err(format!(
         "layers are configured, and their state is sealed at rest with the host's key, but no \
          key is named: pass {KEY_FLAG} <file> or set `{KEY_KEY}` in the config home. The file \
-         is an age identity, as `age-keygen -o <file>` writes one; no environment variable \
+         is an age identity beginning with a post-quantum hybrid one, as `age-keygen -pq -o <file>` writes it; no environment variable \
          names it, and the host does not serve its state unsealed"
     ))
 }
@@ -337,6 +357,13 @@ pub fn open(flags: Flags<'_>) -> Result<Option<Hosted>, String> {
     let (state, source) = state_dir(flags.state)?;
     let (key, key_source) = key_path(flags.key)?;
     let opened = ikigai_layers::StateKey::load(&key).map_err(|e| e.to_string())?;
+    // ledger #5505: an in-place upgrade of a key handed over in memory would seal every file
+    // to an identity that is gone at the next start. Refused before the host touches anything.
+    if flags.reseal && !opened.is_post_quantum() {
+        if let Some(why) = held_in_memory(&key) {
+            return Err(refuse_in_memory_upgrade(&key, &why));
+        }
+    }
     let migration = if flags.reseal {
         ikigai_layers::Migration::Reseal
     } else {
@@ -345,7 +372,9 @@ pub fn open(flags: Flags<'_>) -> Result<Option<Hosted>, String> {
     let host = ikigai_layers::Host::open_with(&home, &state, &opened, migration).map_err(|e| {
         // The library names its option; this door's operator holds a flag.
         let e = e.to_string();
-        let hint = if !flags.reseal && e.contains("Migration::Reseal") {
+        let hint = if !flags.reseal && !opened.is_post_quantum() {
+            format!(". For this door: {}", upgrade_both_ways())
+        } else if !flags.reseal && e.contains("Migration::Reseal") {
             format!(
                 ". For this door: start it ONCE with {RESEAL_FLAG} beside the same key, which \
                  seals them in place and then serves"
@@ -358,16 +387,135 @@ pub fn open(flags: Flags<'_>) -> Result<Option<Hosted>, String> {
             home.join(DIR).display()
         )
     })?;
+    // An upgrade (`--layers-reseal` over an X25519 key) rewrote the key file with a hybrid
+    // identity first, so the recipient the state is sealed to now is read back from it.
+    let recipient = if flags.reseal && !opened.is_post_quantum() {
+        ikigai_layers::StateKey::load(&key)
+            .map(|k| k.recipient())
+            .map_err(|e| e.to_string())?
+    } else {
+        opened.recipient()
+    };
     Ok(Some(Hosted {
         host,
         config: home,
         state,
         source,
-        recipient: opened.recipient(),
+        recipient,
         key,
         key_source,
         resealed: flags.reseal,
     }))
+}
+
+/// The steps for a key handed over in memory: change the STORED key, then reseal once.
+pub const MEMORY_KEY_STEPS: &str = "make a hybrid identity with `age-keygen -pq -o new.key`, \
+     put its AGE-SECRET-KEY-PQ-1… line FIRST in the STORED key (the encrypted credential, or \
+     wherever the key is copied from at each start) with the old identity after it, store that, \
+     and start the door once with --layers-reseal";
+
+/// Both ways out of a key file whose first identity is X25519, as the refused plain open and
+/// `--layers-reseal`'s help say them.
+pub fn upgrade_both_ways() -> String {
+    format!(
+        "this release seals layer state only to a post-quantum hybrid identity. A key file on \
+         disk is upgraded in place: start the door ONCE with {RESEAL_FLAG} beside the same key \
+         (it keeps a copy of the key file and of the state, adds a hybrid identity on the key's \
+         first line and seals every file to it). A key handed over in memory (under /run, \
+         /var/run, /dev/shm, $XDG_RUNTIME_DIR or $CREDENTIALS_DIRECTORY) must be changed where \
+         it is stored first: {MEMORY_KEY_STEPS}"
+    )
+}
+
+fn refuse_in_memory_upgrade(key: &Path, why: &str) -> String {
+    format!(
+        "{RESEAL_FLAG} refused, and nothing was changed: the state identity {} begins with an \
+         X25519 identity and is {why}, so a key handed over in memory. Upgrading it in place \
+         would write the new hybrid identity into memory, seal every state file to it, and lose \
+         it when the door stops: nothing written after that could ever be read again. Instead, \
+         {MEMORY_KEY_STEPS}",
+        key.display()
+    )
+}
+
+/// Whether the key file at `key` is held in memory, and if so why (a sentence fragment naming
+/// the folder or file system): its resolved path is under `/run`, `/var/run`, `/dev/shm`,
+/// `$XDG_RUNTIME_DIR` or `$CREDENTIALS_DIRECTORY`, or (on Linux) it is on `tmpfs` or `ramfs`.
+pub fn held_in_memory(key: &Path) -> Option<String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    held_in_memory_under(key, runtime.as_deref(), credentials.as_deref())
+        .or_else(|| memory_file_system(key))
+}
+
+/// [`held_in_memory`]'s folder rule with the two environment variables passed in, so it is
+/// testable without touching the process environment. Both the path as given and as resolved
+/// (links followed) are checked, against each folder as given and as resolved.
+pub fn held_in_memory_under(
+    key: &Path,
+    runtime: Option<&Path>,
+    credentials: Option<&Path>,
+) -> Option<String> {
+    let fixed = [
+        ("/run", "/run"),
+        ("/var/run", "/var/run"),
+        ("/dev/shm", "/dev/shm"),
+    ];
+    let mut roots: Vec<(PathBuf, String)> = fixed
+        .iter()
+        .map(|(p, name)| (PathBuf::from(p), (*name).to_string()))
+        .collect();
+    for (dir, name) in [
+        (runtime, "$XDG_RUNTIME_DIR"),
+        (credentials, "$CREDENTIALS_DIRECTORY"),
+    ] {
+        if let Some(dir) = dir.filter(|d| d.is_absolute()) {
+            roots.push((dir.to_path_buf(), format!("{name} ({})", dir.display())));
+        }
+    }
+    let keys = [Some(key.to_path_buf()), std::fs::canonicalize(key).ok()];
+    for (root, name) in &roots {
+        let resolved = std::fs::canonicalize(root).ok();
+        for candidate in keys.iter().flatten() {
+            for root in std::iter::once(root).chain(resolved.as_ref()) {
+                if candidate.starts_with(root) {
+                    return Some(format!("under {name}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// On Linux: whether the file is on `tmpfs` or `ramfs` (`statfs`'s magic numbers), the file
+/// systems that keep their files only in memory.
+#[cfg(target_os = "linux")]
+fn memory_file_system(key: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const RAMFS_MAGIC: u64 = 0x8584_58f6;
+    let path = std::ffi::CString::new(key.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `path` is a NUL-terminated string and `stat` points at a `statfs` the call fills.
+    let found = unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) };
+    if found != 0 {
+        return None;
+    }
+    // SAFETY: `statfs` returned 0, so it filled `stat`.
+    let stat = unsafe { stat.assume_init() };
+    // `f_type`'s width and sign differ by target; the magic numbers are 32 bits.
+    #[allow(clippy::unnecessary_cast)]
+    let kind = (stat.f_type as u64) & 0xffff_ffff;
+    match kind {
+        TMPFS_MAGIC => Some("on tmpfs".to_string()),
+        RAMFS_MAGIC => Some("on ramfs".to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn memory_file_system(_key: &Path) -> Option<String> {
+    None
 }
 
 /// The spaces a hosting kernel binds: the layer space, alone. Admission validates inside the
@@ -537,6 +685,73 @@ mod tests {
         }
         let err = key_path_from(None, Some("~bob/k"), Some(config), Some(home)).unwrap_err();
         assert!(err.contains(KEY_KEY), "{err}");
+    }
+
+    /// ledger #5505: a key under a runtime or credentials folder is held in memory, by the
+    /// path as given or as resolved; one under the config home is not.
+    #[test]
+    fn a_key_under_a_runtime_folder_is_held_in_memory() {
+        let none = None;
+        for key in [
+            "/run/credentials/edge.service/layers.key",
+            "/var/run/ikigai/layers.key",
+            "/dev/shm/layers.key",
+        ] {
+            assert!(
+                held_in_memory_under(Path::new(key), none, none).is_some(),
+                "{key}"
+            );
+        }
+        let runtime = Path::new("/home/b/.runtime");
+        let why = held_in_memory_under(
+            Path::new("/home/b/.runtime/ikigai/layers.key"),
+            Some(runtime),
+            none,
+        )
+        .unwrap();
+        assert!(why.contains("$XDG_RUNTIME_DIR"), "{why}");
+        let creds = Path::new("/srv/creds");
+        let why =
+            held_in_memory_under(Path::new("/srv/creds/layers.key"), none, Some(creds)).unwrap();
+        assert!(why.contains("$CREDENTIALS_DIRECTORY"), "{why}");
+        assert_eq!(
+            held_in_memory_under(
+                Path::new("/home/b/.config/ikigai/layers.key"),
+                Some(runtime),
+                Some(creds)
+            ),
+            None
+        );
+        // `/running` is not under `/run`: whole components, not a string prefix.
+        assert_eq!(
+            held_in_memory_under(Path::new("/running/layers.key"), none, none),
+            None
+        );
+        // A relative variable names no folder.
+        assert_eq!(
+            held_in_memory_under(Path::new("rel/layers.key"), Some(Path::new("rel")), none),
+            None
+        );
+    }
+
+    /// Both ways out are in the words a refused plain open and the help give.
+    #[test]
+    fn the_upgrade_words_say_both_ways() {
+        let words = upgrade_both_ways();
+        for needle in [
+            RESEAL_FLAG,
+            "on disk is upgraded in place",
+            "handed over in memory",
+            "age-keygen -pq",
+            "STORED key",
+        ] {
+            assert!(words.contains(needle), "{needle}: {words}");
+        }
+        let refusal = refuse_in_memory_upgrade(Path::new("/run/k"), "under /run");
+        assert!(
+            refusal.contains("nothing was changed") && refusal.contains("age-keygen -pq"),
+            "{refusal}"
+        );
     }
 
     #[test]

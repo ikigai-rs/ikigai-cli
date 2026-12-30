@@ -675,7 +675,7 @@ ikigai serve quic://0.0.0.0:4434 --name layers
 - **Encryption at rest** (ikigai-cli 0.1.67+, ikigai-layers 0.3.0): every file the
   host writes is age ciphertext sealed to the host's key, so the files, a backup of them or an
   image of the disk say nothing without it. The key is an age identity FILE
-  (`age-keygen -o layers.key`), named by `--layers-key <file>` on `serve`, else
+  (`age-keygen -pq -o layers.key`), named by `--layers-key <file>` on `serve`, else
   `layers.key = "<file>"` in `config.toml` (instance-scoped as `<name>.layers.key`; relative to
   the config home, a leading `~` to `$HOME`). It is **required**: a door that hosts layers and
   names no key refuses to start, a file that is missing or holds no identity is refused naming
@@ -690,6 +690,26 @@ ikigai serve quic://0.0.0.0:4434 --name layers
   key: put the new identity first in the key file and keep the old one after it, start once with
   `--layers-reseal`, then drop the old line. A directory under the state directory that no layer
   definition names is not the host's state, and is neither read nor sealed.
+- **A hybrid key, from ikigai-layers 0.14** (ledger #5505): the key file's FIRST identity must be a
+  post-quantum hybrid one (`AGE-SECRET-KEY-PQ-1…`, from `age-keygen -pq`); older X25519 identities
+  may follow it, so files sealed to them still open. A door over a key file that begins with an
+  X25519 identity (what every earlier release used) **will not start** until a one-time step is
+  done, and its refusal says both ways:
+  - **A key file on disk is upgraded in place**: start the door ONCE with `--layers-reseal`. It
+    copies the key file to `<key>.before-hybrid`, writes a new hybrid identity on its first line
+    with the old lines after it, copies the state directory to `<state>/.before-hybrid-<time>/`,
+    and seals every file to the new identity. Later starts leave the flag off.
+  - **A key handed over in memory must be changed where it is stored first.** When the key file
+    resolves under `/run`, `/var/run`, `/dev/shm`, `$XDG_RUNTIME_DIR` or `$CREDENTIALS_DIRECTORY`
+    (on Linux, also any file on `tmpfs` or `ramfs`), `--layers-reseal` is refused and changes
+    nothing: an upgrade there would put the new identity in memory, seal every file to it, and
+    lose it when the door stops. Run `age-keygen -pq -o new.key`, put its line FIRST in the
+    STORED key (the encrypted credential, or wherever the key is copied from at each start) with
+    the old identity after it, store that, and start once with `--layers-reseal`.
+  - **Going back** to an earlier release means restoring both copies: the key file from
+    `<key>.before-hybrid` and the state directory from `<state>/.before-hybrid-<time>/` (an older
+    release cannot read a hybrid identity or a file sealed to one). Entries written after the
+    upgrade are not in those copies.
 - **Startup banner** names each hosted layer and its model, where the state is and which of the
   three channels chose it, the recipient (`age1…`, the public half) the state is sealed to and which
   channel named the key, and the surface gains `+ layers`. `--layers-state`, `--layers-key` or

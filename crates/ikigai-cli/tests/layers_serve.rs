@@ -842,6 +842,16 @@ fn without_a_layers_directory_serve_is_unchanged() {
 /// ENDED: `Ok(banner)` when it printed `serving on` (the door is killed), `Err((code, stderr))`
 /// when it exited first.
 fn start_or_refuse(home: &Path, certs: &Path, extra: &[&str]) -> Result<String, (i32, String)> {
+    start_or_refuse_env(home, certs, extra, &[])
+}
+
+/// [`start_or_refuse`] with environment variables set for the child.
+fn start_or_refuse_env(
+    home: &Path,
+    certs: &Path,
+    extra: &[&str],
+    env: &[(&str, &Path)],
+) -> Result<String, (i32, String)> {
     let mut args = vec![
         "serve",
         "quic://127.0.0.1:0",
@@ -851,7 +861,11 @@ fn start_or_refuse(home: &Path, certs: &Path, extra: &[&str]) -> Result<String, 
         certs.to_str().unwrap(),
     ];
     args.extend_from_slice(extra);
-    let mut child = spawn(home, &args)
+    let mut command = spawn(home, &args);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1681,4 +1695,263 @@ fn a_plaintext_state_directory_is_refused_until_one_layers_reseal() {
     assert_eq!(read_talk(&home, &certs, &target, &entry), before);
     drop(door);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What ikigai-layers 0.13.0 (and every release from 0.3.0 to it) left: every state file
+/// sealed to an X25519 recipient, and a key file holding only that X25519 identity
+/// (`age-keygen -o`). Built here from a state a 0.14 door wrote, by opening every sealed file
+/// with `hybrid` and sealing it again to `classical`, a feed line at a time (ledger #5505).
+fn reseal_to_x25519(state: &Path, hybrid: &age::pq::Identity, classical: &age::x25519::Identity) {
+    use base64::Engine;
+    const MAGIC: &[u8] = b"age-encryption.org/v1";
+    let to = classical.to_public();
+    let b64 = base64::engine::general_purpose::STANDARD;
+    for file in files_in(state) {
+        let bytes = std::fs::read(&file).unwrap();
+        if file.file_name().is_some_and(|n| n == "feed.log") {
+            let text: String = String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let plain = age::decrypt(hybrid, &b64.decode(line).unwrap()).unwrap();
+                    b64.encode(age::encrypt(&to, &plain).unwrap()) + "\n"
+                })
+                .collect();
+            std::fs::write(&file, text).unwrap();
+        } else if bytes.starts_with(MAGIC) {
+            let plain = age::decrypt(hybrid, &bytes).unwrap();
+            std::fs::write(&file, age::encrypt(&to, &plain).unwrap()).unwrap();
+        }
+    }
+}
+
+/// An X25519 identity file at `path`, as `age-keygen -o` (and so ikigai-layers 0.13.0) wrote
+/// one, mode 0600.
+// An X25519 identity is the point: it is the old layout under test, and age 0.13 deprecates
+// generating one.
+#[allow(deprecated)]
+fn mint_x25519_key(path: &Path) -> age::x25519::Identity {
+    let identity = age::x25519::Identity::generate();
+    write(
+        path.to_path_buf(),
+        age::secrecy::ExposeSecret::expose_secret(&identity.to_string()),
+    );
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    identity
+}
+
+/// What [`state_as_013_wrote_it`] answers: the home, the certificates, the state directory,
+/// the key file, the entry written and what bob read of it.
+struct Old013 {
+    home: PathBuf,
+    certs: PathBuf,
+    state: PathBuf,
+    key: PathBuf,
+    entry: String,
+    before: (String, String),
+}
+
+/// A door that wrote one entry, its state then laid out as ikigai-layers 0.13.0 leaves it:
+/// sealed to an X25519 key at `key_in(home)`, which holds only that identity.
+fn state_as_013_wrote_it(case: &str, key_in: impl FnOnce(&Path) -> PathBuf) -> Old013 {
+    let home = scratch(case);
+    let certs = certs(&home);
+    configure_layers(&home, &certs);
+    std::fs::remove_file(config_home(&home).join("config.toml")).unwrap();
+    let state = home.join("layer-state");
+    let minted = home.join("minted.key");
+    let hybrid = mint_key(&minted);
+    let (s, m) = (state.to_str().unwrap(), minted.to_str().unwrap());
+    let (door, target, _) = serve(&home, &certs, &["--layers-state", s, "--layers-key", m]);
+    let entry = first_line(
+        ask(
+            &home,
+            &certs,
+            "alice",
+            &target,
+            "sink urn:layer:talk:say",
+            Some(&message("before the upgrade")),
+        ),
+        "alice says",
+    );
+    let before = read_talk(&home, &certs, &target, &entry);
+    drop(door);
+    std::fs::remove_file(&minted).unwrap();
+    let key = key_in(&home);
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    let classical = mint_x25519_key(&key);
+    reseal_to_x25519(&state, &hybrid, &classical);
+    Old013 {
+        home,
+        certs,
+        state,
+        key,
+        entry,
+        before,
+    }
+}
+
+/// Every file under `dir` with its bytes, for a byte-for-byte comparison.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    files_in(dir)
+        .into_iter()
+        .map(|f| {
+            let bytes = std::fs::read(&f).unwrap();
+            (f, bytes)
+        })
+        .collect()
+}
+
+/// `<key>.before-hybrid`, the copy an upgrade keeps.
+fn before_hybrid(key: &Path) -> PathBuf {
+    let mut kept = key.to_path_buf().into_os_string();
+    kept.push(".before-hybrid");
+    PathBuf::from(kept)
+}
+
+/// ledger #5505: state and key as ikigai-layers 0.13.0 left them (X25519). A plain start is
+/// refused with both ways out; one `--layers-reseal` start upgrades the key file in place (a
+/// hybrid identity first, the old one kept after it and in `<key>.before-hybrid`) and serves
+/// the same entries; a second plain start serves them too.
+#[test]
+fn an_x25519_state_from_013_is_refused_then_upgraded_by_one_layers_reseal() {
+    let old = state_as_013_wrote_it("from-013", |home| home.join("flag.key"));
+    let (home, certs, key) = (&old.home, &old.certs, &old.key);
+    let (s, k) = (old.state.to_str().unwrap(), key.to_str().unwrap());
+    let flags = ["--layers-state", s, "--layers-key", k];
+    let old_key = std::fs::read(key).unwrap();
+
+    let (code, stderr) =
+        start_or_refuse(home, certs, &flags).expect_err("an X25519 key must not serve");
+    assert_ne!(code, 0, "{stderr}");
+    for says in [
+        "--layers-reseal",
+        "on disk is upgraded in place",
+        "handed over in memory",
+        "age-keygen -pq",
+    ] {
+        assert!(stderr.contains(says), "{says}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read(key).unwrap(),
+        old_key,
+        "a refusal writes nothing"
+    );
+
+    let resealing = [&flags[..], &["--layers-reseal"][..]].concat();
+    let (door, target, banner) = serve(home, certs, &resealing);
+    assert!(banner.contains("age1pq1"), "a hybrid recipient: {banner}");
+    assert_eq!(read_talk(home, certs, &target, &old.entry), old.before);
+    drop(door);
+    let upgraded = std::fs::read_to_string(key).unwrap();
+    let first = upgraded
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .unwrap();
+    assert!(first.starts_with("AGE-SECRET-KEY-PQ-1"), "hybrid first");
+    assert!(
+        upgraded.contains(std::str::from_utf8(&old_key).unwrap().trim()),
+        "the old identity is kept after it"
+    );
+    assert_eq!(
+        std::fs::read(before_hybrid(key)).unwrap(),
+        old_key,
+        "the key as it was"
+    );
+
+    let (door, target, banner) = serve(home, certs, &flags);
+    assert!(!banner.contains("--layers-reseal"), "{banner}");
+    assert_eq!(read_talk(home, certs, &target, &old.entry), old.before);
+    drop(door);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// ledger #5505: the same state with a key file that already begins with a hybrid identity
+/// (the X25519 one after it) opens, and `--layers-reseal` does not rewrite the key file.
+#[test]
+fn a_key_that_already_begins_hybrid_is_not_rewritten_by_layers_reseal() {
+    let old = state_as_013_wrote_it("hybrid-first", |home| home.join("flag.key"));
+    let (home, certs, key) = (&old.home, &old.certs, &old.key);
+    let classical = std::fs::read_to_string(key).unwrap();
+    let hybrid = age::pq::Identity::generate();
+    write(
+        key.clone(),
+        &format!(
+            "{}\n{classical}\n",
+            age::secrecy::ExposeSecret::expose_secret(&hybrid.to_string())
+        ),
+    );
+    #[cfg(unix)]
+    std::fs::set_permissions(key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let written = std::fs::read(key).unwrap();
+    let (s, k) = (old.state.to_str().unwrap(), key.to_str().unwrap());
+    let flags = ["--layers-state", s, "--layers-key", k];
+
+    let (door, target, _) = serve(home, certs, &flags);
+    assert_eq!(
+        read_talk(home, certs, &target, &old.entry),
+        old.before,
+        "a plain start"
+    );
+    drop(door);
+    let resealing = [&flags[..], &["--layers-reseal"][..]].concat();
+    let (door, target, _) = serve(home, certs, &resealing);
+    assert_eq!(
+        read_talk(home, certs, &target, &old.entry),
+        old.before,
+        "a reseal"
+    );
+    drop(door);
+    assert_eq!(std::fs::read(key).unwrap(), written, "not rewritten");
+    assert!(
+        !before_hybrid(key).exists(),
+        "no copy of a key that needed none"
+    );
+    let (door, target, _) = serve(home, certs, &flags);
+    assert_eq!(
+        read_talk(home, certs, &target, &old.entry),
+        old.before,
+        "after"
+    );
+    drop(door);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// ledger #5505, the guard: the same X25519 state with its key under the folder
+/// `$XDG_RUNTIME_DIR` names (a key handed over in memory). `--layers-reseal` is refused with
+/// the steps, and the key file and the state directory are byte for byte what they were.
+#[test]
+fn layers_reseal_refuses_to_upgrade_a_key_handed_over_in_memory() {
+    let old = state_as_013_wrote_it("in-memory", |home| {
+        home.join("runtime").join("ikigai").join("layers.key")
+    });
+    let (home, certs, key, state) = (&old.home, &old.certs, &old.key, &old.state);
+    let runtime = home.join("runtime");
+    let (s, k) = (state.to_str().unwrap(), key.to_str().unwrap());
+    let key_before = std::fs::read(key).unwrap();
+    let state_before = snapshot(state);
+    let runtime_before = snapshot(&runtime);
+
+    let (code, stderr) = start_or_refuse_env(
+        home,
+        certs,
+        &["--layers-state", s, "--layers-key", k, "--layers-reseal"],
+        &[("XDG_RUNTIME_DIR", runtime.as_path())],
+    )
+    .expect_err("an in-memory key must not be upgraded in place");
+    assert_ne!(code, 0, "{stderr}");
+    for says in [
+        "--layers-reseal refused",
+        "nothing was changed",
+        "$XDG_RUNTIME_DIR",
+        "age-keygen -pq",
+        "STORED key",
+    ] {
+        assert!(stderr.contains(says), "{says}: {stderr}");
+    }
+    assert_eq!(std::fs::read(key).unwrap(), key_before, "the key file");
+    assert_eq!(snapshot(state), state_before, "the state directory");
+    assert_eq!(snapshot(&runtime), runtime_before, "no copy beside the key");
+    let _ = std::fs::remove_dir_all(home);
 }

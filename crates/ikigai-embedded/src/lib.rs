@@ -13326,6 +13326,9 @@ mod sealed_contact_link_tests {
         )
         .unwrap();
         let space_key = base.join(space_seal::SPACE_KEY_FILE);
+        // The space store (ikigai-encrypt 0.6) reads X25519 identities only; age 0.13
+        // deprecates generating one.
+        #[allow(deprecated)]
         age_key(&space_key, &age::x25519::Identity::generate());
         let codec = || {
             Arc::new(space_seal::SealCodec::load(&space_key).unwrap())
@@ -13407,6 +13410,7 @@ mod sealed_contact_link_tests {
         assert_eq!(read(&linked[0]).unwrap(), enquiry.as_bytes());
 
         // A rotation: the new identity first, the old one still listed, then a reseal.
+        #[allow(deprecated)]
         let fresh = age::x25519::Identity::generate();
         let old_key = std::fs::read_to_string(&space_key).unwrap();
         {
