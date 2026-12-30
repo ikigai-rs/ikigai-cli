@@ -114,9 +114,12 @@ fn from_htmx(req: &HttpRequest) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
-/// Whether `Accept` prefers JSON to both HTML and plain text: `application/json` NAMED, at a
-/// quality above zero and above both `text/html`'s and `text/plain`'s. A wildcard tolerates
-/// JSON without asking for it, so `*/*` and no `Accept` at all keep the sentence.
+/// Whether `Accept` asks for JSON: `application/json` NAMED, at a quality above zero, with
+/// nothing wanted more. A tie goes to JSON, because naming it is the asking: the usual headers
+/// of HTTP libraries are `application/json, text/plain, */*` and `application/json, */*`, and
+/// no browser names it. Only a NAMED `text/html` wins its tie, since that asker can show a
+/// page. A wildcard tolerates JSON without asking for it, so `*/*` and no `Accept` at all
+/// keep the sentence.
 pub(crate) fn wants_json(accept: Option<&str>) -> bool {
     let Some(accept) = accept else {
         return false;
@@ -125,11 +128,14 @@ pub(crate) fn wants_json(accept: Option<&str>) -> bool {
     let Some(json) = match_of("application/json", &ranges) else {
         return false;
     };
-    let q = |face: &str| match_of(face, &ranges).map_or(0.0, |m| m.q);
+    let outranks = |face: &str, ties: bool| {
+        match_of(face, &ranges)
+            .is_none_or(|m| json.q > m.q || (json.q == m.q && (ties || m.by != MatchedBy::Name)))
+    };
     json.by == MatchedBy::Name
         && json.q > 0.0
-        && json.q > q("text/html")
-        && json.q > q("text/plain")
+        && outranks("text/html", false)
+        && outranks("text/plain", true)
 }
 
 /// The JSON body of a refusal the door makes itself, which carries no kernel error and so has

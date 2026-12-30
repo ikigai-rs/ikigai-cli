@@ -5,8 +5,9 @@
 - **A refusal as JSON to a program and as words to a page** (ledger #5417). `EdgeConfig::error_body`
   picked one form for the whole door. Under `Json`, a browser without an error page and htmx were
   shown raw JSON. Under `Text`, a program asking for JSON got a sentence. The new
-  `ErrorBody::ByAccept` chooses per request. A client that names `application/json` at a higher
-  quality than both `text/html` and `text/plain` gets JSON: a kernel error's `error_json` object
+  `ErrorBody::ByAccept` chooses per request. A client that names `application/json` and
+  wants nothing more gets JSON. A tie goes to JSON, except with a named `text/html`, so the usual
+  `application/json, text/plain, */*` of an HTTP library counts as asking. The JSON is a kernel error's `error_json` object
   or the rate limit's `rate-limited` object, exactly as `Json` writes them. A refusal the door
   makes itself (405, 406, 412, 413, an admission refusal) gets `{"kind","class","message"}`, with
   `kind` the reason phrase in kebab case. A browser gets the page, and htmx (`HX-Request: true`)

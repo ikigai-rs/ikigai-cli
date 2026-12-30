@@ -236,13 +236,22 @@ async fn the_doors_own_refusal_is_typed_by_its_status() {
     );
 }
 
-/// JSON must be preferred, not merely tolerated or tied.
+/// JSON must be named, not merely tolerated, and nothing may be wanted more.
 #[tokio::test]
 async fn json_only_when_preferred() {
     let addr = start(kernel(), config(ErrorBody::ByAccept), public_cap()).await;
     for (accept, form) in [
         ("*/*", "text/plain; charset=utf-8"),
-        ("application/json, text/plain", "text/plain; charset=utf-8"),
+        // What HTTP libraries send when a program asks for JSON: named, and tied.
+        ("application/json, text/plain, */*", "application/json"),
+        ("application/json, */*", "application/json"),
+        ("application/json, text/plain", "application/json"),
+        (
+            "application/json;q=0.5, text/plain",
+            "text/plain; charset=utf-8",
+        ),
+        ("application/json;q=0.5, */*", "text/plain; charset=utf-8"),
+        ("text/html, application/json", "text/html; charset=utf-8"),
         ("application/json, text/html;q=0.9", "application/json"),
         (
             "application/json;q=0.5, text/html",

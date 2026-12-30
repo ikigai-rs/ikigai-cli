@@ -680,8 +680,8 @@ pub enum ErrorBody {
     /// The typed object of [`error_json`], as `application/json`.
     Json,
     /// Chosen per request from its `Accept` (ledger #5417), for a door that serves pages and
-    /// an API from the same addresses. A client that prefers `application/json` to both
-    /// `text/html` and `text/plain` (naming it, at a higher quality than either) gets the
+    /// an API from the same addresses. A client that names `application/json` and wants
+    /// nothing more (a tie goes to JSON, except with a named `text/html`) gets the
     /// JSON body [`Json`](Self::Json) answers with, field for field; a refusal the door makes
     /// itself, which has no kernel error, gets `{"kind","class","message"}` with `kind` its
     /// status's reason phrase in kebab case (`method-not-allowed`). Anyone else gets the

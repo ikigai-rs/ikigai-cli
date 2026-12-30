@@ -327,7 +327,7 @@ These features belong to the listener.
   |---|---|---|---|
   | Browser (`Accept` names `text/html` over `text/plain`) | HTML page | JSON | HTML page |
   | htmx (`HX-Request: true`) | sentence, or the minimal page if `Accept` names `text/html` over `text/plain` | JSON | sentence |
-  | Program preferring `application/json` (named, at a higher `q` than `text/html` and `text/plain`) | sentence | JSON | JSON |
+  | Program naming `application/json` and wanting nothing more (a tie goes to JSON, except with a named `text/html`) | sentence | JSON | JSON |
   | No `Accept`, `*/*`, or anything else | sentence | JSON | sentence |
 
   The sentence is `text/plain; charset=utf-8`. Under `Json`, the edge's own refusals listed above
