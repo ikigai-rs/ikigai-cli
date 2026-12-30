@@ -19,7 +19,7 @@
 //!    flag and the key that set the directory instead.
 //!
 //! **The state is sealed at rest** (ikigai-layers 0.3.0, ledger #2011): every file the host
-//! writes is age ciphertext sealed to the host's key, an age identity FILE (`age-keygen -o`)
+//! writes is age ciphertext sealed to the host's key, an age identity FILE (`age-keygen -pq -o`)
 //! whose path comes from
 //!
 //! 1. `--layers-key <path>` on `serve` ([`KeySource::Flag`]), relative to the working directory;

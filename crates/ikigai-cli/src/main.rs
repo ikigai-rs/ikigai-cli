@@ -112,9 +112,10 @@ usage:
                                <name>.layers.state; relative to the config home) in config.toml,
                                else ~/.ikigai/layers/<name>. No environment variable names it.
                                The state is SEALED AT REST (age): --layers-key <file> names the
-                               host's age identity (`age-keygen -o <file>`), else `layers.key`
-                               (<name>.layers.key) in config.toml. Required: without one the
-                               door refuses to start, and a wrong key is refused at open
+                               host's age identity (`age-keygen -pq -o <file>`), else
+                               `layers.key` (<name>.layers.key) in config.toml. Required:
+                               without one the door refuses to start, and a wrong key is
+                               refused at open
   ikigai space-reseal          seal every tuple under <file root>/spaces that is in the clear (or
                                sealed to an older key) with the SPACE KEY, in place; stop the
                                daemon first. The space key (an age identity, `age-keygen -o`) is
@@ -1787,7 +1788,7 @@ fn parse_argv(args: impl Iterator<Item = String>) -> Result<Option<Mode>, String
             }
             if arg == "--layers-key" {
                 let file = argv.next().ok_or_else(|| {
-                    "--layers-key needs a file (an age identity, as `age-keygen -o` writes one)"
+                    "--layers-key needs a file (an age identity, as `age-keygen -pq -o <file>` writes one)"
                         .to_string()
                 })?;
                 if layers_key.is_some() {

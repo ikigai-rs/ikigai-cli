@@ -155,7 +155,7 @@ fn a_layer_door_binds_the_layer_spaces_and_nothing_else() {
     }
 
     let before = listing(&files);
-    // The state is sealed at rest (ikigai-layers 0.3.0): a throwaway key, as `age-keygen -o`.
+    // The state is sealed at rest (ikigai-layers 0.3.0): a throwaway key, as `age-keygen -pq -o`.
     std::fs::write(
         scratch.join("state.key"),
         age::secrecy::ExposeSecret::expose_secret(&age::pq::Identity::generate().to_string()),

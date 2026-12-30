@@ -104,7 +104,7 @@ fn fingerprint(cert: &Path) -> String {
     ikigai_quic::fingerprint_of_pem(&pem).expect("a certificate")
 }
 
-/// A throwaway age identity at `path`, as `age-keygen -o` writes one: the key the layer host
+/// A throwaway age identity at `path`, as `age-keygen -pq -o` writes one: the key the layer host
 /// seals its state to (ikigai-layers 0.3.0, ledger #2011).
 fn mint_key(path: &Path) -> age::pq::Identity {
     let identity = age::pq::Identity::generate();
