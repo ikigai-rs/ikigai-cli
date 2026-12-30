@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**A mounted QUIC peer that is down is an error, not a dropped connection** (ledger #5506). A
+`--pending` mount dials on first use. When that dial failed inside a door (`serve --http`), the
+request's task panicked and the client got an empty reply. The door now answers 503, and the next
+read dials again.
+
 **`ikigai-web` refusals by `Accept`** (ledger #5417): with the new `ErrorBody::ByAccept` setting, a
 door answers a refusal as JSON to a program that prefers JSON, as a page to a browser, and as a
 sentence to htmx and anyone else, with `Vary: Accept`. It is off by default. Additive, a patch.
