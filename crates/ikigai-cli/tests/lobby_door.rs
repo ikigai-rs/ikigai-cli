@@ -485,7 +485,9 @@ fn an_unenrolled_certificate_can_say_on_the_lobby_and_nothing_else() {
     let mini_fp = fingerprint(&mini.0);
     let mini_principal = format!("urn:iki:host:lobby:client:{mini_fp}");
 
-    // Its whole manifold is the lobby's say.
+    // Its whole manifold is the lobby's say, and the lobby's `changed` that a say cuts first
+    // (ikigai-layers 0.14.2, ledger #5495: a sink gated by the same `say` capability, as the
+    // library's own `onboard.rs` test of this name expects).
     let manifold = ask(
         &home,
         &certs,
@@ -496,7 +498,10 @@ fn an_unenrolled_certificate_can_say_on_the_lobby_and_nothing_else() {
     );
     assert_eq!(
         named(&ok(manifold, "the stranger's manifold")),
-        BTreeSet::from(["urn:layer:enroll:say".to_string()]),
+        BTreeSet::from([
+            "urn:layer:enroll:changed".to_string(),
+            "urn:layer:enroll:say".to_string()
+        ]),
     );
 
     // It says its request on the lobby.
