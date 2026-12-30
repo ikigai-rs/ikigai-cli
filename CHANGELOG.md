@@ -12,12 +12,18 @@ start, saying both ways:
   and `<state>/.before-hybrid-<time>/`, adds a hybrid identity on the key's first line and seals
   every file to it;
 - a key handed over in memory (under `/run`, `/var/run`, `/dev/shm`, `$XDG_RUNTIME_DIR` or
-  `$CREDENTIALS_DIRECTORY`, or on Linux on `tmpfs`/`ramfs`): `--layers-reseal` is REFUSED there
-  and changes nothing, since the new identity would be lost when the unit stops. Run
-  `age-keygen -pq`, put its line first in the STORED key with the old identity after it, store
-  that, and start once with `--layers-reseal`.
+  `$CREDENTIALS_DIRECTORY`, or on Linux on `tmpfs`/`ramfs` or a file system the door cannot
+  identify): `--layers-reseal` is REFUSED there and changes nothing, since the new identity would
+  be lost when the unit stops. With age 1.3.0 or newer (`-pq` arrived there), run
+  `age-keygen -pq -o new.key`, put its line first in the STORED key with the old identity after
+  it, store that, delete `new.key`, and start once with `--layers-reseal` (which then warns once,
+  naming the public recipient the STORED key must begin with).
 
-Going back: restore both copies (`<key>.before-hybrid`, `<state>/.before-hybrid-<time>/`).
+Going back to 0.8.2: the key and the program change together, since 0.8.2 cannot read a hybrid
+key. A key file on disk: restore `<key>.before-hybrid`. A key held in memory has no
+`.before-hybrid` copy: keep the old stored credential and put it back. Either way, move the
+contents of `<state>/.before-hybrid-<time>/` back into `<state>/` and delete the emptied
+`.before-hybrid-<time>` folder. Entries written after the upgrade are not in those copies.
 Also from 0.14.1: `last=` reads and a byte bound on answers. From 0.14.2: feeds as RSS 2.0
 (`as=application/rss+xml` on `urn:layer:{layer}:graph`); a write's feed event can be read at once
 (ledger #5495); and a full hourly limit on the public join or the enrollment lobby is now a

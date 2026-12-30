@@ -703,13 +703,23 @@ ikigai serve quic://0.0.0.0:4434 --name layers
     resolves under `/run`, `/var/run`, `/dev/shm`, `$XDG_RUNTIME_DIR` or `$CREDENTIALS_DIRECTORY`
     (on Linux, also any file on `tmpfs` or `ramfs`), `--layers-reseal` is refused and changes
     nothing: an upgrade there would put the new identity in memory, seal every file to it, and
-    lose it when the door stops. Run `age-keygen -pq -o new.key`, put its line FIRST in the
-    STORED key (the encrypted credential, or wherever the key is copied from at each start) with
-    the old identity after it, store that, and start once with `--layers-reseal`.
-  - **Going back** to an earlier release means restoring both copies: the key file from
-    `<key>.before-hybrid` and the state directory from `<state>/.before-hybrid-<time>/` (an older
-    release cannot read a hybrid identity or a file sealed to one). Entries written after the
-    upgrade are not in those copies.
+    lose it when the door stops. With age 1.3.0 or newer (`-pq` arrived there), run
+    `age-keygen -pq -o new.key`, put its line FIRST in the STORED key (the encrypted credential,
+    or wherever the key is copied from at each start) with the old identity after it, store
+    that, delete `new.key`, and start once with `--layers-reseal`. A reseal with a key that
+    already begins hybrid, in memory, warns once with the public recipient the STORED key must
+    begin with.
+  - **Going back** to an earlier release (0.8.2 or before, which cannot read a hybrid identity or
+    a file sealed to one) means putting back both the key and the state. The key and the program
+    change together: never run 0.8.2 over the hybrid key, nor this release over the old one.
+    - A key file on disk: restore it from `<key>.before-hybrid`.
+    - A key held in memory: no `<key>.before-hybrid` is written there. Keep the old STORED
+      credential (the one with only the X25519 identity) when you store the new one, and put it
+      back.
+    - The state, either way: move the contents of `<state>/.before-hybrid-<time>/` back into
+      `<state>/`, then delete the emptied `.before-hybrid-<time>` folder.
+
+    Entries written after the upgrade are not in those copies.
 - **Startup banner** names each hosted layer and its model, where the state is and which of the
   three channels chose it, the recipient (`age1…`, the public half) the state is sealed to and which
   channel named the key, and the surface gains `+ layers`. `--layers-state`, `--layers-key` or
