@@ -13410,6 +13410,8 @@ mod sealed_contact_link_tests {
         assert_eq!(read(&linked[0]).unwrap(), enquiry.as_bytes());
 
         // A rotation: the new identity first, the old one still listed, then a reseal.
+        // X25519 on purpose: the space store (ikigai-encrypt 0.6) reads no hybrid identity,
+        // and age 0.13 deprecates generating an X25519 one.
         #[allow(deprecated)]
         let fresh = age::x25519::Identity::generate();
         let old_key = std::fs::read_to_string(&space_key).unwrap();

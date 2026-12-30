@@ -52,8 +52,15 @@
 //!   file the host CAN write, so an in-place upgrade would put the new identity in memory,
 //!   seal every file to it, and lose it when the unit stops. [`open`] refuses
 //!   `--layers-reseal` over such a key, changing nothing ([`held_in_memory`]; on Linux also a
-//!   key on `tmpfs` or `ramfs`): run `age-keygen -pq`, put its line first in the STORED key
-//!   with the old identity after it, store that, and start once with `--layers-reseal`.
+//!   key on `tmpfs` or `ramfs`, or on a file system it cannot identify): run `age-keygen -pq`
+//!   (age 1.3.0 or newer), put its line first in the STORED key with the old identity after
+//!   it, store that, delete the new key file, and start once with `--layers-reseal`. That
+//!   start, over a key that now begins hybrid and is still in memory, warns once with the
+//!   public recipient the STORED key must begin with.
+//! - **Going back** (0.8.2 cannot read a hybrid key, so the key and the program change
+//!   together): restore `<key>.before-hybrid`, or for a key in memory, where none is written,
+//!   the old stored credential; move `<state>/.before-hybrid-<time>/`'s contents back and
+//!   delete the emptied folder.
 //!
 //! The default is per INSTANCE because a layer host is one host per state directory, and the
 //! host enforces it: [`ikigai_layers::Host::open`] holds `<state>/host.lock` exclusively while
@@ -196,6 +203,10 @@ pub struct Hosted {
     pub recipient: String,
     /// Whether this open sealed the state in place (`--layers-reseal`).
     pub resealed: bool,
+    /// `--layers-reseal` ran over a key that already begins hybrid and is held in memory: why
+    /// it counts as memory (see [`held_in_memory`]). The door warns that the STORED key must
+    /// begin with [`Hosted::recipient`].
+    pub reseal_over_memory: Option<String>,
 }
 
 impl Hosted {
@@ -322,8 +333,9 @@ pub fn key_path_from(
     Err(format!(
         "layers are configured, and their state is sealed at rest with the host's key, but no \
          key is named: pass {KEY_FLAG} <file> or set `{KEY_KEY}` in the config home. The file \
-         is an age identity beginning with a post-quantum hybrid one, as `age-keygen -pq -o <file>` writes it; no environment variable \
-         names it, and the host does not serve its state unsealed"
+         holds age identities, the first a post-quantum hybrid one, as `age-keygen -pq -o \
+         <file>` writes it. No environment variable names it, and the host does not serve its \
+         state unsealed"
     ))
 }
 
@@ -372,9 +384,19 @@ pub fn open(flags: Flags<'_>) -> Result<Option<Hosted>, String> {
     let host = ikigai_layers::Host::open_with(&home, &state, &opened, migration).map_err(|e| {
         // The library names its option; this door's operator holds a flag.
         let e = e.to_string();
-        let hint = if !flags.reseal && !opened.is_post_quantum() {
-            format!(". For this door: {}", upgrade_both_ways())
-        } else if !flags.reseal && e.contains("Migration::Reseal") {
+        if !flags.reseal && !opened.is_post_quantum() && e.contains("Migration::Reseal") {
+            // The library's refusal names an option of its API; say it once, in this door's
+            // words.
+            return format!(
+                "layers are configured in {} but the host cannot open: the state identity {} \
+                 begins with an X25519 identity, and {}",
+                home.join(DIR).display(),
+                key.display(),
+                upgrade_both_ways()
+            );
+        }
+        let e = e.replace("`Migration::Reseal`", RESEAL_FLAG);
+        let hint = if !flags.reseal && e.contains(RESEAL_FLAG) {
             format!(
                 ". For this door: start it ONCE with {RESEAL_FLAG} beside the same key, which \
                  seals them in place and then serves"
@@ -402,6 +424,11 @@ pub fn open(flags: Flags<'_>) -> Result<Option<Hosted>, String> {
         state,
         source,
         recipient,
+        // A key that already begins hybrid is not rewritten, so the reseal goes ahead; but in
+        // memory, the stored key is what the next start reads.
+        reseal_over_memory: (flags.reseal && opened.is_post_quantum())
+            .then(|| held_in_memory(&key))
+            .flatten(),
         key,
         key_source,
         resealed: flags.reseal,
@@ -409,10 +436,11 @@ pub fn open(flags: Flags<'_>) -> Result<Option<Hosted>, String> {
 }
 
 /// The steps for a key handed over in memory: change the STORED key, then reseal once.
-pub const MEMORY_KEY_STEPS: &str = "make a hybrid identity with `age-keygen -pq -o new.key`, \
-     put its AGE-SECRET-KEY-PQ-1… line FIRST in the STORED key (the encrypted credential, or \
-     wherever the key is copied from at each start) with the old identity after it, store that, \
-     and start the door once with --layers-reseal";
+pub const MEMORY_KEY_STEPS: &str = "make a hybrid identity with `age-keygen -pq -o new.key` \
+     (age 1.3.0 or newer), put its AGE-SECRET-KEY-PQ-1… line FIRST in the STORED key (the \
+     encrypted credential, or wherever the key is copied from at each start) with the old \
+     identity after it, store that, delete new.key, and start the door once with \
+     --layers-reseal";
 
 /// Both ways out of a key file whose first identity is X25519, as the refused plain open and
 /// `--layers-reseal`'s help say them.
@@ -488,18 +516,27 @@ pub fn held_in_memory_under(
 }
 
 /// On Linux: whether the file is on `tmpfs` or `ramfs` (`statfs`'s magic numbers), the file
-/// systems that keep their files only in memory.
+/// systems that keep their files only in memory. A file system this cannot identify (a failed
+/// `statfs`, a path that is not a C string) counts as memory too: a false refusal costs the
+/// operator one manual step, a wrong pass loses the key.
 #[cfg(target_os = "linux")]
 fn memory_file_system(key: &Path) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     const TMPFS_MAGIC: u64 = 0x0102_1994;
     const RAMFS_MAGIC: u64 = 0x8584_58f6;
-    let path = std::ffi::CString::new(key.as_os_str().as_bytes()).ok()?;
+    let unknown = |why: &str| {
+        Some(format!(
+            "on a file system this door could not identify ({why})"
+        ))
+    };
+    let Ok(path) = std::ffi::CString::new(key.as_os_str().as_bytes()) else {
+        return unknown("its path holds a NUL byte");
+    };
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `path` is a NUL-terminated string and `stat` points at a `statfs` the call fills.
     let found = unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) };
     if found != 0 {
-        return None;
+        return unknown(&format!("statfs: {}", std::io::Error::last_os_error()));
     }
     // SAFETY: `statfs` returned 0, so it filled `stat`.
     let stat = unsafe { stat.assume_init() };
@@ -734,6 +771,34 @@ mod tests {
         );
     }
 
+    /// ledger #5505: on Linux, a file on tmpfs is held in memory by its file system alone, and
+    /// a file system the door cannot identify counts as memory too (a wrong pass loses the
+    /// key; a false refusal costs one manual step).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_system_that_cannot_be_told_counts_as_memory() {
+        let gone = Path::new("/nonexistent-iki-5505/layers.key");
+        let why = memory_file_system(gone).expect("an unidentified file system refuses");
+        assert!(why.contains("could not identify"), "{why}");
+        let nul = Path::new(std::ffi::OsStr::new("/run/a\0b"));
+        let why = memory_file_system(nul).expect("a path that is no C string refuses");
+        assert!(why.contains("could not identify"), "{why}");
+        if Path::new("/dev/shm").is_dir() {
+            let dir = Path::new("/dev/shm").join(format!("iki-5505-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let key = dir.join("layers.key");
+            std::fs::write(&key, "test").unwrap();
+            let why = memory_file_system(&key);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(why.as_deref(), Some("on tmpfs"));
+        }
+        // A file on the build's own disk passes.
+        assert_eq!(
+            memory_file_system(Path::new(env!("CARGO_MANIFEST_DIR"))),
+            None
+        );
+    }
+
     /// Both ways out are in the words a refused plain open and the help give.
     #[test]
     fn the_upgrade_words_say_both_ways() {
@@ -747,6 +812,7 @@ mod tests {
         ] {
             assert!(words.contains(needle), "{needle}: {words}");
         }
+        assert!(!words.contains("Migration::Reseal"), "{words}");
         let refusal = refuse_in_memory_upgrade(Path::new("/run/k"), "under /run");
         assert!(
             refusal.contains("nothing was changed") && refusal.contains("age-keygen -pq"),
