@@ -4173,7 +4173,8 @@ struct DoorFacts {
 
 /// Project a [`Description`](ikigai_core::Description) to a minimal OpenAPI 3.1 document at
 /// `path`: one operation per method the door takes for an action in `actions` (Source→get,
-/// Sink→post, put and patch, Delete→delete, each kept only when `door.methods` has it), with
+/// Sink→post and put, and patch when the caller is offered the read too, Delete→delete, each
+/// kept only when `door.methods` has it), with
 /// a Sink's inputs as the request-body schema (a patch's body is a merge patch) and the other
 /// verbs' as query parameters, never an input the door supplies itself ([`projected`]).
 /// `actions` is the caller's offered subset, never simply `desc.action_specs()`. Each
@@ -4188,10 +4189,14 @@ fn openapi_of(
     use serde_json::{json, Map, Value};
 
     let mut ops = Map::new();
+    // A PATCH reads the resource before it writes (`apply_patch`), so to a caller who is not
+    // offered the read it can only fail.
+    let readable = actions.iter().any(|a| a.verb == Verb::Source);
     for action in actions {
         let methods: &[&str] = match action.verb {
             Verb::Source => &["get"],
-            Verb::Sink => &["post", "put", "patch"],
+            Verb::Sink if readable => &["post", "put", "patch"],
+            Verb::Sink => &["post", "put"],
             Verb::Delete => &["delete"],
             _ => continue, // Meta / Exists aren't projected as HTTP operations
         };
@@ -7647,7 +7652,7 @@ mod tests {
 
     /// ledger #5424: `?description` lists what the door ACCEPTS. For one read-only, one
     /// PUT-and-DELETE and one POST-only contract, every method is listed exactly when the door
-    /// answers it with something other than 405; no operation asks for an argument the door
+    /// answers it with something other than 405 (a PATCH, which reads and then writes, only when both are declared); no operation asks for an argument the door
     /// supplies itself on that method (`principal` always; `received` and `client` on a write;
     /// `content-type` and `content` on a Sink); and the responses carry the statuses the door
     /// can give for that method, plus the ones the contract's declared failures name.
@@ -7667,6 +7672,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("an operations object: {v}"));
             for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
                 let listed = ops.contains_key(&method.to_ascii_lowercase());
+                if method == "PATCH" {
+                    // It reads, then writes, and none of these contracts declares both.
+                    assert!(!listed, "{path} lists a PATCH it does not declare: {v}");
+                    continue;
+                }
                 let out = roundtrip(
                     addr,
                     &format!(
@@ -7728,7 +7738,6 @@ mod tests {
                 let want: &[&str] = match method.as_str() {
                     "get" => &["200", "304", "400", "403", "404", "406", "410"],
                     "delete" => &["200", "204", "403", "404", "409", "410", "412"],
-                    "patch" => &["200", "403", "409", "412", "415", "422"],
                     _ => &["200", "204", "400", "403", "404", "409", "410", "412"],
                 };
                 for status in want {
@@ -7949,12 +7958,9 @@ mod tests {
         let ops = v["paths"]["/test/split"]
             .as_object()
             .expect("an operations object");
-        // A Sink is every method the door takes for it (ledger #5424).
-        assert_eq!(
-            ops.keys().collect::<Vec<_>>(),
-            ["post", "put", "patch"],
-            "got: {v}"
-        );
+        // A Sink is every method the door takes for it (ledger #5424), except PATCH, which this
+        // caller may not read for.
+        assert_eq!(ops.keys().collect::<Vec<_>>(), ["post", "put"], "got: {v}");
 
         let both = start_with_cap(
             EdgeConfig::default(),
@@ -7975,6 +7981,12 @@ mod tests {
             ["get", "post", "put", "patch"],
             "got: {v}"
         );
+        for status in ["200", "403", "409", "412", "415", "422"] {
+            assert!(
+                ops["patch"]["responses"][status].is_object(),
+                "patch lists {status}: {v}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 ## Unreleased
 
 **`ikigai-web` `?description` lists what the door accepts** (ledger #5424): a write is
-listed under `post`, `put` and `patch`. Inputs the door supplies (`received`, `client`,
+listed under `post` and `put`, and `patch` where the caller may also read. Inputs the door supplies (`received`, `client`,
 `principal`, `content-type`) are left out, and the responses include 409, 412 and the other
 statuses the door can give. See `crates/ikigai-web/CHANGELOG.md`.
 

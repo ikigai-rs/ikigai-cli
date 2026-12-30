@@ -4,7 +4,8 @@
 
 - **`?description` lists what the door accepts** (ledger #5424). A Sink was listed as `post`
   only. It is now listed under every method the door takes for it: `post` and `put` with the
-  action's inputs as the body, and `patch` with an `application/merge-patch+json` body. The
+  action's inputs as the body, and, for a caller who may read there too, `patch` with an
+  `application/merge-patch+json` body. The
   methods come from the same table as `Allow`. An input the door supplies itself on that verb is
   no longer listed: `principal` on every verb, `received` and `client` on a write, and
   `content-type` on a Sink. Before, a Sink's body schema and a read's parameters asked for them.
