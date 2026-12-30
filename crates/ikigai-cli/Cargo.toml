@@ -192,7 +192,9 @@ toml = "0.8"
 # proves the door serves the pair of files that generator writes, not a hand-copied imitation.
 ikigai-layers = { workspace = true }
 # The layer suites mint a throwaway age identity for `serve --layers-key` (ikigai-layers 0.3.0
-# seals its state to one), as `age-keygen -o` would; never a key checked into the tree.
+# seals its state to one): a hybrid one, as `age-keygen -pq -o` would (ikigai-layers 0.14). The
+# only key in the tree is the throwaway X25519 TEST key of the 0.13.0 upgrade fixture
+# (`tests/fixtures/layers-v0.13.0/`), which 0.13.0's own test helper minted; never a real key.
 age = { workspace = true }
 # `tests/layers_serve.rs` signs decision, block and label links the way the Mac and the edge do
 # (Ed25519 over the link's payload), so the layer-door surface test can show that a participant
