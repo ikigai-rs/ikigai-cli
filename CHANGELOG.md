@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+**⚠ A door with layers will NOT start on this version until a one-time step is done**
+(ledger #5505). `ikigai serve quic://` now hosts layers through ikigai-layers 0.14.2 (from
+0.13.0), which seals layer state only to a post-quantum hybrid identity: the key file's FIRST
+identity must be `AGE-SECRET-KEY-PQ-1…` (`age-keygen -pq`), older X25519 identities may follow
+it. A key file that begins with an X25519 identity, as every earlier release used, is refused at
+start, saying both ways:
+- a key file on disk: start the door ONCE with `--layers-reseal`; it keeps `<key>.before-hybrid`
+  and `<state>/.before-hybrid-<time>/`, adds a hybrid identity on the key's first line and seals
+  every file to it;
+- a key handed over in memory (under `/run`, `/var/run`, `/dev/shm`, `$XDG_RUNTIME_DIR` or
+  `$CREDENTIALS_DIRECTORY`, or on Linux on `tmpfs`/`ramfs` or a file system the door cannot
+  identify): `--layers-reseal` is REFUSED there and changes nothing, since the new identity would
+  be lost when the unit stops. With age 1.3.0 or newer (`-pq` arrived there), run
+  `age-keygen -pq -o new.key`, put its line first in the STORED key with the old identity after
+  it, store that, delete `new.key`, and start once with `--layers-reseal` (which then warns once,
+  naming the public recipient the STORED key must begin with).
+
+Going back to 0.8.2: the key and the program change together, since 0.8.2 cannot read a hybrid
+key. A key file on disk: restore `<key>.before-hybrid`. A key held in memory has no
+`.before-hybrid` copy: keep the old stored credential and put it back. Either way, stop the
+door, then move everything else in `<state>/` out first (it is sealed to the hybrid key, which
+0.8.2 cannot open; moving the copy over it stops on folders that are not empty, and merging
+leaves files that keep 0.8.2 from starting), and only then move the copy back:
+
+```sh
+S=<state>
+mkdir "$S.after-hybrid"
+find "$S" -mindepth 1 -maxdepth 1 ! -name '.before-hybrid-*' ! -name host.lock -exec mv {} "$S.after-hybrid/" \;
+B=$(ls -d "$S"/.before-hybrid-* | tail -1)
+find "$B" -mindepth 1 -maxdepth 1 -exec mv {} "$S/" \;
+rmdir "$B"
+```
+
+Entries written after the upgrade stay in `<state>.after-hybrid`, and the old release does not
+have them.
+Also from 0.14.1: `last=` reads and a byte bound on answers. From 0.14.2: feeds as RSS 2.0
+(`as=application/rss+xml` on `urn:layer:{layer}:graph`); a write's feed event can be read at once
+(ledger #5495); and a full hourly limit on the public join or the enrollment lobby is now a
+retry-after refusal, HTTP 429 instead of 503, so a client that retries only on 503 must handle
+429 too. The workspace's test-only `age` moves to 0.13.0
+with `legacy`. A MINOR, not a patch: an existing deployment's door stops starting until an
+operator acts, which is a break in what a running install does on upgrade.
+
 **`ikigai-web` `?description` lists what the door accepts** (ledger #5424): a write is
 listed under `post` and `put`, and `patch` where the caller may also read. Inputs the door supplies (`received`, `client`,
 `principal`, `content-type`) are left out, and the responses include 409, 412 and the other

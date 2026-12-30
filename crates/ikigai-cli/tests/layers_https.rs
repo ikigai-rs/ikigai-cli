@@ -82,12 +82,12 @@ fn ok(out: Output, what: &str) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
-/// A throwaway age identity at `path`, as `age-keygen -o` writes one: the key the layer host
+/// A throwaway age identity at `path`, as `age-keygen -pq -o` writes one: the key the layer host
 /// seals its state to (ikigai-layers 0.3.0, ledger #2011). Kept when it is already there, so a
 /// restarted door opens what the first one sealed.
 fn mint_key(path: &Path) {
     if !path.exists() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         std::fs::write(
             path,
             age::secrecy::ExposeSecret::expose_secret(&identity.to_string()),

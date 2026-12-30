@@ -329,6 +329,9 @@ mod tests {
 
     fn write_key(dir: &Path) -> PathBuf {
         use age::secrecy::ExposeSecret;
+        // The space store (ikigai-encrypt 0.6) reads X25519 identities only; age 0.13
+        // deprecates generating one.
+        #[allow(deprecated)]
         let identity = age::x25519::Identity::generate();
         let path = dir.join(SPACE_KEY_FILE);
         std::fs::write(&path, format!("{}\n", identity.to_string().expose_secret())).unwrap();
