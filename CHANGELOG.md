@@ -3,7 +3,7 @@
 ## Unreleased
 
 **⚠ A door with layers will NOT start on this version until a one-time step is done**
-(ledger #5505). `ikigai serve quic://` now hosts layers through ikigai-layers 0.14.1 (from
+(ledger #5505). `ikigai serve quic://` now hosts layers through ikigai-layers 0.14.2 (from
 0.13.0), which seals layer state only to a post-quantum hybrid identity: the key file's FIRST
 identity must be `AGE-SECRET-KEY-PQ-1…` (`age-keygen -pq`), older X25519 identities may follow
 it. A key file that begins with an X25519 identity, as every earlier release used, is refused at
@@ -18,8 +18,11 @@ start, saying both ways:
   that, and start once with `--layers-reseal`.
 
 Going back: restore both copies (`<key>.before-hybrid`, `<state>/.before-hybrid-<time>/`).
-Also from 0.14.1: `last=` reads, a byte bound on answers, feeds as RSS 2.0. (0.14.2 with the
-fix for ledger #5495 is not on crates.io yet.) The workspace's test-only `age` moves to 0.13.0
+Also from 0.14.1: `last=` reads and a byte bound on answers. From 0.14.2: feeds as RSS 2.0
+(`as=application/rss+xml` on `urn:layer:{layer}:graph`); a write's feed event can be read at once
+(ledger #5495); and a full hourly limit on the public join or the enrollment lobby is now a
+retry-after refusal, HTTP 429 instead of 503, so a client that retries only on 503 must handle
+429 too. The workspace's test-only `age` moves to 0.13.0
 with `legacy`. A MINOR, not a patch: an existing deployment's door stops starting until an
 operator acts, which is a break in what a running install does on upgrade.
 

@@ -3828,9 +3828,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-layers"
-version = "0.14.1"
+version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c48a8ed175800e89acdda2097bd89ef8de4a6b1963dc124ae7c79fc34d0b3d4"
+checksum = "6783b7d0bbc652689d95ca1f6f29a48ce88c47217a0a449a452e8717119cf635"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
