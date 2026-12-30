@@ -470,7 +470,7 @@ pub(crate) fn open(
                 other => other,
             };
             let mut resp = error_resp(config, &e);
-            if config.error_body == ErrorBody::Text && matches!(e, ikigai_core::Error::Denied(_)) {
+            if config.error_body != ErrorBody::Json && matches!(e, ikigai_core::Error::Denied(_)) {
                 resp.body = format!("an event stream needs `{CAP_LISTEN}`").into_bytes();
             }
             return refuse(resp);

@@ -155,7 +155,7 @@ fn intake_error(
 ) -> http::Response<HttpDoorBody> {
     if resp.status == 413 {
         // Before admission, only the built-in page and global policy are safe.
-        resp = crate::error_page::negotiate_builtin(resp, head);
+        resp = crate::error_page::negotiate_builtin(resp, head, shared.config.error_body);
         crate::apply_edge_policy(&mut resp, &shared.config, head, None);
     }
     render(resp)

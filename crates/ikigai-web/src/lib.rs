@@ -32,7 +32,8 @@
 //!   `Unavailable`→503, `RetryAfter`→429 with `Retry-After`, `OverBudget`→422, `Refused`→502,
 //!   `Unsupported`→405 with `Allow` (a verb) or 501 (a facility), else 500. The body is the message as
 //!   `text/plain`, or a typed JSON object (see [`error_json`]) when [`EdgeConfig::error_body`]
-//!   asks for [`ErrorBody::Json`]. A plain-text error is a minimal HTML page for a client that
+//!   asks for [`ErrorBody::Json`], or per request under [`ErrorBody::ByAccept`] (JSON to a
+//!   program that prefers it, words to a page and to htmx). A plain-text error is a minimal HTML page for a client that
 //!   asks for `text/html` over `text/plain` (a browser), with `Vary: Accept` either way; a
 //!   door writes that page itself with [`EdgeConfig::error_page`] ([`ErrorPageFn`]).
 //! - **response headers from an endpoint**: an endpoint that needs `Set-Cookie`,
@@ -645,6 +646,9 @@ pub struct EdgeConfig {
     /// that names `text/html` in `Accept` and prefers it to `text/plain` (a browser
     /// navigating), and every such answer carries `Vary: Accept`. A JSON body is left as it is.
     /// [`error_page`](Self::error_page) lets the door write that page itself.
+    ///
+    /// [`ErrorBody::ByAccept`] chooses per request instead: JSON to a client that prefers it,
+    /// the page to a browser, the sentence to htmx and to anyone else (ledger #5417).
     pub error_body: ErrorBody,
     /// The door's own page for an error a browser asked for as a page — see [`ErrorPageFn`].
     /// `None` (the default) answers the minimal page, exactly as before the hook existed.
@@ -675,6 +679,16 @@ pub enum ErrorBody {
     Text,
     /// The typed object of [`error_json`], as `application/json`.
     Json,
+    /// Chosen per request from its `Accept` (ledger #5417), for a door that serves pages and
+    /// an API from the same addresses. A client that names `application/json` and wants
+    /// nothing more (a tie goes to JSON, except with a named `text/html`) gets the
+    /// JSON body [`Json`](Self::Json) answers with, field for field; a refusal the door makes
+    /// itself, which has no kernel error, gets `{"kind","class","message"}` with `kind` its
+    /// status's reason phrase in kebab case (`method-not-allowed`). Anyone else gets the
+    /// sentence of [`Text`](Self::Text), as a page to a browser that asks for HTML, and as
+    /// `text/plain` to htmx (`HX-Request: true`), whatever its `Accept`. Every such answer
+    /// carries `Vary: Accept`. Off unless chosen: [`Text`](Self::Text) stays the default.
+    ByAccept,
 }
 
 /// A typed kernel error as the JSON object [`ErrorBody::Json`] answers with.
@@ -1483,6 +1497,10 @@ struct Resp {
     refusal: Option<Refusal>,
     /// The failure class of the error or refusal ([`ErrorView::class`]).
     class: Option<FailureClass>,
+    /// The JSON body [`ErrorBody::Json`] would carry for this refusal, kept beside the sentence
+    /// so [`ErrorBody::ByAccept`] can answer either ([`error_page::negotiate`]). `None` for a
+    /// refusal the door makes itself, which is given a JSON body from its status and sentence.
+    json: Option<String>,
     /// An answer to HEAD: the head GET would carry, `Content-Length` included, and no
     /// content (RFC 9110 §9.3.2). Set once, by [`into_head`](Self::into_head), after the answer
     /// is complete, so every path that builds a body builds GET's and none has to know the
@@ -1527,6 +1545,7 @@ impl Resp {
             error: None,
             refusal: None,
             class: None,
+            json: None,
             head_only: false,
             stream: None,
         }
@@ -2822,19 +2841,22 @@ fn tombstoned(shared: &Shared, key: &TombstoneKey) -> bool {
 /// [`ErrorBody::Json`], as `{"kind":"rate-limited","message":…,"retry_after":…}`.
 fn rate_limited(config: &EdgeConfig, limited: &source_limit::Limited) -> Resp {
     let retry_after = limited.retry_after_secs();
+    let json = serde_json::json!({
+        "kind": "rate-limited",
+        "message": limited.message(),
+        "retry_after": retry_after,
+    })
+    .to_string();
     let mut resp = match config.error_body {
         ErrorBody::Json => Resp {
             content_type: "application/json".to_string(),
-            body: serde_json::json!({
-                "kind": "rate-limited",
-                "message": limited.message(),
-                "retry_after": retry_after,
-            })
-            .to_string()
-            .into_bytes(),
+            body: json.into_bytes(),
             ..Resp::status(429, "Too Many Requests")
         },
-        ErrorBody::Text => Resp::text(429, "Too Many Requests", &limited.message()),
+        ErrorBody::Text | ErrorBody::ByAccept => Resp {
+            json: Some(json),
+            ..Resp::text(429, "Too Many Requests", &limited.message())
+        },
     };
     resp.headers
         .push(("Retry-After".to_string(), retry_after.to_string()));
@@ -3358,7 +3380,10 @@ fn error_resp_allowing(config: &EdgeConfig, e: &ikigai_core::Error, allow: Optio
             body: error_json(e).into_bytes(),
             ..Resp::status(status, reason)
         },
-        ErrorBody::Text => Resp::text(status, reason, &format!("{e}")),
+        ErrorBody::Text | ErrorBody::ByAccept => Resp {
+            json: Some(error_json(e)),
+            ..Resp::text(status, reason, &format!("{e}"))
+        },
     };
     if let Some(seconds) = retry_after_seconds(e) {
         resp.headers
