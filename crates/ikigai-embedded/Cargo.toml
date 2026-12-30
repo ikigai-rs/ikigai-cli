@@ -183,7 +183,7 @@ ikigai-ipc = { path = "../ikigai-ipc", version = "0.8.2", optional = true }
 
 [dev-dependencies]
 # `tests/layer_door.rs` and `layers.rs`'s own tests mint a throwaway age identity, the key a layer
-# host (ikigai-layers 0.3.0) seals its state to, as `age-keygen -o` would.
+# host (ikigai-layers 0.14) seals its state to: a hybrid one, as `age-keygen -pq` would.
 age = { workspace = true }
 # What "done" means for a module, as one test — run here over the two kernels this crate
 # COMPOSES (`kernel()` and `kernel_for()`), not over a module's own space. See

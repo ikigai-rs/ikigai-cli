@@ -106,8 +106,8 @@ fn fingerprint(cert: &Path) -> String {
 
 /// A throwaway age identity at `path`, as `age-keygen -o` writes one: the key the layer host
 /// seals its state to (ikigai-layers 0.3.0, ledger #2011).
-fn mint_key(path: &Path) -> age::x25519::Identity {
-    let identity = age::x25519::Identity::generate();
+fn mint_key(path: &Path) -> age::pq::Identity {
+    let identity = age::pq::Identity::generate();
     write(
         path.to_path_buf(),
         age::secrecy::ExposeSecret::expose_secret(&identity.to_string()),
@@ -1491,7 +1491,7 @@ fn holding(state: &Path, text: &str) -> Vec<PathBuf> {
 /// What a host before ikigai-layers 0.3.0 left: open every sealed file under `state` with
 /// `identity` and write it back in the clear (a feed line at a time), and no key check. Only
 /// channel layers are used where this is called, so no tuple is renamed.
-fn unseal_all(state: &Path, identity: &age::x25519::Identity) {
+fn unseal_all(state: &Path, identity: &age::pq::Identity) {
     use base64::Engine;
     const MAGIC: &[u8] = b"age-encryption.org/v1";
     std::fs::remove_file(state.join("key-check.age")).unwrap();

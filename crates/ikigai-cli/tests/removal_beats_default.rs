@@ -482,7 +482,7 @@ fn a_token_bound_to_a_removed_client_is_refused_under_a_default() {
     let key = home.join("state.key");
     write(
         key.clone(),
-        age::secrecy::ExposeSecret::expose_secret(&age::x25519::Identity::generate().to_string()),
+        age::secrecy::ExposeSecret::expose_secret(&age::pq::Identity::generate().to_string()),
     );
     #[cfg(unix)]
     std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
