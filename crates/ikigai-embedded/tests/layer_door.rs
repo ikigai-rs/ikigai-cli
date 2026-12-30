@@ -155,10 +155,10 @@ fn a_layer_door_binds_the_layer_spaces_and_nothing_else() {
     }
 
     let before = listing(&files);
-    // The state is sealed at rest (ikigai-layers 0.3.0): a throwaway key, as `age-keygen -o`.
+    // The state is sealed at rest (ikigai-layers 0.3.0): a throwaway key, as `age-keygen -pq -o`.
     std::fs::write(
         scratch.join("state.key"),
-        age::secrecy::ExposeSecret::expose_secret(&age::x25519::Identity::generate().to_string()),
+        age::secrecy::ExposeSecret::expose_secret(&age::pq::Identity::generate().to_string()),
     )
     .unwrap();
     #[cfg(unix)]
@@ -226,7 +226,7 @@ fn a_feed_layer_opens_and_serves_its_two_concept_scheme() {
     write(config.join("layers/scheme.ttl"), scheme);
     write(
         scratch.join("state.key"),
-        age::secrecy::ExposeSecret::expose_secret(&age::x25519::Identity::generate().to_string()),
+        age::secrecy::ExposeSecret::expose_secret(&age::pq::Identity::generate().to_string()),
     );
     #[cfg(unix)]
     std::fs::set_permissions(
