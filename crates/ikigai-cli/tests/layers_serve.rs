@@ -38,9 +38,12 @@ impl Drop for Door {
     }
 }
 
-/// A scratch home unique to this case and process, with an empty config home.
+/// A scratch home unique to this case and process, with an empty config home. Under Cargo's
+/// target folder, not the system's temporary one: where `/tmp` is tmpfs, the guard against an
+/// upgrade in memory (ledger #5505) would refuse the upgrade tests' own key there.
 fn scratch(case: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("iki-ls-{}-{case}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("iki-ls-{}-{case}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(config_home(&dir)).expect("scratch config home");
     dir
@@ -1933,25 +1936,167 @@ fn layers_reseal_refuses_to_upgrade_a_key_handed_over_in_memory() {
     let state_before = snapshot(state);
     let runtime_before = snapshot(&runtime);
 
+    // Twice in a row: a second attempt finds what the first left, which is nothing.
+    for attempt in ["first", "second"] {
+        let (code, stderr) = start_or_refuse_env(
+            home,
+            certs,
+            &["--layers-state", s, "--layers-key", k, "--layers-reseal"],
+            &[("XDG_RUNTIME_DIR", runtime.as_path())],
+        )
+        .expect_err("an in-memory key must not be upgraded in place");
+        assert_ne!(code, 0, "{attempt}: {stderr}");
+        for says in [
+            "--layers-reseal refused",
+            "nothing was changed",
+            "$XDG_RUNTIME_DIR",
+            "age-keygen -pq",
+            "STORED key",
+        ] {
+            assert!(stderr.contains(says), "{attempt}: {says}: {stderr}");
+        }
+        assert_eq!(
+            std::fs::read(key).unwrap(),
+            key_before,
+            "{attempt}: the key"
+        );
+        assert_eq!(snapshot(state), state_before, "{attempt}: the state");
+        assert_eq!(snapshot(&runtime), runtime_before, "{attempt}: no copy");
+    }
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// How a test names the key it hands the door.
+enum Named {
+    /// `--layers-key <path>`.
+    Flag(PathBuf),
+    /// `layers.key = "<path>"` in the config home's `config.toml`, and no flag.
+    Config(PathBuf),
+}
+
+/// The 0.13.0 state with its X25519 key under `<home>/runtime` (named as `$XDG_RUNTIME_DIR`),
+/// reached by `name(home, key)`: a `--layers-reseal` start is refused and changes nothing.
+fn refused_in_memory(case: &str, name: impl FnOnce(&Path, &Path) -> Named) {
+    let old = state_as_013_wrote_it(case, |home| {
+        home.join("runtime").join("ikigai").join("layers.key")
+    });
+    let (home, certs, key, state) = (&old.home, &old.certs, &old.key, &old.state);
+    let runtime = home.join("runtime");
+    let s = state.to_str().unwrap();
+    let key_before = std::fs::read(key).unwrap();
+    let state_before = snapshot(state);
+    let named = name(home, key);
+    let named_path = match &named {
+        Named::Flag(p) | Named::Config(p) => p.clone(),
+    };
+    let mut flags = vec!["--layers-state", s, "--layers-reseal"];
+    let given = named_path.to_str().unwrap().to_string();
+    match &named {
+        Named::Flag(_) => flags.extend(["--layers-key", given.as_str()]),
+        Named::Config(p) => write(
+            config_home(home).join("config.toml"),
+            &format!("layers.key = \"{}\"\n", p.display()),
+        ),
+    }
     let (code, stderr) = start_or_refuse_env(
         home,
         certs,
-        &["--layers-state", s, "--layers-key", k, "--layers-reseal"],
+        &flags,
         &[("XDG_RUNTIME_DIR", runtime.as_path())],
     )
-    .expect_err("an in-memory key must not be upgraded in place");
+    .expect_err("a key reached in memory must not be upgraded in place");
     assert_ne!(code, 0, "{stderr}");
     for says in [
         "--layers-reseal refused",
         "nothing was changed",
         "$XDG_RUNTIME_DIR",
-        "age-keygen -pq",
-        "STORED key",
     ] {
-        assert!(stderr.contains(says), "{says}: {stderr}");
+        assert!(stderr.contains(says), "{case}: {says}: {stderr}");
     }
-    assert_eq!(std::fs::read(key).unwrap(), key_before, "the key file");
-    assert_eq!(snapshot(state), state_before, "the state directory");
-    assert_eq!(snapshot(&runtime), runtime_before, "no copy beside the key");
+    assert_eq!(std::fs::read(key).unwrap(), key_before, "{case}: the key");
+    assert_eq!(snapshot(state), state_before, "{case}: the state");
+    assert!(!before_hybrid(&named_path).exists(), "{case}: no copy");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// ledger #5505: the guard follows links. A link outside the memory folder, absolute or
+/// relative, and a linked parent folder all resolve into it, and are refused.
+#[cfg(unix)]
+#[test]
+fn layers_reseal_refuses_a_link_into_a_memory_folder() {
+    use std::os::unix::fs::symlink;
+    refused_in_memory("abs-link", |home, key| {
+        let link = home.join("abs.key");
+        symlink(key, &link).unwrap();
+        Named::Flag(link)
+    });
+    refused_in_memory("rel-link", |home, _| {
+        let link = home.join("rel.key");
+        symlink("runtime/ikigai/layers.key", &link).unwrap();
+        Named::Flag(link)
+    });
+    refused_in_memory("parent-link", |home, key| {
+        let keys = home.join("keys");
+        symlink(key.parent().unwrap(), &keys).unwrap();
+        Named::Flag(keys.join("layers.key"))
+    });
+}
+
+/// ledger #5505: the guard holds for a key named by `layers.key` in the configuration, not
+/// only by the flag.
+#[test]
+fn layers_reseal_refuses_an_in_memory_key_named_in_the_configuration() {
+    refused_in_memory("config-key", |_, key| Named::Config(key.to_path_buf()));
+}
+
+/// ledger #5505: on Linux, a key on tmpfs outside every named folder is refused by its file
+/// system. It needs a writable tmpfs that is not under `/run`, `/var/run`, `/dev/shm` or the
+/// runtime folder; where the machine has none, the test says so and checks nothing more (the
+/// unit test `a_file_system_that_cannot_be_told_counts_as_memory` covers `statfs` itself).
+#[cfg(target_os = "linux")]
+#[test]
+fn layers_reseal_refuses_a_key_on_tmpfs_outside_the_named_folders() {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let named = ["/run", "/var/run", "/dev/shm"];
+    let candidate = mounts
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (_, at, kind) = (f.next()?, f.next()?, f.next()?);
+            (kind == "tmpfs").then(|| PathBuf::from(at))
+        })
+        .filter(|at| !named.iter().any(|n| at.starts_with(n)))
+        .find(|at| {
+            let probe = at.join(format!("iki-5505-probe-{}", std::process::id()));
+            let made = std::fs::create_dir(&probe).is_ok();
+            let _ = std::fs::remove_dir(&probe);
+            made
+        });
+    let Some(tmpfs) = candidate else {
+        eprintln!("no writable tmpfs outside the named folders here: nothing to check");
+        return;
+    };
+    let old = state_as_013_wrote_it("tmpfs", |home| home.join("unused.key"));
+    let (home, certs, state) = (&old.home, &old.certs, &old.state);
+    let dir = tmpfs.join(format!("iki-5505-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = dir.join("layers.key");
+    std::fs::copy(&old.key, &key).unwrap();
+    let key_before = std::fs::read(&key).unwrap();
+    let state_before = snapshot(state);
+    let (s, k) = (state.to_str().unwrap(), key.to_str().unwrap());
+    let refused = start_or_refuse_env(
+        home,
+        certs,
+        &["--layers-state", s, "--layers-key", k, "--layers-reseal"],
+        &[],
+    );
+    let key_after = std::fs::read(&key).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (code, stderr) = refused.expect_err("a key on tmpfs must not be upgraded in place");
+    assert_ne!(code, 0, "{stderr}");
+    assert!(stderr.contains("on tmpfs"), "{stderr}");
+    assert_eq!(key_after, key_before, "the key");
+    assert_eq!(snapshot(state), state_before, "the state");
     let _ = std::fs::remove_dir_all(home);
 }
