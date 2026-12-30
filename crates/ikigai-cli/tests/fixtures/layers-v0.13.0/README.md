@@ -10,19 +10,29 @@ ikigai-layers 0.13.0 left on disk, used to start this door on it.
 
 ## How it was made
 
-Copied unchanged from ikigai-layers' `tests/fixtures/older/v0.13.0/`, as published in the
-ikigai-layers 0.14.2 crate (tag `v0.14.2`). There it was made, from the repository root of
-ikigai-layers at tag `v0.14.2`, by:
+Generated with ikigai-layers' own fixture generator at tag `v0.14.2`, with the participants
+given neutral names (`alice`, `carol`, `dave`). In a clone of ikigai-layers at `v0.14.2`:
 
-    tests/fixtures/older/generate.sh 0.13.0
+1. in `tests/fixtures/older/generate_fixture.rs`, the participants are named `alice` and
+   `carol`, and the machine participant's helper `alice_gonk()`;
+2. in `tests/fixtures/older/generate.sh`, one line after `src=...` (once the 0.13.0 crate is
+   unpacked) renames them in that release's `tests/common/mod.rs`:
 
-which downloads `ikigai-layers-0.13.0.crate` from crates.io, adds
-`tests/fixtures/older/generate_fixture.rs` to its tests and runs it with 0.13.0's own test
-helpers: two messages in `talk` (one by `bobby` with the body `canary-body-2011`, one by
-`brian`), two offers in `tasks-bobby` and one take.
+       sed -i.orig -e 's/<old>/alice/g; s/<Old>/Alice/g; ...' "$src/tests/common/mod.rs"
 
-The participant and layer names (`bobby`, `brian`, the machine participant the generator calls
-`gonk`, and the layers `talk`, `talk-bobby`, `notes`, `tasks-bobby`) are the generator's own.
-Regenerating it with renamed, neutral participants was not done: that needs an edited copy of
-0.13.0's test helpers, and it was left for lack of time. The configuration the test writes
-beside it (`write_config` in ikigai-layers' `tests/common/mod.rs`) uses the same names.
+   (the three participant names of 0.13.0's helpers become `alice`, `carol` and `dave`, in
+   lower, title and upper case);
+3. from the repository root:
+
+       tests/fixtures/older/generate.sh 0.13.0
+
+   which downloads `ikigai-layers-0.13.0.crate` from crates.io, adds the generator to its tests
+   and runs it with 0.13.0's own (renamed) test helpers: two messages in `talk` (one by `alice`
+   with the body `canary-body-2011`, one by `carol`), two offers in `tasks-alice` and one take;
+4. `tests/fixtures/older/v0.13.0/state.key` and `state/` were copied here unchanged.
+
+The layers are `talk`, `talk-alice`, `notes` and `tasks-alice`; the machine participant the
+generator calls `gonk`. The configuration the test writes beside it (`write_config` in
+0.13.0's `tests/common/mod.rs`, renamed the same way) uses the same names.
+
+`.gitattributes` marks `state/**` as `-text`, so git never rewrites a sealed file.
