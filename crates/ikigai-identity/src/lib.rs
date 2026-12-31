@@ -14,7 +14,9 @@
 //! This is part 2 of 4. Part 1 moved the files, certificates and grants; part 2 the people
 //! and passkeys in `clients.json` and their migration ([`people`]), `passkeys.log`
 //! ([`passkeys_log`]), invites ([`invite`]) and the operator's passkey commands
-//! ([`operator`]). Sessions follow, and add fields to [`Host`].
+//! ([`operator`]). Part 3 so far moves the session table, `sessions.json` and its format step,
+//! sealed challenges and the session proof ([`sessions`]); the ceremonies, `authenticate` and the
+//! sign-outs follow, and add fields to [`Host`].
 
 #![forbid(unsafe_code)]
 
@@ -38,11 +40,13 @@ pub mod migration;
 pub mod operator;
 pub mod passkeys_log;
 pub mod people;
+pub mod sessions;
 
 pub use error::{IdentityError, Unrecorded};
 pub use operator::{GrantDiff, Which};
 pub use passkeys_log::GrantLogLine;
 pub use people::{Passkey, Person};
+pub use sessions::{Purpose, SessionStore};
 
 /// Everything a host decides about its identity files.
 #[derive(Clone)]

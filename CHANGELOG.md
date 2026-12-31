@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+**`ikigai-identity`, part 3 of 4: sessions, first half** (ledger #5517). Copied without change
+from `ikigai-gonk` at `457bccd6`: `sessions.json` and its step from format 1 to 2 with its
+one-time backup (`sessions::SessionStore::open`, `Host::sessions_backup`), the write that marks
+the table unsaved when it fails or when the file was there at start and could not be read
+(`SessionStore::sessions_unsaved`, gonk's ledger #5514), sealed challenges and proof nonces
+(`challenge`, `check_challenge`, `answer_challenge`, `proof_nonce`), and the session proof
+(`proof_message`, `proof_key_of`, `proof_verifies`, `proven`, `bound`, `session_id`). One change
+that is not a copy: a random draw that comes back all zeros is refused (an invite code, a new
+person id, a challenge's seal key and nonce). The ceremonies (`register`, `login`, `reassert`,
+`add_grant`), `authenticate`, the sign-outs, `AuditSink`, `Site` and `Bounds` are not moved yet.
+Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace changes.
+
 **`ikigai-identity`, part 2 of 4: people, passkeys and invites** (ledger #5516). Copied
 without change from `ikigai-gonk` at `4d5d4d6f`: people and passkeys in `clients.json` and the
 people migration with its backups (`people::migrate`, `checked_passkeys`, …), `passkeys.log`

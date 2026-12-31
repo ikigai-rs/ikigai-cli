@@ -386,6 +386,22 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 pub(crate) fn random_b64(host: &Host, bytes: usize) -> Result<String, IdentityError> {
     use base64::Engine;
     let mut buf = vec![0u8; bytes];
-    host.random.fill(&mut buf).map_err(IdentityError::Random)?;
+    fill_random(host, &mut buf)?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf))
+}
+
+/// The sentence a draw that came back all zeros is refused with.
+pub(crate) const ZERO_RANDOM: &str = "the random source returned only zero bytes";
+
+/// Fill `buf` from the host's source, and refuse a buffer that comes back all zeros.
+///
+/// ★ Not a copy (ledger #5517): the owner asked that every code, token and challenge the
+/// library draws refuse an all-zero buffer, the shape of a source that returned `Ok` without
+/// filling it ([`Random::fill`](crate::Random::fill)'s buffer arrives zeroed).
+pub(crate) fn fill_random(host: &Host, buf: &mut [u8]) -> Result<(), IdentityError> {
+    host.random.fill(buf).map_err(IdentityError::Random)?;
+    if !buf.is_empty() && buf.iter().all(|b| *b == 0) {
+        return Err(IdentityError::Random(ZERO_RANDOM.to_string()));
+    }
+    Ok(())
 }

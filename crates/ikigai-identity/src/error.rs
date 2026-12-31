@@ -71,6 +71,12 @@ pub enum IdentityError {
     },
     /// An invite code that was never issued, or has been used.
     InviteInvalid,
+    /// A challenge or proof nonce this server did not seal, or one already answered.
+    ChallengeNotIssued,
+    /// A challenge past its expiry, or sealed for another ceremony.
+    ChallengeExpiredOrOther,
+    /// The session table's lock was poisoned by a panic.
+    StatePoisoned,
     /// An invite whose entry names no grant.
     InviteNamesNoGrant,
     /// An invite past its expiry (spent by the attempt).
@@ -256,6 +262,13 @@ impl fmt::Display for IdentityError {
                 f,
                 "grant `{grant}` is unknown or grants no scopes (check grants.json)"
             ),
+            IdentityError::ChallengeNotIssued => f.write_str(
+                "that challenge was not issued here, or has already been answered",
+            ),
+            IdentityError::ChallengeExpiredOrOther => {
+                f.write_str("that challenge has expired or was issued for another ceremony")
+            }
+            IdentityError::StatePoisoned => f.write_str("passkey state poisoned"),
             IdentityError::InviteInvalid => f.write_str(
                 "this invite is not valid — it was never issued, or it has been used",
             ),
