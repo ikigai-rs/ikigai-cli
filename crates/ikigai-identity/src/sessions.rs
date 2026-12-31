@@ -3207,4 +3207,37 @@ mod tests {
             .expect("a git reader's session outlives 12 h");
         assert_eq!(who.expires, 1_000 + 240 * 3_600);
     }
+
+    #[test]
+    fn a_passkey_from_another_relying_party_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(dir.path(), Bounds::default(), 0);
+        std::fs::write(
+            rp.host.clients_json(),
+            json!({"passkeys": {"ZWxzZXdoZXJl": {
+                "grants": ["brian"], "label": "elsewhere", "public_key": "AAAA",
+                "rp_id": "gonk.example.org"
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let challenge = rp.challenge(Purpose::Login, 10).unwrap();
+        let body = json!({
+            "challenge": challenge,
+            "id": "ZWxzZXdoZXJl",
+            "authenticatorData": "AAAA",
+            "clientDataJSON": "AAAA",
+            "signature": "AAAA",
+        });
+        let site = Site::local(&rp.host, 1060);
+        let refused = rp
+            .login(&site, body.to_string().as_bytes(), 11)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            refused.contains("registered for the site `gonk.example.org`")
+                && refused.contains("only at the site it was registered for"),
+            "{refused}"
+        );
+    }
 }
