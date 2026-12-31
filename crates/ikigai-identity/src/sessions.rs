@@ -17,9 +17,11 @@ use serde_json::{json, Map, Value};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+use crate::bounds::split_past_write;
 use crate::files::{fill_random, pretty, sha256_hex, write_private};
+use crate::files::{read_grants, scopes_for_grant};
 use crate::passkeys_log::{encoded, LogClass};
-use crate::people::read_passkeys;
+use crate::people::{read_passkeys, Passkey};
 use crate::{Host, IdentityError};
 
 pub use crate::bounds::READ_ONLY_SESSION_SECONDS;
@@ -229,13 +231,103 @@ struct AuditLine<'a> {
     why: Option<&'a str>,
 }
 
+/// How stale the file's `last_seen` may be before a request writes it again. A restart can
+/// only make the idle bound end a session this much SOONER, never later.
+const SEEN_WRITE_SECONDS: u64 = 60;
+
+/// A signed-in identity, as a page or the capability function sees it (gonk's `Identity`).
+#[derive(Debug, Clone)]
+pub struct Authenticated {
+    /// The enrollment.
+    pub enrolled: Passkey,
+    /// The grant's scopes, resolved now: once the write bound has passed, only those that read
+    /// and a store budget ([`split_past_write`]).
+    pub scopes: Vec<String>,
+    /// When the session ends at the latest (the absolute bound), in seconds since the epoch.
+    /// It ends sooner if no request carries it for the idle bound.
+    pub expires: u64,
+    /// When the session's write lapses (the write bound), in seconds since the epoch: never
+    /// later than `expires`.
+    pub write_expires: u64,
+    /// The grant's scopes the write bound took from `scopes`, which a fresh sign-in by the same
+    /// passkey restores; empty before the write bound, and for a grant of reads and a store
+    /// budget only.
+    pub restore: Vec<String>,
+}
+
+impl Authenticated {
+    /// The seconds of write this session has left at `now`: 0 once the write bound has passed,
+    /// and for a session whose scopes change no state ([`split_past_write`] leaves nothing
+    /// behind: a read-only grant, reads plus a store budget, or write lapsed).
+    pub fn write_seconds(&self, now: u64) -> u64 {
+        if split_past_write(&self.scopes).1.is_empty() {
+            0
+        } else {
+            self.write_expires.saturating_sub(now)
+        }
+    }
+}
+
+/// Who a passkey request says is signed in: a session token a caller holds (the socket, a
+/// test, an older page), or what the HTTP door derives from the HttpOnly cookie a page cannot
+/// read — the request's own session, by its key, beside the principal.
+#[derive(Clone, Copy, Debug)]
+pub enum SignedIn<'a> {
+    /// A session token.
+    Token(&'a str),
+    /// The capability's principal (a passkey or person IRI), if any, and no session key.
+    /// ★ A principal says WHO, never WHICH session, so [`SessionStore::signed_in`] answers it
+    /// with no session at all.
+    Principal(Option<&'a str>),
+    /// The HTTP door's request (ledger #4363): the key of the session its cookie names (the
+    /// [`session_id`] of the token) and the principal the door stamped. It answers THAT
+    /// session only, never another device's session of the same person; a key whose
+    /// session's passkey the principal does not stand for answers nobody.
+    Session {
+        /// The session's key in the session table: the SHA-256 of its token, hex.
+        key: &'a str,
+        /// The capability's principal, if any.
+        principal: Option<&'a str>,
+    },
+}
+
+impl SignedIn<'_> {
+    /// The principal this names, if it names one: the door's ([`SignedIn::Principal`],
+    /// [`SignedIn::Session`]), never a token's.
+    pub fn principal(&self) -> Option<&str> {
+        match self {
+            SignedIn::Token(_) => None,
+            SignedIn::Principal(principal) | SignedIn::Session { principal, .. } => *principal,
+        }
+    }
+}
+
+/// The scopes a passkey holding `names` holds: the union of each grant's scopes, in
+/// first-seen order, through the same resolution, read once. Fail-closed as each is: one grant
+/// that does not resolve refuses the whole identity, never serves it the rest, so a grant
+/// deleted from `grants.json` is noticed rather than silently narrowed around.
+pub fn scopes_of_all(host: &Host, names: &[String]) -> Result<Vec<String>, IdentityError> {
+    if names.is_empty() {
+        return Err(IdentityError::NoGrantHeld);
+    }
+    let grants = read_grants(&host.grants_json())?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for name in names {
+        for scope in scopes_for_grant(host, &grants, name)? {
+            if seen.insert(scope.clone()) {
+                out.push(scope);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The most of `passkeys.log` one read takes, in bytes. A larger backlog is read over the next
 /// requests, a whole line at a time, so a huge file costs a bounded read per request.
 const LOG_READ_MAX: u64 = 1 << 20;
 
 impl Session {
-    // Used by `authenticate`, which lands with the rest of part 3 (ledger #5517).
-    #[allow(dead_code)]
     /// Why this session is over at `now`, or `None` while it is live.
     fn over(&self, now: u64, idle_seconds: u64) -> Option<&'static str> {
         if self.expires <= now {
@@ -711,6 +803,180 @@ impl SessionStore {
             },
         );
         ended
+    }
+
+    /// End EVERY session of the passkey `token` signs in as, this one included — "sign out
+    /// everywhere" (ledger #1824). Returns how many ended; `None` when `token` is no live
+    /// session, which ends nothing (a stranger's token names nobody to sign out).
+    pub fn logout_all(&self, token: &str, now: u64) -> Option<usize> {
+        let who = self.authenticate(token, now)?;
+        let credential = who.enrolled.credential_id;
+        let ended = {
+            let mut state = self.state.lock().ok()?;
+            let ended = state.end_sessions(&credential);
+            self.save(&mut state);
+            ended
+        };
+        self.audit(
+            AuditClass::Logout,
+            AuditLine {
+                op: "logout-all",
+                door: "http",
+                outcome: "ok",
+                credential: Some(&credential),
+                authenticated: true,
+                sessions: ended,
+                why: Some("logout-all"),
+            },
+        );
+        Some(ended)
+    }
+
+    /// The identity [`SignedIn`] names, re-resolved now. Only the one session it names has
+    /// its idle clock restarted.
+    pub fn signed_in(&self, who: SignedIn<'_>, now: u64) -> Option<Authenticated> {
+        match who {
+            SignedIn::Token(token) => self.authenticate(token, now),
+            // ★ A principal alone names no session ([`SignedIn::Principal`]).
+            SignedIn::Principal(_) => None,
+            SignedIn::Session { key, principal } => {
+                let credentials = principal.map(|p| self.credentials_of(p));
+                let credential = self.session_credential(key)?;
+                // The door stamped the principal from the same cookie, so they agree; if they
+                // ever did not, the request names nobody rather than a session it is not.
+                if credentials.is_some_and(|c| !c.contains(&credential)) {
+                    return None;
+                }
+                self.authenticate_key(key.to_string(), now)
+            }
+        }
+    }
+
+    /// The identity behind a session token, re-resolved NOW (gonk's `Passkeys::identity`): a
+    /// session whose passkey was removed from `clients.json`, or whose grant no longer
+    /// resolves, is no identity.
+    ///
+    /// ★ A session past either bound, or whose credential is not enrolled, is DELETED here,
+    /// not just refused, and so is every other session of a credential that is not enrolled:
+    /// nothing done to the files afterwards can bring one back. (A grant that no longer
+    /// resolves only refuses: a grant is authority, re-read on every request, and a session
+    /// holds authentication only.) A live session's idle clock restarts.
+    ///
+    /// The order is gonk's `identity_at`: the log tail; the end of a session past its idle
+    /// bound or stored end; the end of an unenrolled passkey's sessions; the grant's
+    /// resolution; the end past the absolute end the grant's lifetime gives; last the idle
+    /// clock.
+    pub fn authenticate(&self, token: &str, now: u64) -> Option<Authenticated> {
+        self.authenticate_key(sha256_hex(token.as_bytes()), now)
+    }
+
+    /// gonk's `identity_at`.
+    fn authenticate_key(&self, key: String, now: u64) -> Option<Authenticated> {
+        let bounds = self.host.bounds;
+        let (credential_id, issued, expires) = {
+            let mut state = self.state.lock().ok()?;
+            self.read_log(&mut state);
+            let Some(session) = state.sessions.get(&key) else {
+                self.save(&mut state);
+                return None;
+            };
+            if let Some(why) = session.over(now, bounds.idle_seconds()) {
+                let ended = state.sessions.remove(&key);
+                state.dirty = true;
+                self.save(&mut state);
+                drop(state);
+                self.audit(
+                    AuditClass::Logout,
+                    AuditLine {
+                        op: "session",
+                        door: "http",
+                        outcome: "ok",
+                        credential: ended.as_ref().map(|s| s.credential_id.as_str()),
+                        authenticated: true,
+                        sessions: 1,
+                        why: Some(why),
+                    },
+                );
+                return None;
+            }
+            let found = (
+                session.credential_id.clone(),
+                session.issued,
+                session.expires,
+            );
+            self.save(&mut state);
+            found
+        };
+        let Some(enrolled) = read_passkeys(&self.host).ok()?.get(&credential_id).cloned() else {
+            let ended = {
+                let mut state = self.state.lock().ok()?;
+                let ended = state.end_sessions(&credential_id);
+                self.save(&mut state);
+                ended
+            };
+            self.audit(
+                AuditClass::Logout,
+                AuditLine {
+                    op: "session",
+                    door: "http",
+                    outcome: "ok",
+                    credential: Some(&credential_id),
+                    authenticated: true,
+                    sessions: ended,
+                    why: Some("unenrolled"),
+                },
+            );
+            return None;
+        };
+        let scopes = scopes_of_all(&self.host, &enrolled.grants).ok()?;
+        // ★ The grant is re-read NOW, and so are both bounds: past the write bound only the
+        // read scopes (ledger #3815) and a store budget (ledger #4810) are left, and a grant
+        // with no read scope ends there.
+        let expires = expires.min(issued.saturating_add(bounds.lifetime(&scopes)));
+        let write_expires = expires.min(issued.saturating_add(bounds.write_seconds()));
+        let (scopes, restore) = if write_expires <= now {
+            split_past_write(&scopes)
+        } else {
+            (scopes, Vec::new())
+        };
+        {
+            let mut state = self.state.lock().ok()?;
+            if expires <= now {
+                let ended = state.sessions.remove(&key);
+                state.dirty |= ended.is_some();
+                self.save(&mut state);
+                drop(state);
+                if ended.is_some() {
+                    self.audit(
+                        AuditClass::Logout,
+                        AuditLine {
+                            op: "session",
+                            door: "http",
+                            outcome: "ok",
+                            credential: Some(&credential_id),
+                            authenticated: true,
+                            sessions: 1,
+                            why: Some("expired"),
+                        },
+                    );
+                }
+                return None;
+            }
+            // Gone if it ended while this request was reading the files: no identity then.
+            let session = state.sessions.get_mut(&key)?;
+            session.last_seen = session.last_seen.max(now);
+            if session.last_seen >= session.stored_seen.saturating_add(SEEN_WRITE_SECONDS) {
+                state.dirty = true;
+                self.save(&mut state);
+            }
+        }
+        Some(Authenticated {
+            enrolled,
+            scopes,
+            expires,
+            write_expires,
+            restore,
+        })
     }
 
     /// The credential id of the live session stored under `key`, without touching it.
@@ -1406,5 +1672,362 @@ mod tests {
         assert_eq!(store.credentials_of("urn:iki:gonk:passkey:zzz"), ["zzz"]);
         assert!(store.credentials_of("urn:iki:gonk:person:id:").is_empty());
         assert!(store.credentials_of("someone").is_empty());
+    }
+
+    // ---- gonk's `identity_at` tests, ported (ledger #5517) ----
+
+    use crate::bounds::{read_only, Bounds, READ_ONLY_SESSION_SECONDS, SESSION_SECONDS};
+    use crate::GrantName;
+
+    /// gonk's `Authority::Write` over `default`, enough of it for these tests: a read and a
+    /// write.
+    fn write_scopes() -> Vec<String> {
+        vec![
+            "urn:cap:ledger:read:default".to_string(),
+            "urn:cap:ledger:write:default".to_string(),
+        ]
+    }
+
+    /// A store over `dir` with gonk's values and `bounds`.
+    fn bounded(dir: &std::path::Path, bounds: Bounds, now: u64) -> SessionStore {
+        let mut host = gonk_host(dir);
+        host.keep_private().unwrap();
+        host.bounds = bounds;
+        SessionStore::open(host, now)
+    }
+
+    /// gonk's `session_as`: enroll a passkey `id` under `grant` (made with `scopes` if it is
+    /// not there) and open a session for it at `now`, straight into the table and the file,
+    /// as a sign-in writes it.
+    fn session_as(rp: &SessionStore, id: &str, grant: &str, scopes: &[String], now: u64) -> String {
+        let host = &rp.host;
+        if read_grants(&host.grants_json())
+            .map(|g| !g.contains_key(grant))
+            .unwrap_or(true)
+        {
+            crate::operator::put_grant(host, &GrantName::new(grant).unwrap(), scopes, false)
+                .unwrap();
+        }
+        let mut doc: Value = std::fs::read_to_string(host.clients_json())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| json!({}));
+        doc.as_object_mut()
+            .unwrap()
+            .entry("passkeys")
+            .or_insert(json!({}))[id] = json!({
+            "grants": [grant], "label": id, "public_key": "AAAA", "sign_count": 0
+        });
+        std::fs::write(host.clients_json(), doc.to_string()).unwrap();
+        let scopes = scopes_of_all(host, &[grant.to_string()]).unwrap();
+        let token = crate::files::random_b64(host, 32).unwrap();
+        let mut state = rp.state.lock().unwrap();
+        state.sessions.insert(
+            sha256_hex(token.as_bytes()),
+            Session {
+                credential_id: id.to_string(),
+                grants: vec![grant.to_string()],
+                issued: now,
+                expires: now + host.bounds.lifetime(&scopes),
+                last_seen: now,
+                stored_seen: now,
+                proof_key: None,
+            },
+        );
+        state.dirty = true;
+        rp.save(&mut state);
+        token
+    }
+
+    fn session_for(rp: &SessionStore, id: &str, now: u64) -> String {
+        session_as(rp, id, "brian", &write_scopes(), now)
+    }
+
+    fn principal_only_session_get(
+        rp: &SessionStore,
+        token: &str,
+        now: u64,
+    ) -> Option<Authenticated> {
+        let who = rp.authenticate(token, now)?;
+        let iri = rp.host.passkey_iri(&who.enrolled.credential_id);
+        rp.signed_in(SignedIn::Principal(Some(&iri)), now)
+    }
+
+    fn minutes(seconds: u64) -> String {
+        (seconds / 60).to_string()
+    }
+
+    fn hours(h: u64) -> String {
+        h.to_string()
+    }
+
+    #[test]
+    fn one_sessions_requests_do_not_keep_another_session_of_the_passkey_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(
+            dir.path(),
+            Bounds::parse("gonk.", None, Some(&minutes(600))).unwrap(),
+            0,
+        );
+        let a = session_for(&rp, "c2FtZQ", 1_000);
+        let b = session_for(&rp, "c2FtZQ", 1_010);
+        let mut now = 1_010;
+        while now < 1_010 + 3 * 600 {
+            now += 300;
+            assert!(rp.authenticate(&a, now).is_some(), "a is busy at {now}");
+            let _ = principal_only_session_get(&rp, &a, now);
+        }
+        assert!(rp.authenticate(&b, now).is_none());
+        assert!(rp.authenticate(&a, now).is_some(), "a stays signed in");
+    }
+
+    #[test]
+    fn the_session_answer_is_the_cookies_own_session_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let most = READ_ONLY_SESSION_SECONDS / 3600;
+        let rp = bounded(
+            dir.path(),
+            Bounds::parse(
+                "gonk.",
+                Some(&hours(most)),
+                Some(&minutes(READ_ONLY_SESSION_SECONDS)),
+            )
+            .unwrap(),
+            0,
+        );
+        let old = session_for(&rp, "c2FtZQ", 1_000);
+        let _new = session_for(&rp, "c2FtZQ", 1_000 + SESSION_SECONDS - 60);
+        let now = 1_000 + SESSION_SECONDS + 60;
+        let held = rp.authenticate(&old, now).expect("old reads on");
+        assert_eq!(held.write_seconds(now), 0, "old's write lapsed");
+        let told = principal_only_session_get(&rp, &old, now);
+        assert!(told.is_none(), "a principal alone names no session");
+        let iri = rp.host.passkey_iri("c2FtZQ");
+        let key = session_id(&old);
+        let own = rp
+            .signed_in(
+                SignedIn::Session {
+                    key: &key,
+                    principal: Some(&iri),
+                },
+                now,
+            )
+            .expect("old's own session");
+        assert_eq!(own.write_seconds(now), 0);
+        // A key whose passkey the principal does not stand for answers nobody.
+        let stranger = rp.host.passkey_iri("c3RyYW5nZXI");
+        assert!(rp
+            .signed_in(
+                SignedIn::Session {
+                    key: &key,
+                    principal: Some(&stranger),
+                },
+                now,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn write_lapses_at_twelve_hours_and_reads_run_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounds = Bounds::parse("gonk.", Some("240"), Some(&minutes(240 * 3600))).unwrap();
+        let rp = bounded(dir.path(), bounds, 1_000);
+        let token = session_as(&rp, "bWl4ZWQ", "mixed", &write_scopes(), 1_000);
+        let all = write_scopes();
+        let reads = vec!["urn:cap:ledger:read:default".to_string()];
+        let lapsed = vec!["urn:cap:ledger:write:default".to_string()];
+        let write = 1_000 + SESSION_SECONDS;
+        let mut now = 1_000;
+        while now < write - 300 {
+            now += 300;
+            let who = rp.authenticate(&token, now).expect("writes before 12 h");
+            assert_eq!(
+                who.scopes, all,
+                "every scope before the write bound, at {now}"
+            );
+            assert!(who.restore.is_empty());
+            assert_eq!(who.write_seconds(now), write - now);
+            assert_eq!(who.expires, 1_000 + 240 * 3_600);
+        }
+        let who = rp
+            .authenticate(&token, write)
+            .expect("still signed in at 12 h");
+        assert_eq!(
+            who.scopes, reads,
+            "only the read scopes past the write bound"
+        );
+        assert!(read_only(&who.scopes));
+        assert_eq!(who.restore, lapsed, "what a fresh sign-in restores");
+        assert_eq!(who.write_seconds(write), 0);
+        assert_eq!(who.expires, 1_000 + 240 * 3_600);
+
+        // gonk's `restart`: a new store over the same files.
+        let rp = SessionStore::open(rp.host.clone(), write + 3_600);
+        let who = rp
+            .authenticate(&token, 1_000 + 239 * 3_600)
+            .expect("reads to 240 h");
+        assert_eq!(who.scopes, reads);
+        assert!(rp.authenticate(&token, 1_000 + 240 * 3_600).is_none());
+    }
+
+    #[test]
+    fn a_write_only_grant_ends_at_the_write_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounds = Bounds::parse("gonk.", Some("240"), Some(&minutes(240 * 3600))).unwrap();
+        let rp = bounded(dir.path(), bounds, 1_000);
+        let writes = vec!["urn:cap:ledger:comment:default".to_string()];
+        let token = session_as(&rp, "Y29tbWVudA", "commenter", &writes, 1_000);
+        assert_eq!(bounds.lifetime(&writes), SESSION_SECONDS);
+        let write = 1_000 + SESSION_SECONDS;
+        let who = rp
+            .authenticate(&token, write - 1)
+            .expect("writes before 12 h");
+        assert_eq!(who.scopes, writes);
+        assert_eq!(who.expires, write);
+        assert_eq!(who.write_seconds(write - 1), 1);
+        assert!(
+            rp.authenticate(&token, write).is_none(),
+            "ends at the write bound"
+        );
+        assert!(
+            rp.authenticate(&token, write - 1).is_none(),
+            "deleted, not just refused"
+        );
+    }
+
+    #[test]
+    fn an_idle_session_ends_and_a_busy_one_ends_at_the_absolute_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(
+            dir.path(),
+            Bounds::parse("gonk.", None, Some(&minutes(600))).unwrap(),
+            0,
+        );
+        let token = session_for(&rp, "Y3JlZA", 1_000);
+        assert!(
+            rp.authenticate(&token, 1_599).is_some(),
+            "inside the idle bound"
+        );
+        assert!(
+            rp.authenticate(&token, 2_198).is_some(),
+            "the last request restarted it"
+        );
+        assert!(
+            rp.authenticate(&token, 2_799).is_none(),
+            "600 s with no request"
+        );
+        assert!(
+            rp.authenticate(&token, 2_200).is_none(),
+            "deleted, not just refused"
+        );
+
+        let busy = session_for(&rp, "YnVzeQ", 1_000);
+        let mut now = 1_000;
+        while now < 1_000 + SESSION_SECONDS - 300 {
+            now += 300;
+            assert!(rp.authenticate(&busy, now).is_some(), "busy at {now}");
+        }
+        assert!(rp.authenticate(&busy, 1_000 + SESSION_SECONDS).is_none());
+    }
+
+    #[test]
+    fn the_log_ends_sessions_open_when_it_is_read_and_no_others() {
+        use crate::passkeys_log::{record, LogClass};
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = gonk_host(dir.path());
+        host.keep_private().unwrap();
+        let old = Passkey {
+            credential_id: "b2xk".to_string(),
+            person: host.person_iri("x"),
+            rp_id: "localhost".to_string(),
+            grants: vec!["brian".to_string()],
+            label: "old".to_string(),
+            public_key: "AAAA".to_string(),
+            sign_count: 0,
+        };
+        record(&host, LogClass::Revoked, &old, 0).unwrap();
+        host.bounds = Bounds::default();
+        let rp = SessionStore::open(host.clone(), 0);
+        let token = session_for(&rp, "b2xk", 10);
+        assert!(
+            rp.authenticate(&token, 11).is_some(),
+            "a line from before this server started ends nothing"
+        );
+        let other = session_for(&rp, "b3RoZXI", 10);
+        crate::operator::end_sessions(&host, crate::Which::Credential("b2xk"), 0).unwrap();
+        assert!(rp.authenticate(&token, 12).is_none());
+        assert!(
+            rp.authenticate(&other, 12).is_some(),
+            "only the passkey the line names"
+        );
+        let fresh = session_for(&rp, "b2xk", 13);
+        assert!(rp.authenticate(&fresh, 14).is_some(), "a line is read once");
+        let append = |text: &str| {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(host.passkeys_log())
+                .unwrap();
+            std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+        };
+        append("2026-10-17T00:00:00.000Z gonk:PasskeySessionsEnded ");
+        assert!(rp.authenticate(&fresh, 15).is_some());
+        append(&format!("{}\n", host.passkey_iri("b2xk")));
+        assert!(rp.authenticate(&fresh, 16).is_none());
+        let again = session_for(&rp, "b2xk", 17);
+        std::fs::write(host.passkeys_log(), "").unwrap();
+        assert!(rp.authenticate(&again, 18).is_some());
+        record(&host, LogClass::Revoked, &old, 0).unwrap();
+        assert!(rp.authenticate(&again, 19).is_none());
+    }
+
+    /// A passkey removed from `clients.json` ends every one of its sessions, with one
+    /// `unenrolled` line; a grant that no longer resolves only refuses.
+    #[test]
+    fn an_unenrolled_passkey_ends_its_sessions_and_a_lost_grant_only_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rp, kept) = audited(dir.path());
+        let a = session_for(&rp, "Z29uZQ", 10);
+        let b = session_for(&rp, "Z29uZQ", 10);
+        lines(&kept);
+        let mut doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(rp.host.clients_json()).unwrap())
+                .unwrap();
+        doc["passkeys"].as_object_mut().unwrap().remove("Z29uZQ");
+        std::fs::write(rp.host.clients_json(), doc.to_string()).unwrap();
+        assert!(rp.authenticate(&a, 11).is_none());
+        assert_eq!(
+            rp.session_credential(&session_id(&b)),
+            None,
+            "every session ended"
+        );
+        assert_eq!(
+            lines(&kept),
+            ["Logout session http ok urn:iki:gonk:passkey:Z29uZQ Z29uZQ 2 unenrolled"]
+        );
+        let c = session_for(&rp, "c3RheQ", 10);
+        std::fs::write(rp.host.grants_json(), "{}").unwrap();
+        assert!(
+            rp.authenticate(&c, 11).is_none(),
+            "the grant does not resolve"
+        );
+        assert!(
+            rp.session_credential(&session_id(&c)).is_some(),
+            "refused, not ended"
+        );
+    }
+
+    /// "Sign out everywhere" ends every session of the token's passkey and no other; a
+    /// stranger's token ends nothing.
+    #[test]
+    fn logout_all_ends_every_session_of_the_passkey_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(dir.path(), Bounds::default(), 0);
+        let a = session_for(&rp, "YQ", 10);
+        let _b = session_for(&rp, "YQ", 10);
+        let other = session_for(&rp, "Yg", 10);
+        assert_eq!(rp.logout_all("stranger", 11), None);
+        assert_eq!(rp.logout_all(&a, 11), Some(2));
+        assert!(rp.authenticate(&other, 12).is_some());
+        assert_eq!(rp.len(), 1);
     }
 }

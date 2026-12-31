@@ -9,15 +9,16 @@ the table unsaved when it fails or when the file was there at start and could no
 (`SessionStore::sessions_unsaved`, gonk's ledger #5514), sealed challenges and proof nonces
 (`challenge`, `check_challenge`, `answer_challenge`, `proof_nonce`), and the session proof
 (`proof_message`, `proof_key_of`, `proof_verifies`, `proven`, `bound`, `session_id`), and `Site`
-with its session cookies; `Host` gains `cookie_name` (`gonk_session` for gonk). `Bounds::parse`
+with its session cookies; the cookie's name is the host's (`gonk_session` for gonk). `Bounds::parse`
 checks a host's session lifetime and idle bound as gonk's configuration did, with the keys named
 under the host's prefix (`bounds`: `write_seconds`, `lifetime`, `read_only`, `split_reads`,
-`split_past_write`). The log tail that ends the sessions a revoke names, the sign-outs that need
-no sign-in (`logout`, `logout_session` with `SessionSignOut`, `logout_credential`), and an
-`AuditSink` on `Host` for their lines. One change
+`split_past_write`). `authenticate` (gonk's `identity_at`, in its order), `signed_in` and
+`Authenticated`; the log tail that ends the sessions a revoke names; every sign-out (`logout`,
+`logout_session` with `SessionSignOut`, `logout_all`, `logout_credential`); and an `AuditSink`
+on `Host` for their lines. `Host` gains `cookie_name`, `audit` and `bounds`. One change
 that is not a copy: a random draw that comes back all zeros is refused (an invite code, a new
 person id, a challenge's seal key and nonce). The ceremonies (`register`, `login`, `reassert`,
-`add_grant`), `authenticate`, `logout_all` and `split_unproven` are not moved yet.
+`add_grant`), `scopes`, `gate` and `split_unproven` are not moved yet.
 Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace changes.
 
 **`ikigai-identity`, part 2 of 4: people, passkeys and invites** (ledger #5516). Copied

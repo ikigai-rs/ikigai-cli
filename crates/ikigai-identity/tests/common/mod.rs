@@ -58,6 +58,7 @@ pub fn gonk_host(config_home: &Path) -> Host {
         random: Arc::new(OsRandom),
         cookie_name: "gonk_session".into(),
         audit: None,
+        bounds: ikigai_identity::Bounds::default(),
     }
 }
 

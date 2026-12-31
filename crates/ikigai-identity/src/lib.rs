@@ -49,7 +49,10 @@ pub use error::{IdentityError, Unrecorded};
 pub use operator::{GrantDiff, Which};
 pub use passkeys_log::GrantLogLine;
 pub use people::{Passkey, Person};
-pub use sessions::{AuditClass, AuditRecord, AuditSink, Purpose, SessionSignOut, SessionStore};
+pub use sessions::{
+    AuditClass, AuditRecord, AuditSink, Authenticated, Purpose, SessionSignOut, SessionStore,
+    SignedIn,
+};
 pub use site::Site;
 
 /// Everything a host decides about its identity files.
@@ -81,6 +84,8 @@ pub struct Host {
     pub cookie_name: String,
     /// Where sign-in and sign-out lines go (gonk: its access log); `None` records nothing.
     pub audit: Option<Arc<dyn sessions::AuditSink>>,
+    /// A session's absolute lifetime and idle bound, from [`Bounds::parse`].
+    pub bounds: Bounds,
 }
 
 impl fmt::Debug for Host {
@@ -94,6 +99,7 @@ impl fmt::Debug for Host {
             .field("log_prefix_short", &self.log_prefix_short)
             .field("name", &self.name)
             .field("cookie_name", &self.cookie_name)
+            .field("bounds", &self.bounds)
             .finish_non_exhaustive()
     }
 }

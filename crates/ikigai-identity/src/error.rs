@@ -77,6 +77,8 @@ pub enum IdentityError {
     ChallengeExpiredOrOther,
     /// The session table's lock was poisoned by a panic.
     StatePoisoned,
+    /// A passkey that holds no grant at all.
+    NoGrantHeld,
     /// The session table's lock was poisoned by a panic, as a sign-out says it.
     SessionTablePoisoned,
     /// `<prefix>http.session_max_hours` is not a whole number of hours from 1 to 720.
@@ -288,6 +290,7 @@ impl fmt::Display for IdentityError {
                 f.write_str("that challenge has expired or was issued for another ceremony")
             }
             IdentityError::StatePoisoned => f.write_str("passkey state poisoned"),
+            IdentityError::NoGrantHeld => f.write_str("this passkey holds no grant"),
             IdentityError::SessionTablePoisoned => f.write_str("the session table is poisoned"),
             IdentityError::SessionMaxHours {
                 config_prefix,

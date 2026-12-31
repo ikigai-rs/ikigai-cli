@@ -27,6 +27,7 @@ fn other_host(dir: &std::path::Path) -> Host {
         random: Arc::new(OsRandom),
         cookie_name: "second_session".into(),
         audit: None,
+        bounds: ikigai_identity::Bounds::default(),
     }
 }
 
