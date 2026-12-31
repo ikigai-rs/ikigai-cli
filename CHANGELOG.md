@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+**Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
+proposes two additions to what crosses a mount. The first is the path a request has taken: a
+per-request opaque tag for each host plus a depth across hosts, refused as `DepthExceeded`.
+The second is the owner's changes: a subscription whose messages name only the mounting side's
+own keys. Both are planned as wire v12 (with the W3C trace context, ledger #5120) and v13. The
+note reproduces on this release the hang it addresses: two hosts that each `--override` one prefix
+to the other give no answer until the caller's 300-second transport deadline. It ends with nine
+decisions and twelve build items. Documentation only; nothing in the binary or the libraries
+changes.
 **`ikigai-identity`, part 3 of 4: sessions** (ledger #5517). Copied without change
 from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 
