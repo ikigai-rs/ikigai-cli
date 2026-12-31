@@ -174,10 +174,20 @@ fn every_fixture_upgrades_with_its_backups() {
             }
         }
 
-        // The bytes `migrated/` pins, where the fixture has one.
+        // The bytes `migrated/` pins, where the fixture has one. `sessions.json` is compared
+        // as JSON: its sessions are written in a hash map's order, which differs run to run.
         let pinned = fixture.join("migrated");
         for file in FILES {
-            if pinned.join(file).exists() {
+            if !pinned.join(file).exists() {
+                continue;
+            }
+            if file == "sessions.json" {
+                assert_eq!(
+                    json(&host.dir().join(file)),
+                    json(&pinned.join(file)),
+                    "{tag}: {file} as migrated/ pins it"
+                );
+            } else {
                 assert_eq!(
                     std::fs::read(host.dir().join(file)).unwrap(),
                     std::fs::read(pinned.join(file)).unwrap(),
