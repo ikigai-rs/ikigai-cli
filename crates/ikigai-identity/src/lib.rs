@@ -11,10 +11,12 @@
 //! is the host's that it was moved from. With that host's values in [`Host`], every
 //! [`IdentityError`] renders today's sentence byte for byte.
 //!
-//! This is part 2 of 4. Part 1 moved the files, certificates and grants; part 2 the people
+//! This is part 3 of 4. Part 1 moved the files, certificates and grants; part 2 the people
 //! and passkeys in `clients.json` and their migration ([`people`]), `passkeys.log`
 //! ([`passkeys_log`]), invites ([`invite`]) and the operator's passkey commands
-//! ([`operator`]). Sessions follow, and add fields to [`Host`].
+//! ([`operator`]). Part 3 moves the sessions: the ceremonies, `authenticate`, the sign-outs, the
+//! session proof and `sessions.json` ([`sessions`]), the site a ceremony runs at and its cookies
+//! ([`site`]), and a session's bounds ([`bounds`]).
 
 #![forbid(unsafe_code)]
 
@@ -29,6 +31,7 @@ mod common;
 #[cfg(test)]
 extern crate self as ikigai_identity;
 
+pub mod bounds;
 pub mod certificate;
 mod error;
 pub mod file_cache;
@@ -38,11 +41,21 @@ pub mod migration;
 pub mod operator;
 pub mod passkeys_log;
 pub mod people;
+pub mod sessions;
+pub mod site;
+#[cfg(test)]
+mod unit_tests;
 
+pub use bounds::Bounds;
 pub use error::{IdentityError, Unrecorded};
 pub use operator::{GrantDiff, Which};
 pub use passkeys_log::GrantLogLine;
 pub use people::{Passkey, Person};
+pub use sessions::{
+    AuditClass, AuditRecord, AuditSink, Authenticated, Purpose, SessionSignOut, SessionStore,
+    SignedIn,
+};
+pub use site::Site;
 
 /// Everything a host decides about its identity files.
 #[derive(Clone)]
@@ -67,6 +80,17 @@ pub struct Host {
     /// Where an invite code's and a new person id's bytes come from: [`OsRandom`] everywhere
     /// but a snapshot test, which passes fixed bytes (ledger #5011).
     pub random: Arc<dyn Random>,
+    /// The session cookie's name (`gonk_session` for gonk). Two hosts on one machine need two
+    /// names: a browser sends both hosts' cookies to either, and a request carrying two
+    /// cookies of one name has no session.
+    pub cookie_name: String,
+    /// Where sign-in and sign-out lines go (gonk: its access log); `None` records nothing.
+    pub audit: Option<Arc<dyn sessions::AuditSink>>,
+    /// A session's absolute lifetime and idle bound, from [`Bounds::parse`].
+    pub bounds: Bounds,
+    /// The tag a session proof signs first (`gonk-proof-1` for gonk): its domain separator,
+    /// so a proof made for one host is never a proof for another.
+    pub proof_domain: String,
 }
 
 impl fmt::Debug for Host {
@@ -79,6 +103,9 @@ impl fmt::Debug for Host {
             .field("log_prefix", &self.log_prefix)
             .field("log_prefix_short", &self.log_prefix_short)
             .field("name", &self.name)
+            .field("cookie_name", &self.cookie_name)
+            .field("bounds", &self.bounds)
+            .field("proof_domain", &self.proof_domain)
             .finish_non_exhaustive()
     }
 }
@@ -117,6 +144,15 @@ pub trait ScopePolicy: Send + Sync {
     /// Required, and the only place a host states them: a host that left it out would keep
     /// its old spellings and hear nothing.
     fn respellings(&self) -> Vec<(String, String)>;
+
+    /// Whether a request with no proof of possession keeps `scope` (the proof gate,
+    /// [`SessionStore::gate`]). gonk's rule is [`bounds::kept_without_proof`] plus its own
+    /// fixed reads, spelled with `read` LAST (`urn:cap:gonk:layers:read`). Required: a host
+    /// states its own reads here or holds them back.
+    ///
+    /// ★ The library checks no answer: `true` for a scope that writes lets a copied session
+    /// cookie write, and `true` for everything turns the proof off.
+    fn keeps_without_proof(&self, scope: &str) -> bool;
 }
 
 /// A source of random bytes: it fills the buffer it is given, or says why it could not.

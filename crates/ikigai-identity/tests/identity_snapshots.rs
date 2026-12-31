@@ -10,12 +10,12 @@
 //! - `invite-race.txt`, `### invite`: `operator::invite` on an empty home;
 //! - `person-invite.txt`, `### invite --person software`: `operator::invite_person` from the
 //!   files of the section before it;
-//! - `backups.txt`, the starts over `v0.24.2` and `v0.25.0`: the respelling and the people
-//!   migration, a second start that writes nothing, and the start after a rollback that keeps
+//! - `backups.txt`, the starts over `v0.24.2` and `v0.25.0`: the respelling and the people and
+//!   sessions migrations, a second start that writes nothing, and the start after a rollback that keeps
 //!   a stamped second backup.
 //!
-//! The sessions files (`sessions.json`, `sessions.json.format-1.bak`) are part 3's, and are
-//! left out of both sides; the HTTP steps are a server's, and are not compared.
+//! `sessions.json` and its format-1 backup are among them (ledger #5517). The HTTP steps are a
+//! server's, and are not compared.
 #![cfg(unix)]
 
 mod common;
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use common::gonk_host;
-use ikigai_identity::{migration, operator, people, GrantName, Host, Random};
+use ikigai_identity::{migration, operator, GrantName, Host, Random, SessionStore};
 
 const INVITE_RACE: &str = include_str!("snapshots/invite-race.txt");
 const PERSON_INVITE: &str = include_str!("snapshots/person-invite.txt");
@@ -67,8 +67,7 @@ fn section<'a>(snapshot: &'a str, head: &str) -> &'a str {
     &rest[..rest.find("\n### ").map_or(rest.len(), |end| end + 1)]
 }
 
-/// The files a section lists, by path: each `== <path> <mode>` line and the text under it,
-/// without part 3's sessions files.
+/// The files a section lists, by path: each `== <path> <mode>` line and the text under it.
 fn files_of(section: &str) -> BTreeMap<String, String> {
     let at = section.find("files:\n").expect("files") + "files:\n".len();
     let mut files = section[at..].to_string();
@@ -95,7 +94,6 @@ fn blocks(text: &str) -> BTreeMap<String, String> {
     if let Some((path, body)) = current {
         out.insert(path, body);
     }
-    out.retain(|head, _| !head.contains("sessions.json"));
     out
 }
 
@@ -247,10 +245,10 @@ fn a_person_invite_writes_gonks_files_and_answer() {
     assert_eq!(tree(&config, NOW), files_of(expected));
 }
 
-/// gonk's start over the identity files, as far as it has moved: the respelling, then people.
+/// gonk's start over the identity files: the respelling, then people and the sessions.
 fn start(host: &Host) -> String {
     let respelled = migration::respell_grants(host, FIXTURE_NOW * 1000).unwrap();
-    people::migrate(host).unwrap();
+    SessionStore::open(host.clone(), FIXTURE_NOW);
     match respelled {
         Some((_, backup)) => format!(
             "exec respelling backed grants.json up to {}\n",

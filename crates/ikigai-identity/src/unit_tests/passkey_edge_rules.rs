@@ -4,7 +4,7 @@
 //! people step, and that nothing a person types splits a `passkeys.log` line.
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use common::{gonk_host, owned};
 use ikigai_identity::invite::{invite_grant, redeem, refuse_taken_label};

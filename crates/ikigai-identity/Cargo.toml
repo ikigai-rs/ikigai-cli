@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-identity"
-description = "A host's identity files as a library: the QUIC certificate map, grants, people, passkeys and invites, and their migrations, written atomically under per-file locks. Parts 1 and 2 of the move of a host's people, passkeys, grants, sessions and invites out of one binary (ledger #5515, #5516)."
+description = "A host's identity files as a library: the QUIC certificate map, grants, people, passkeys and invites, and their migrations, written atomically under per-file locks. Parts 1 to 3 of the move of a host's people, passkeys, grants, sessions and invites out of one binary (ledger #5515, #5516, #5517)."
 # Its own version line, not the workspace's: the crate lands in four parts and is published
 # only after the last (ledger #5515). Until then nothing is published, so a release of the
 # workspace never carries a half-moved crate.
@@ -19,8 +19,18 @@ base64 = "0.22"
 getrandom = "0.3"
 # `fingerprint_of_pem`: a client certificate's fingerprint, as the QUIC door computes it.
 ikigai-quic = { path = "../ikigai-quic", version = "0.8.2" }
+# Seals a challenge (gonk pins the same).
+hmac = "0.12.1"
+# `principal_refusal`: whether a passkey's IRI can name a capability's holder.
+ikigai-core = { workspace = true }
+# Verifies a sign-in's assertion (ES256).
+ikigai-passkey = { workspace = true }
+# The session proof: a page's WebCrypto P-256 key and its signatures (ledger #4543).
+p256 = { version = "0.13", features = ["ecdsa"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
 
 [dev-dependencies]
+# Signs a proof in `tests/sessions.rs` and an authenticator's answers in `tests/ceremonies.rs`.
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
 tempfile = "3"

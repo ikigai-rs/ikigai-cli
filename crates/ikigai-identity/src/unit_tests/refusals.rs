@@ -2,7 +2,7 @@
 //! `ikigai-gonk`'s `src/identity.rs` at `4d5d4d6f` (ledger #5516): with gonk's values in
 //! `Host`, each `IdentityError` renders gonk's sentence byte for byte.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 
