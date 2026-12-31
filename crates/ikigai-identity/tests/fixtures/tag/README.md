@@ -14,9 +14,16 @@ tag wrote it), `tokens.json` (each sign-in's session token and when it was made,
 can authenticate it) and `GENERATED.md`. It may also hold `migrated/`, the files as the
 library leaves them after its first start, which the test then compares: byte for byte, but
 `sessions.json` as JSON, since its sessions are written in a hash map's order. A `migrated/`
-is written by the library and checked by eye before it is committed: for `ledger-v0.27.2`
-only `sessions.json` changes (phone's revoked session gone, `log_seen` 0 to 111).
+is written by the library and checked by eye before it is committed. What an upgrade changes:
 
-The generator is run by hand, never in CI. `ledger-v0.27.2` was generated for ledger #5518;
-the other tags the specification names (`ledger-v0.18.0`, `v0.20.0`, `v0.21.6`, `v0.21.7`,
-`v0.25.0`, `v0.25.1`, `v0.26.2`, `v0.26.3`) are generated on the dispatcher's machine.
+| Tags | `clients.json` | `sessions.json` |
+|---|---|---|
+| `ledger-v0.18.0` | each passkey gets its person | the tag wrote none: its sessions were in memory only |
+| `v0.20.0`, `v0.21.6`, `v0.21.7`, `v0.25.0` | each passkey gets its person | format 1 to 2; the revoked passkey's session gone |
+| `v0.25.1`, `v0.26.2` | unchanged | format 1 to 2; the revoked passkey's session gone |
+| `v0.26.3`, `v0.27.2`, `v0.28.6` | unchanged | the revoked passkey's session gone |
+
+No fixture holds a retired `exec` scope, so none changes `grants.json`;
+`tests/upgrade_from_tags.rs` covers that step with hand-written files.
+
+The generator is run by hand, never in CI. All of these were generated for ledger #5518.

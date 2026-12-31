@@ -70,7 +70,7 @@ logged or put in an error: only its SHA-256.
 
 ## Upgrade from older versions
 
-The crate reads every shape a gonk release from `ledger-v0.18.0` to `ledger-v0.27.2` wrote. A
+The crate reads every shape a gonk release from `ledger-v0.18.0` to `ledger-v0.28.6` wrote. A
 start runs, in this order: `migration::respell_grants` (retired scope spellings, backup
 `grants.json.bak-<stamp>-exec-split`), then `SessionStore::open`, which gives each passkey from
 before people its person (backup `clients.json.before-people` once, or

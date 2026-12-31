@@ -1,0 +1,23 @@
+{
+  "people": {
+    "hhOtzodPesZu": {
+      "label": "laptop",
+      "grants": [
+        "alice"
+      ]
+    }
+  },
+  "passkeys": {
+    "N3tMTbq_Ulp-7ZM_v7xCnQ": {
+      "grant": "alice",
+      "label": "laptop",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEuD0-riA5TELE4LZ8jwpHlBy2ZNaAFONPcAbDGbB2V27gBdUlkpxe2plZeqhV31qH9FwWqiiKixEe-dP6LK3t9w",
+      "sign_count": 1,
+      "person": "urn:iki:gonk:person:id:hhOtzodPesZu",
+      "rp_id": "localhost",
+      "grants": [
+        "alice"
+      ]
+    }
+  }
+}

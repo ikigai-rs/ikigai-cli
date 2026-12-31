@@ -1,0 +1,23 @@
+{
+  "people": {
+    "pmLdVPIDe-HV": {
+      "label": "laptop",
+      "grants": [
+        "alice"
+      ]
+    }
+  },
+  "passkeys": {
+    "Ff0_kfV2kQjR8qfOVATm7Q": {
+      "grant": "alice",
+      "label": "laptop",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiwmKIBfgDvXr9ZaqfntL_LYuLb0f1C1s9W8ZoOzPSJK0B6HFDkoJSImbbZ_FZH02JKKcXE0Aetchf3nLp8G0eQ",
+      "sign_count": 1,
+      "person": "urn:iki:gonk:person:id:pmLdVPIDe-HV",
+      "rp_id": "localhost",
+      "grants": [
+        "alice"
+      ]
+    }
+  }
+}

@@ -303,6 +303,21 @@ fn every_fixture_session_still_authenticates_under_its_token_hash() {
         let (_home, host) = installed(&fixture);
         let signed = tokens(&fixture);
         let now = signed.signed_at + 60;
+        for label in ["laptop", "phone"] {
+            assert!(
+                !signed.by_label[label].is_empty(),
+                "{tag} {label}: no token"
+            );
+        }
+        // A tag from before `sessions.json` kept its sessions in memory only, so stopping it ended
+        // them: the upgrade signs nobody in, and says so for every token.
+        if !fixture.join("sessions.json").exists() {
+            let store = start(&host, now);
+            for (label, token) in &signed.by_label {
+                assert!(store.authenticate(token, now).is_none(), "{tag} {label}");
+            }
+            continue;
+        }
         let stored_before: Value = json(&fixture.join("sessions.json"));
         let store = start(&host, now);
         let enrolled = read_passkeys(&host).unwrap();

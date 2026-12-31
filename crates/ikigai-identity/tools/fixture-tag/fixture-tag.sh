@@ -53,9 +53,15 @@ post() {
     -H 'Content-Type: application/json' --data-binary "$body" "$base/auth/$op"
 }
 
-# The session token in the Set-Cookie of a headers file.
-cookie_token() {
-  sed -n 's/^[Ss]et-[Cc]ookie: *[A-Za-z_]*=\([^;]*\);.*/\1/p' "$1" | head -n 1 | tr -d '\r'
+# A sign-in's session token: from the Set-Cookie of its headers file ($1), or, at a tag from
+# before the cookie, from `session` in the answer's body ($2). A sign-in with neither stops the
+# run: an empty token would leave the fixture's sessions unchecked.
+session_token() {
+  local token
+  token="$(sed -n 's/^[Ss]et-[Cc]ookie: *[A-Za-z_]*=\([^;]*\);.*/\1/p' "$1" | head -n 1 | tr -d '\r')"
+  [ -n "$token" ] || token="$(sed -n 's/.*"session" *: *"\([A-Za-z0-9_-]*\)".*/\1/p' "$2" | head -n 1)"
+  [ -n "$token" ] || { echo "the sign-in answered no session token; see $1" >&2; return 1; }
+  printf '%s\n' "$token"
 }
 
 for tag in "$@"; do
@@ -115,8 +121,8 @@ for tag in "$@"; do
     local label="$1"
     post login-options "$keys/h" "" >"$keys/$label.login.json"
     post login "$keys/$label.headers" \
-      "$("$authn" login "$keys/$label.json" "$keys/$label.login.json" "$origin" ${2:+"$2"})" >/dev/null
-    cookie_token "$keys/$label.headers"
+      "$("$authn" login "$keys/$label.json" "$keys/$label.login.json" "$origin" ${2:+"$2"})" >"$keys/$label.answer.json"
+    session_token "$keys/$label.headers" "$keys/$label.answer.json"
   }
 
   enroll laptop "$laptop_code"

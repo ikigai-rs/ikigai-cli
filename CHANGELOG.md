@@ -4,8 +4,8 @@
 
 **`ikigai-identity`, part 4 of 4: upgrade fixtures** (ledger #5518). The fixture generator,
 `crates/ikigai-identity/tools/fixture-tag/` (a script and a software passkey authenticator,
-run by hand, never in CI), and its first fixture, `tests/fixtures/tag/ledger-v0.27.2/`,
-written by that tag's own binary. `tests/upgrade_fixtures.rs` runs over every directory there:
+run by hand, never in CI), and ten fixtures in `tests/fixtures/tag/`, from `ledger-v0.18.0` to
+`ledger-v0.28.6`, each written by that tag's own binary. `tests/upgrade_fixtures.rs` runs over every directory there:
 passkeys carried, a backup for each rewritten file, a second start that writes nothing, and
 the tag's sessions still authenticating under the same token hash. Torn-file fixtures (an
 empty `clients.json`, `log_seen` past the log's end, an unknown sessions format), and gonk's
