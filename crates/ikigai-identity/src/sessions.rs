@@ -20,9 +20,7 @@ use sha2::Sha256;
 use crate::files::{fill_random, pretty, sha256_hex, write_private};
 use crate::{Host, IdentityError};
 
-/// How long a session whose grant holds a read scope may last at most: 720 hours, the
-/// largest `session_max_hours` a host admits.
-pub const READ_ONLY_SESSION_SECONDS: u64 = 720 * 60 * 60;
+pub use crate::bounds::READ_ONLY_SESSION_SECONDS;
 
 /// How long a challenge may wait for its answer.
 pub const CHALLENGE_SECONDS: u64 = 5 * 60;

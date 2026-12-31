@@ -9,10 +9,13 @@ the table unsaved when it fails or when the file was there at start and could no
 (`SessionStore::sessions_unsaved`, gonk's ledger #5514), sealed challenges and proof nonces
 (`challenge`, `check_challenge`, `answer_challenge`, `proof_nonce`), and the session proof
 (`proof_message`, `proof_key_of`, `proof_verifies`, `proven`, `bound`, `session_id`), and `Site`
-with its session cookies; `Host` gains `cookie_name` (`gonk_session` for gonk). One change
+with its session cookies; `Host` gains `cookie_name` (`gonk_session` for gonk). `Bounds::parse`
+checks a host's session lifetime and idle bound as gonk's configuration did, with the keys named
+under the host's prefix (`bounds`: `write_seconds`, `lifetime`, `read_only`, `split_reads`,
+`split_past_write`). One change
 that is not a copy: a random draw that comes back all zeros is refused (an invite code, a new
 person id, a challenge's seal key and nonce). The ceremonies (`register`, `login`, `reassert`,
-`add_grant`), `authenticate`, the sign-outs, `AuditSink` and `Bounds` are not moved yet.
+`add_grant`), `authenticate`, the sign-outs, `AuditSink` and `split_unproven` are not moved yet.
 Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace changes.
 
 **`ikigai-identity`, part 2 of 4: people, passkeys and invites** (ledger #5516). Copied

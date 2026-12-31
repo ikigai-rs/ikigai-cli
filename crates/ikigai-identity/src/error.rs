@@ -77,6 +77,23 @@ pub enum IdentityError {
     ChallengeExpiredOrOther,
     /// The session table's lock was poisoned by a panic.
     StatePoisoned,
+    /// `<prefix>http.session_max_hours` is not a whole number of hours from 1 to 720.
+    SessionMaxHours {
+        /// The host's configuration prefix, which names the key.
+        config_prefix: String,
+        /// The value refused, as given.
+        value: String,
+    },
+    /// `<prefix>http.session_idle_minutes` is not a whole number of minutes from 1 to the
+    /// absolute lifetime.
+    SessionIdleMinutes {
+        /// The host's configuration prefix, which names the key.
+        config_prefix: String,
+        /// The value refused, as given.
+        value: String,
+        /// The absolute lifetime, in minutes.
+        most: u64,
+    },
     /// An invite whose entry names no grant.
     InviteNamesNoGrant,
     /// An invite past its expiry (spent by the attempt).
@@ -269,6 +286,30 @@ impl fmt::Display for IdentityError {
                 f.write_str("that challenge has expired or was issued for another ceremony")
             }
             IdentityError::StatePoisoned => f.write_str("passkey state poisoned"),
+            IdentityError::SessionMaxHours {
+                config_prefix,
+                value,
+            } => {
+                let most = crate::bounds::READ_ONLY_SESSION_SECONDS / 3600;
+                let write = crate::bounds::SESSION_SECONDS / 3600;
+                write!(
+                    f,
+                    "{config_prefix}http.session_max_hours = `{value}` is not a whole number of \
+                     hours from 1 to {most} (a passkey session ends that long after its sign-in; \
+                     its write lapses {write} hours after the sign-in whatever this says)"
+                )
+            }
+            IdentityError::SessionIdleMinutes {
+                config_prefix,
+                value,
+                most,
+            } => write!(
+                f,
+                "{config_prefix}http.session_idle_minutes = `{value}` is not a whole number of \
+                 minutes from 1 to {most} (a passkey session with no request for that long \
+                 ends; it always ends {most} minutes after its sign-in, \
+                 `{config_prefix}http.session_max_hours`)"
+            ),
             IdentityError::InviteInvalid => f.write_str(
                 "this invite is not valid — it was never issued, or it has been used",
             ),

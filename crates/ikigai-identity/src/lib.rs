@@ -31,6 +31,7 @@ mod common;
 #[cfg(test)]
 extern crate self as ikigai_identity;
 
+pub mod bounds;
 pub mod certificate;
 mod error;
 pub mod file_cache;
@@ -43,6 +44,7 @@ pub mod people;
 pub mod sessions;
 pub mod site;
 
+pub use bounds::Bounds;
 pub use error::{IdentityError, Unrecorded};
 pub use operator::{GrantDiff, Which};
 pub use passkeys_log::GrantLogLine;
