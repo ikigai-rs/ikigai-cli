@@ -1,0 +1,816 @@
+### the fixture v0.24.2, as committed
+files:
+== gonk/ 700
+== gonk/clients.json 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grant": "brian",
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7
+    },
+    "cGhvbmU": {
+      "grant": "reviewer",
+      "public_key": "BBBB"
+    }
+  }
+}
+<no newline at end>
+== gonk/grants.json 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+<no newline at end>
+== gonk/invites.json 600
+{
+  "8ef857649a0987d63a75c5655a38460928e74fea95f6f513ee60c886f619b1f3": {
+    "expires": 1790000600,
+    "grant": "reviewer"
+  }
+}
+<no newline at end>
+== gonk/sessions.json 600
+{
+  "format": 1,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "expires": 1790003600,
+      "grant": "brian",
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w"
+    }
+  }
+}
+<no newline at end>
+
+### gonk starts
+exec respelling backed grants.json up to grants.json.bak-<stamp>-exec-split
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/clients.json 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "people": {
+    "SD_6gn847yog": {
+      "label": "laptop",
+      "grants": [
+        "brian"
+      ]
+    },
+    "qMbilapcLIVD": {
+      "label": "reviewer",
+      "grants": [
+        "reviewer"
+      ]
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grant": "brian",
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7,
+      "person": "urn:iki:gonk:person:id:SD_6gn847yog",
+      "rp_id": "localhost",
+      "grants": [
+        "brian"
+      ]
+    },
+    "cGhvbmU": {
+      "grant": "reviewer",
+      "public_key": "BBBB",
+      "person": "urn:iki:gonk:person:id:qMbilapcLIVD",
+      "rp_id": "localhost",
+      "grants": [
+        "reviewer"
+      ]
+    }
+  }
+}
+== gonk/clients.json.before-people 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grant": "brian",
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7
+    },
+    "cGhvbmU": {
+      "grant": "reviewer",
+      "public_key": "BBBB"
+    }
+  }
+}
+<no newline at end>
+== gonk/grants.json 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:read:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+== gonk/grants.json.bak-<stamp>-exec-split 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+<no newline at end>
+== gonk/invites.json 600
+{
+  "8ef857649a0987d63a75c5655a38460928e74fea95f6f513ee60c886f619b1f3": {
+    "expires": 1790000600,
+    "grant": "reviewer"
+  }
+}
+<no newline at end>
+== gonk/sessions.json 600
+{
+  "format": 2,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w",
+      "grants": [
+        "brian"
+      ],
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "expires": 1790003600,
+      "proof_key": null
+    }
+  }
+}
+== gonk/sessions.json.format-1.bak 600
+{
+  "format": 1,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "expires": 1790003600,
+      "grant": "brian",
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w"
+    }
+  }
+}
+<no newline at end>
+
+### gonk starts again: nothing is written
+exec respelling: nothing to respell
+files: unchanged
+
+### a rolled-back v0.24.2 writes clients.json in its own shape (sign_count 8)
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/clients.json 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grant": "brian",
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 8
+    },
+    "cGhvbmU": {
+      "grant": "reviewer",
+      "public_key": "BBBB"
+    }
+  }
+}
+<no newline at end>
+== gonk/clients.json.before-people 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grant": "brian",
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7
+    },
+    "cGhvbmU": {
+      "grant": "reviewer",
+      "public_key": "BBBB"
+    }
+  }
+}
+<no newline at end>
+== gonk/grants.json 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:read:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+== gonk/grants.json.bak-<stamp>-exec-split 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+<no newline at end>
+== gonk/invites.json 600
+{
+  "8ef857649a0987d63a75c5655a38460928e74fea95f6f513ee60c886f619b1f3": {
+    "expires": 1790000600,
+    "grant": "reviewer"
+  }
+}
+<no newline at end>
+== gonk/sessions.json 600
+{
+  "format": 2,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w",
+      "grants": [
+        "brian"
+      ],
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "expires": 1790003600,
+      "proof_key": null
+    }
+  }
+}
+== gonk/sessions.json.format-1.bak 600
+{
+  "format": 1,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "expires": 1790003600,
+      "grant": "brian",
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w"
+    }
+  }
+}
+<no newline at end>
+
+### gonk starts after the rollback
+exec respelling: nothing to respell
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/clients.json 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "people": {
+    "SD_6gn847yog": {
+      "label": "laptop",
+      "grants": [
+        "brian"
+      ]
+    },
+    "qMbilapcLIVD": {
+      "label": "reviewer",
+      "grants": [
+        "reviewer"
+      ]
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grant": "brian",
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 8,
+      "person": "urn:iki:gonk:person:id:SD_6gn847yog",
+      "rp_id": "localhost",
+      "grants": [
+        "brian"
+      ]
+    },
+    "cGhvbmU": {
+      "grant": "reviewer",
+      "public_key": "BBBB",
+      "person": "urn:iki:gonk:person:id:qMbilapcLIVD",
+      "rp_id": "localhost",
+      "grants": [
+        "reviewer"
+      ]
+    }
+  }
+}
+== gonk/clients.json.before-people 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grant": "brian",
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7
+    },
+    "cGhvbmU": {
+      "grant": "reviewer",
+      "public_key": "BBBB"
+    }
+  }
+}
+<no newline at end>
+== gonk/clients.json.before-people-<stamp> 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grant": "brian",
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 8
+    },
+    "cGhvbmU": {
+      "grant": "reviewer",
+      "public_key": "BBBB"
+    }
+  }
+}
+<no newline at end>
+== gonk/grants.json 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:read:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+== gonk/grants.json.bak-<stamp>-exec-split 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+<no newline at end>
+== gonk/invites.json 600
+{
+  "8ef857649a0987d63a75c5655a38460928e74fea95f6f513ee60c886f619b1f3": {
+    "expires": 1790000600,
+    "grant": "reviewer"
+  }
+}
+<no newline at end>
+== gonk/sessions.json 600
+{
+  "format": 2,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w",
+      "grants": [
+        "brian"
+      ],
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "expires": 1790003600,
+      "proof_key": null
+    }
+  }
+}
+== gonk/sessions.json.format-1.bak 600
+{
+  "format": 1,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "expires": 1790003600,
+      "grant": "brian",
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w"
+    }
+  }
+}
+<no newline at end>
+
+### the fixture v0.25.0, as committed
+files:
+== gonk/ 700
+== gonk/clients.json 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grants": [
+        "brian",
+        "reviewer"
+      ],
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7
+    },
+    "cGhvbmU": {
+      "grants": [
+        "reviewer"
+      ],
+      "label": "phone",
+      "public_key": "BBBB",
+      "sign_count": 2
+    }
+  }
+}
+<no newline at end>
+== gonk/grants.json 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+<no newline at end>
+== gonk/invites.json 600
+{
+  "8ef857649a0987d63a75c5655a38460928e74fea95f6f513ee60c886f619b1f3": {
+    "expires": 1790000600,
+    "grant": "reviewer"
+  }
+}
+<no newline at end>
+== gonk/sessions.json 600
+{
+  "format": 1,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "expires": 1790003600,
+      "grants": [
+        "brian",
+        "reviewer"
+      ],
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w"
+    }
+  }
+}
+<no newline at end>
+
+### gonk starts
+exec respelling backed grants.json up to grants.json.bak-<stamp>-exec-split
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/clients.json 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "people": {
+    "SD_6gn847yog": {
+      "label": "laptop",
+      "grants": [
+        "brian",
+        "reviewer"
+      ]
+    },
+    "qMbilapcLIVD": {
+      "label": "phone",
+      "grants": [
+        "reviewer"
+      ]
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grants": [
+        "brian",
+        "reviewer"
+      ],
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7,
+      "person": "urn:iki:gonk:person:id:SD_6gn847yog",
+      "rp_id": "localhost"
+    },
+    "cGhvbmU": {
+      "grants": [
+        "reviewer"
+      ],
+      "label": "phone",
+      "public_key": "BBBB",
+      "sign_count": 2,
+      "person": "urn:iki:gonk:person:id:qMbilapcLIVD",
+      "rp_id": "localhost",
+      "grant": "reviewer"
+    }
+  }
+}
+== gonk/clients.json.before-people 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grants": [
+        "brian",
+        "reviewer"
+      ],
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7
+    },
+    "cGhvbmU": {
+      "grants": [
+        "reviewer"
+      ],
+      "label": "phone",
+      "public_key": "BBBB",
+      "sign_count": 2
+    }
+  }
+}
+<no newline at end>
+== gonk/grants.json 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:read:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+== gonk/grants.json.bak-<stamp>-exec-split 600
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
+<no newline at end>
+== gonk/invites.json 600
+{
+  "8ef857649a0987d63a75c5655a38460928e74fea95f6f513ee60c886f619b1f3": {
+    "expires": 1790000600,
+    "grant": "reviewer"
+  }
+}
+<no newline at end>
+== gonk/sessions.json 600
+{
+  "format": 2,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w",
+      "grants": [
+        "brian",
+        "reviewer"
+      ],
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "expires": 1790003600,
+      "proof_key": null
+    }
+  }
+}
+== gonk/sessions.json.format-1.bak 600
+{
+  "format": 1,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "expires": 1790003600,
+      "grants": [
+        "brian",
+        "reviewer"
+      ],
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w"
+    }
+  }
+}
+<no newline at end>
+
+### gonk starts again: nothing is written
+exec respelling: nothing to respell
+files: unchanged
+
+### the fixture before-refresh, as committed
+files:
+== gonk/ 700
+== gonk/clients.json 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  }
+}
+<no newline at end>
+== gonk/grants.json 600
+{
+  "agent": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ],
+  "viewer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default"
+  ]
+}
+<no newline at end>
+
+### client refresh --write
+grants: <config>/gonk/grants.json
+
+grant `agent`: 2 tokens to add
+  ledger default  write
+    adds     urn:cap:store:read:graph:urn:iki:ledger:graph:default:session
+    adds     urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+
+grant `viewer`: 1 token to add
+  ledger default  read
+    adds     urn:cap:store:read:graph:urn:iki:ledger:graph:default:session
+
+total: added 3 token(s) to 2 of 2 grant(s); nothing removed
+wrote <config>/gonk/grants.json
+backup <config>/gonk/grants.json.bak-<stamp>-refresh
+
+then, once per ledger, the owner moves the session summaries ikigai-ledger 0.22 wrote into the ledger graph (`plan` lists them and writes nothing; `move` moves them), through the owner's socket:
+  printf plan | ikigai -c 'sink urn:iki:ledger:default:sessions'
+  printf move | ikigai -c 'sink urn:iki:ledger:default:sessions'
+
+a running gonk needs no restart: the HTTP door (passkeys) re-reads grants.json on every request, and the QUIC door on every new connection. A QUIC connection already open keeps the authority it was minted with until it reconnects (at most 10 minutes, when the door closes it); an armed review queue's grant (gonk.review.arm) is read at startup and needs one
+files:
+== gonk/ 700
+== gonk/.grants.json.lock 600
+== gonk/clients.json 600
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  }
+}
+<no newline at end>
+== gonk/grants.json 600
+{
+  "agent": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:collab:participants",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session"
+  ],
+  "viewer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ]
+}
+== gonk/grants.json.bak-<stamp>-refresh 600
+{
+  "agent": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ],
+  "viewer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default"
+  ]
+}
+<no newline at end>
+

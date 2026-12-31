@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+**`ikigai-identity`, part 2 of 4: people, passkeys and invites** (ledger #5516). Copied
+without change from `ikigai-gonk` at `4d5d4d6f`: people and passkeys in `clients.json` and the
+people migration with its backups (`people::migrate`, `checked_passkeys`, …), `passkeys.log`
+(`passkeys_log::grant_changes`), reading and redeeming an invite (`invite::redeem`,
+`invite_grant`, the `refuse_*` checks) and the operator's passkey commands (`operator::invite`,
+`invite_person`, `revoke`, `end_sessions`, `attach`, `add_grant`, `remove_grant`,
+`resolve_person`, `passkey_people`, `former_principals`). `Host` gains `name` and `random` (a
+`Random` trait, with `OsRandom`). An invite code is never written: `invites.json` keeps its
+SHA-256. Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace changes.
+
 **New crate `ikigai-identity`, part 1 of 4: files, certificates and grants** (ledger #5515).
 A host's identity files as a library, copied without change from `ikigai-gonk` at `4d5d4d6f`: the
 state directory's paths and per-file locks, the atomic private write (temporary file,

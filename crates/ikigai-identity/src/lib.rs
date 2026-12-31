@@ -11,8 +11,10 @@
 //! is the host's that it was moved from. With that host's values in [`Host`], every
 //! [`IdentityError`] renders today's sentence byte for byte.
 //!
-//! This is part 1 of 4: files, certificates and grants. People, passkeys, invites and
-//! sessions follow, and add fields to [`Host`].
+//! This is part 2 of 4. Part 1 moved the files, certificates and grants; part 2 the people
+//! and passkeys in `clients.json` and their migration ([`people`]), `passkeys.log`
+//! ([`passkeys_log`]), invites ([`invite`]) and the operator's passkey commands
+//! ([`operator`]). Sessions follow, and add fields to [`Host`].
 
 #![forbid(unsafe_code)]
 
@@ -20,21 +22,33 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+// The integration tests' `Host` with gonk's values, for the unit tests too.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+extern crate self as ikigai_identity;
+
 pub mod certificate;
 mod error;
 pub mod file_cache;
 pub mod files;
+pub mod invite;
 pub mod migration;
 pub mod operator;
+pub mod passkeys_log;
+pub mod people;
 
-pub use error::IdentityError;
-pub use operator::GrantDiff;
+pub use error::{IdentityError, Unrecorded};
+pub use operator::{GrantDiff, Which};
+pub use passkeys_log::GrantLogLine;
+pub use people::{Passkey, Person};
 
 /// Everything a host decides about its identity files.
 #[derive(Clone)]
 pub struct Host {
-    /// The host's own directory, where every identity file is kept (made 0700 before the
-    /// first write).
+    /// The host's own directory, where every identity file is kept. [`Host::keep_private`]
+    /// makes it, and sets it to 0700.
     pub state_dir: PathBuf,
     /// The IRI prefixes the host names its principals with.
     pub iri: IriScheme,
@@ -48,6 +62,11 @@ pub struct Host {
     pub log_prefix_short: String,
     /// What the host refuses to grant, and how it respells a retired scope.
     pub scope_policy: Arc<dyn ScopePolicy>,
+    /// The host's own name, as a sentence names an older release of it (`an older gonk`).
+    pub name: String,
+    /// Where an invite code's and a new person id's bytes come from: [`OsRandom`] everywhere
+    /// but a snapshot test, which passes fixed bytes (ledger #5011).
+    pub random: Arc<dyn Random>,
 }
 
 impl fmt::Debug for Host {
@@ -59,6 +78,7 @@ impl fmt::Debug for Host {
             .field("cli_name", &self.cli_name)
             .field("log_prefix", &self.log_prefix)
             .field("log_prefix_short", &self.log_prefix_short)
+            .field("name", &self.name)
             .finish_non_exhaustive()
     }
 }
@@ -68,7 +88,8 @@ impl fmt::Debug for Host {
 pub struct IriScheme {
     /// A person: the prefix of `<prefix><id>`.
     pub person: String,
-    /// A passkey operation's resource: the prefix of `<prefix><op>`.
+    /// A passkey, by its credential id: the prefix [`Host::passkey_iri`] mints with, and what a
+    /// `passkeys.log` line names. gonk's passkey operations share it, `<prefix><op>`.
     pub passkey: String,
     /// A QUIC client, by its certificate's fingerprint: the prefix every client IRI is minted
     /// with.
@@ -96,6 +117,26 @@ pub trait ScopePolicy: Send + Sync {
     /// Required, and the only place a host states them: a host that left it out would keep
     /// its old spellings and hear nothing.
     fn respellings(&self) -> Vec<(String, String)>;
+}
+
+/// A source of random bytes: it fills the buffer it is given, or says why it could not.
+///
+/// ★ An invite code is these bytes and nothing else, so a server uses [`OsRandom`]. Anything
+/// predictable here lets a stranger enroll; fixed bytes are for a snapshot test.
+pub trait Random: Send + Sync {
+    /// Fill EVERY byte of `bytes`; `Err(sentence)` when the source failed. The buffer arrives
+    /// zeroed and is used as it is left, so `Ok` without filling it is a code of zeros.
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), String>;
+}
+
+/// The operating system's random source, failing with the sentence gonk has always given.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsRandom;
+
+impl Random for OsRandom {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), String> {
+        getrandom::fill(bytes).map_err(|e| format!("the OS random source failed: {e}"))
+    }
 }
 
 /// A grant's name: a key of `grants.json`. [`GrantName::new`] admits lowercase letters,

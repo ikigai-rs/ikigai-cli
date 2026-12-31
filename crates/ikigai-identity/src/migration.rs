@@ -156,7 +156,18 @@ pub(crate) fn stamp_compact(millis: u64) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}{mi:02}{s:02}Z")
 }
 
-/// Milliseconds since the epoch → UTC civil time (Howard Hinnant's `civil_from_days`).
+/// `2026-09-16T17:28:13.042Z`: a UTC instant to the millisecond, as a `passkeys.log` line
+/// starts.
+pub(crate) fn stamp_iso_ms(millis: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil(millis);
+    format!(
+        "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:03}Z",
+        millis % 1000
+    )
+}
+
+/// Milliseconds since the epoch → UTC civil time (Howard Hinnant's `civil_from_days`). The
+/// crate's one copy: [`stamp_compact`] and [`stamp_iso_ms`] both read it.
 fn civil(millis: u64) -> (i64, u32, u32, u64, u64, u64) {
     let days = (millis / 86_400_000) as i64;
     let rest = millis % 86_400_000;
