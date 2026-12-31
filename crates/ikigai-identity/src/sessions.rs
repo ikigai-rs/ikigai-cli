@@ -1371,6 +1371,189 @@ impl SessionStore {
         Ok(())
     }
 
+    /// The session a re-assertion replaces, as its key in the table (the SHA-256 of its
+    /// token): the token's when `token` is given; else, for the HTTP door (whose page cannot
+    /// read its HttpOnly cookie), `session_id` — the non-secret [`session_id`] the sign-in
+    /// answered — which must be a session of a passkey the door's principal stands for; with
+    /// neither, the request's own session ([`SignedIn::Session`], ledger #4363), or for a
+    /// caller with a principal only, that principal's only live session. Never a guess
+    /// between two.
+    fn reassert_target(
+        &self,
+        token: Option<&str>,
+        session_id: Option<&str>,
+        door: SignedIn<'_>,
+    ) -> Result<String, IdentityError> {
+        let not_signed_in = || refused("you are not signed in — sign in first");
+        if let Some(token) = token {
+            return Ok(sha256_hex(token.trim().as_bytes()));
+        }
+        if let SignedIn::Token(token) = door {
+            return Ok(sha256_hex(token.trim().as_bytes()));
+        }
+        let credentials = door
+            .principal()
+            .map(|p| self.credentials_of(p))
+            .filter(|c| !c.is_empty())
+            .ok_or_else(not_signed_in)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| IdentityError::StatePoisoned)?;
+        self.read_log(&mut state);
+        let mine: Vec<&String> = state
+            .sessions
+            .iter()
+            .filter(|(_, s)| credentials.contains(&s.credential_id))
+            .map(|(key, _)| key)
+            .collect();
+        match (session_id, door) {
+            (Some(id), _) => mine
+                .into_iter()
+                .find(|key| key.as_str() == id.trim())
+                .cloned()
+                .ok_or_else(|| refused("that session is not one of your live sessions")),
+            // ★ The request's own session, whatever other device of the person is signed in.
+            (None, SignedIn::Session { key, .. }) => mine
+                .into_iter()
+                .find(|mine| mine.as_str() == key)
+                .cloned()
+                .ok_or_else(not_signed_in),
+            (None, _) => match mine.as_slice() {
+                [only] => Ok((*only).clone()),
+                [] => Err(not_signed_in()),
+                _ => Err(refused(
+                    "you have more than one session; name this one by its `sessionId`, or \
+                     sign in again",
+                )),
+            },
+        }
+    }
+
+    /// The live session the re-assertion would replace and the credential id of its passkey,
+    /// so the page can ask the authenticator for that passkey only (`allowCredentials`), and a
+    /// fresh [`Purpose::Reassert`] challenge. Spends nothing.
+    pub fn reassert_options(
+        &self,
+        token: Option<&str>,
+        session_id: Option<&str>,
+        door: SignedIn<'_>,
+        now: u64,
+    ) -> Result<(String, String), IdentityError> {
+        let key = self.reassert_target(token, session_id, door)?;
+        let who = self
+            .authenticate_key(key, now)
+            .ok_or_else(|| refused("you are not signed in — sign in first"))?;
+        let challenge = self.challenge(Purpose::Reassert, now)?;
+        Ok((who.enrolled.credential_id, challenge))
+    }
+
+    /// Reopen write with a fresh assertion by the SAME passkey (ledger #3816), once a session's
+    /// write has lapsed (#3815), at `site`, the listener the assertion ran at. The body:
+    /// `{session?, sessionId?, challenge, id, authenticatorData, clientDataJSON, signature}`,
+    /// the last five a fresh `navigator.credentials.get` answer to a [`Purpose::Reassert`]
+    /// challenge. It replaces the session `session` (a token) names; else the one `sessionId`
+    /// ([`session_id`]) names, of a passkey the door's principal stands for; else the request's
+    /// own session (`door`, [`SignedIn::Session`]). Returns the new token (the only copy) and
+    /// the identity.
+    ///
+    /// ★ **The same passkey, verified as a sign-in is.** ★ **Only that session is replaced**:
+    /// the passkey's other sessions (another device's) are untouched.
+    ///
+    /// Records one login line with `op` `reassert` either way.
+    pub fn reassert(
+        &self,
+        site: &Site,
+        body: &[u8],
+        door: SignedIn<'_>,
+        now: u64,
+    ) -> Result<(String, Authenticated), IdentityError> {
+        let answer = self.reassert_session(site, body, door, now);
+        let claimed = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string));
+        self.audit(
+            AuditClass::Login,
+            AuditLine {
+                op: "reassert",
+                door: "http",
+                outcome: if answer.is_ok() { "ok" } else { "denied" },
+                credential: claimed.as_deref(),
+                authenticated: answer.is_ok(),
+                sessions: usize::from(answer.is_ok()),
+                why: None,
+            },
+        );
+        answer
+    }
+
+    fn reassert_session(
+        &self,
+        site: &Site,
+        body: &[u8],
+        door: SignedIn<'_>,
+        now: u64,
+    ) -> Result<(String, Authenticated), IdentityError> {
+        let v: Value =
+            serde_json::from_slice(body).map_err(|e| refused(format!("not JSON: {e}")))?;
+        let field = |name: &str| v.get(name).and_then(Value::as_str);
+        let proof_key = proof_key_of(&v)?;
+        let key = self.reassert_target(field("session"), field("sessionId"), door)?;
+        let who = self
+            .authenticate_key(key.clone(), now)
+            .ok_or_else(|| refused("you are not signed in — sign in first"))?;
+        let verified = self.verify_assertion(site, &v, Purpose::Reassert, now)?;
+        if verified.enrolled.credential_id != who.enrolled.credential_id {
+            return Err(refused(format!(
+                "the passkey that answered is not the one you are signed in with (`{}`)",
+                who.enrolled.label
+            )));
+        }
+        // Answered only now that the session's own passkey signed it ([`MAX_PENDING`]).
+        self.answer_challenge(&verified.challenge, verified.expires, now)?;
+        // As `sign_in`: the entry is re-read under the lock, so a revocation or a grant change
+        // meanwhile stands, and the counter is stored.
+        let lock = self.host.lock_clients()?;
+        let mut enrolled = read_passkeys(&self.host)?
+            .remove(&verified.enrolled.credential_id)
+            .filter(|now| now.public_key == verified.enrolled.public_key)
+            .ok_or_else(|| refused("this passkey is not enrolled on this server"))?;
+        if verified.count > enrolled.sign_count {
+            enrolled.sign_count = verified.count;
+            write_passkey(&self.host, &lock, &enrolled)?;
+        }
+        drop(lock);
+        // ★ The one session it replaces, and no other of this passkey.
+        let ended = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| IdentityError::StatePoisoned)?;
+            let ended = state.sessions.remove(&key).is_some();
+            state.dirty |= ended;
+            self.save(&mut state);
+            ended
+        };
+        if !ended {
+            return Err(refused(
+                "that session ended while the passkey was answering",
+            ));
+        }
+        self.audit(
+            AuditClass::Logout,
+            AuditLine {
+                op: "session",
+                door: "http",
+                outcome: "ok",
+                credential: Some(&enrolled.credential_id),
+                authenticated: true,
+                sessions: 1,
+                why: Some("reasserted"),
+            },
+        );
+        self.open_session(enrolled, "reassert", proof_key, now)
+    }
+
     /// The credential id of the live session stored under `key`, without touching it.
     pub fn session_credential(&self, key: &str) -> Option<String> {
         let mut state = self.state.lock().ok()?;

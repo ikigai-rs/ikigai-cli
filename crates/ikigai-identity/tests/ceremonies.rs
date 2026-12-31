@@ -10,7 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use common::{gonk_host, owned};
 use ikigai_identity::{
-    operator, GrantName, Host, IdentityError, Purpose, Random, SessionStore, Site,
+    operator, GrantName, Host, IdentityError, Purpose, Random, SessionStore, SignedIn, Site,
 };
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -250,4 +250,112 @@ fn a_session_token_of_all_zeros_is_refused() {
         IdentityError::Random("the random source returned only zero bytes".into())
     );
     assert!(store.is_empty());
+}
+
+/// gonk's ledger #3816: past the write bound, a fresh assertion by the SAME passkey replaces
+/// the session with one that writes again; the passkey's other session is untouched, and an
+/// answer to another ceremony's challenge is refused.
+#[test]
+fn a_reassertion_reopens_write_for_that_session_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = gonk_host(dir.path());
+    host.bounds = ikigai_identity::Bounds::parse("gonk.", Some("240"), Some("14400")).unwrap();
+    let (_host, store, site, invite) = setup(host);
+    let device = Authenticator::new(0x11);
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    store
+        .register(&site, &device.register_body(&site, &c, &invite, None), 101)
+        .unwrap();
+    let c = store.challenge(Purpose::Login, 200).unwrap();
+    let (token, _) = store
+        .login(&site, &device.login_body(&site, &c, 1), 200)
+        .unwrap();
+    let c = store.challenge(Purpose::Login, 200).unwrap();
+    let (other, _) = store
+        .login(&site, &device.login_body(&site, &c, 2), 200)
+        .unwrap();
+    let later = 200 + 12 * 3600 + 10;
+    let who = store.authenticate(&token, later).unwrap();
+    assert_eq!(who.write_seconds(later), 0, "write lapsed");
+
+    let (credential, c) = store
+        .reassert_options(Some(&token), None, SignedIn::Principal(None), later)
+        .unwrap();
+    assert_eq!(credential, CRED);
+    // A sign-in challenge cannot be spent on a re-assertion.
+    let wrong = store.challenge(Purpose::Login, later).unwrap();
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&device.login_body(&site, &wrong, 3)).unwrap();
+    body["session"] = token.clone().into();
+    assert_eq!(
+        store
+            .reassert(
+                &site,
+                body.to_string().as_bytes(),
+                SignedIn::Principal(None),
+                later
+            )
+            .unwrap_err()
+            .to_string(),
+        "that challenge has expired or was issued for another ceremony"
+    );
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&device.login_body(&site, &c, 3)).unwrap();
+    body["session"] = token.clone().into();
+    let (fresh, who) = store
+        .reassert(
+            &site,
+            body.to_string().as_bytes(),
+            SignedIn::Principal(None),
+            later,
+        )
+        .unwrap();
+    assert!(who.write_seconds(later) > 0, "writes again");
+    assert!(
+        store.authenticate(&token, later).is_none(),
+        "the old session is replaced"
+    );
+    assert!(store.authenticate(&fresh, later).is_some());
+    assert!(
+        store.authenticate(&other, later).is_some(),
+        "the other session is untouched"
+    );
+}
+
+/// With two live sessions and no token or `sessionId`, a principal alone is not a guess.
+#[test]
+fn a_reassertion_never_guesses_between_two_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    let enrolled = store
+        .register(&site, &device.register_body(&site, &c, &invite, None), 101)
+        .unwrap();
+    for n in 0..2 {
+        let c = store.challenge(Purpose::Login, 200).unwrap();
+        store
+            .login(&site, &device.login_body(&site, &c, n + 1), 200)
+            .unwrap();
+    }
+    let principal = enrolled.person.clone();
+    assert_eq!(
+        store
+            .reassert_options(None, None, SignedIn::Principal(Some(&principal)), 201)
+            .unwrap_err()
+            .to_string(),
+        "you have more than one session; name this one by its `sessionId`, or sign in again"
+    );
+    assert_eq!(
+        store
+            .reassert_options(
+                None,
+                Some("nope"),
+                SignedIn::Principal(Some(&principal)),
+                201
+            )
+            .unwrap_err()
+            .to_string(),
+        "that session is not one of your live sessions"
+    );
 }
