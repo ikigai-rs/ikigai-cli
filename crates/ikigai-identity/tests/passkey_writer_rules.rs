@@ -2,7 +2,8 @@
 //! lock each holds and in what order, the modes it leaves, that a file is replaced and never
 //! rewritten in place, that the people step is written only with the command's own change,
 //! that no invite code reaches a file, and that two hosts' invites stay apart. Beside them, the
-//! library's part of gonk's race tests `invite_redeem_race_2777` and `passkey_revoke_race_2776`.
+//! library's part of gonk's race test `invite_redeem_race_2777`; that of `passkey_revoke_race_2776`
+//! is a unit test in `src/people.rs`, since the write it races is not public.
 
 mod common;
 
@@ -13,7 +14,7 @@ use std::time::Duration;
 use common::{gonk_host, owned};
 use ikigai_identity::files::FileLock;
 use ikigai_identity::invite::redeem;
-use ikigai_identity::people::{migrate, read_passkeys, write_passkey};
+use ikigai_identity::people::migrate;
 use ikigai_identity::{operator, GrantName, Host, IdentityError, IriScheme, OsRandom, Which};
 
 const READ: [&str; 1] = ["urn:cap:ledger:read:default"];
@@ -363,37 +364,4 @@ fn a_redeemed_invite_is_not_revived_by_a_concurrent_invite() {
         violations.len(),
         violations.join("\n")
     );
-}
-
-/// Ledger #2776, the library's part of `a_revoke_is_not_undone_by_a_concurrent_sign_in`: a
-/// sign-in writes its counter back holding the clients lock from its read to its write, and
-/// only for a passkey still enrolled. A revoke racing it waits for that lock, so it is never
-/// undone; a sign-in after it finds the passkey gone and writes nothing back.
-#[test]
-fn a_revoke_is_not_undone_by_a_concurrent_counter_write() {
-    for round in 0..30 {
-        let home = tempfile::tempdir().unwrap();
-        let host = host_with_files(home.path());
-        migrate(&host).unwrap();
-        let barrier = Barrier::new(2);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                barrier.wait();
-                // What a sign-in does with a moved counter (part 3 moves the sign-in itself).
-                let lock = host.lock_clients().unwrap();
-                if let Some(mut phone) = read_passkeys(&host).unwrap().remove("cGhvbmU") {
-                    phone.sign_count += 1;
-                    write_passkey(&host, &lock, &phone).unwrap();
-                }
-            });
-            s.spawn(|| {
-                barrier.wait();
-                operator::revoke(&host, Which::Label("phone"), 0).unwrap();
-            });
-        });
-        assert!(
-            !read_passkeys(&host).unwrap().contains_key("cGhvbmU"),
-            "round {round}: the revoked passkey is enrolled again"
-        );
-    }
 }

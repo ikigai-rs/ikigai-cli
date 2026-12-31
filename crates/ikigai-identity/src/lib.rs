@@ -22,6 +22,13 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+// The integration tests' `Host` with gonk's values, for the unit tests too.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+extern crate self as ikigai_identity;
+
 pub mod certificate;
 mod error;
 pub mod file_cache;
@@ -40,8 +47,8 @@ pub use people::{Passkey, Person};
 /// Everything a host decides about its identity files.
 #[derive(Clone)]
 pub struct Host {
-    /// The host's own directory, where every identity file is kept (made 0700 before the
-    /// first write).
+    /// The host's own directory, where every identity file is kept. [`Host::keep_private`]
+    /// makes it, and sets it to 0700.
     pub state_dir: PathBuf,
     /// The IRI prefixes the host names its principals with.
     pub iri: IriScheme,
@@ -81,7 +88,8 @@ impl fmt::Debug for Host {
 pub struct IriScheme {
     /// A person: the prefix of `<prefix><id>`.
     pub person: String,
-    /// A passkey operation's resource: the prefix of `<prefix><op>`.
+    /// A passkey, by its credential id: the prefix [`Host::passkey_iri`] mints with, and what a
+    /// `passkeys.log` line names. gonk's passkey operations share it, `<prefix><op>`.
     pub passkey: String,
     /// A QUIC client, by its certificate's fingerprint: the prefix every client IRI is minted
     /// with.
@@ -112,8 +120,12 @@ pub trait ScopePolicy: Send + Sync {
 }
 
 /// A source of random bytes: it fills the buffer it is given, or says why it could not.
+///
+/// ★ An invite code is these bytes and nothing else, so a server uses [`OsRandom`]. Anything
+/// predictable here lets a stranger enroll; fixed bytes are for a snapshot test.
 pub trait Random: Send + Sync {
-    /// Fill `bytes`; `Err(sentence)` when the source failed.
+    /// Fill EVERY byte of `bytes`; `Err(sentence)` when the source failed. The buffer arrives
+    /// zeroed and is used as it is left, so `Ok` without filling it is a code of zeros.
     fn fill(&self, bytes: &mut [u8]) -> Result<(), String>;
 }
 

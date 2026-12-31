@@ -306,6 +306,10 @@ pub fn set_grant(
 /// certificate's enrollment refuses — the same grant name may be shared by a certificate and a
 /// passkey, and that sharing is the point, so silently replacing it would change the other
 /// identity's authority too.
+///
+/// The grant is written before the invite: when the random source or `invites.json` then fails,
+/// the grant stays as written. `minutes` is not bounded here; the host's command bounds it (gonk:
+/// 1 to 1440).
 pub fn invite(
     host: &Host,
     grant: &GrantName,
@@ -591,7 +595,8 @@ fn resolve_person_in(
 /// passkeys enrolled as two people become one. The passkey then holds that person's grants,
 /// and its writes from now on are that person's. The person it named before is kept, with its
 /// label and grants, even when no passkey names it any more: the record still names it, and
-/// nothing can sign in as it. Returns the passkey and the person IRI it named before.
+/// this passkey no longer signs in as it. Returns the passkey and the person IRI it
+/// named before.
 pub fn attach(
     host: &Host,
     which: Which<'_>,

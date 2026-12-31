@@ -203,13 +203,13 @@ fn rewriting_a_grant_names_what_it_removes_and_adds() {
 fn set_grant_backs_up_and_refuses_as_it_did() {
     let home = tempfile::tempdir().unwrap();
     let host = gonk_host(home.path());
-    let g = name("chris");
+    let g = name("workshop");
     let none = operator::set_grant(&host, &g, &[], false, 0)
         .unwrap_err()
         .to_string();
     assert_eq!(
         none,
-        "grant set chris: these flags name no scope; nothing was written. Name one with \
+        "grant set workshop: these flags name no scope; nothing was written. Name one with \
          --ledger, --browse, --browse-graph, --script or --scope"
     );
     let first = owned(&["urn:cap:ledger:read:default"]);

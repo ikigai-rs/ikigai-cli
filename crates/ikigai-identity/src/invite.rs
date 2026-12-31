@@ -7,8 +7,9 @@
 //!
 //! ★ **An invite is checked before anything about the passkeys enrolled** (ledger #5398): a
 //! registration asks [`invite_grant`] first and only then [`refuse_taken_label`], so a stranger
-//! without a live invite learns nothing about the labels enrolled. The registration itself
-//! moves in part 3 (sessions); these are the checks it calls, in that order.
+//! whose code was never issued, or has been redeemed, learns nothing about the labels enrolled.
+//! The registration itself moves in part 3 (sessions); these are the checks it calls, in that
+//! order.
 //!
 //! Copied from `ikigai-gonk`'s `src/identity.rs` at `4d5d4d6f` (ledger #5516).
 
@@ -38,6 +39,10 @@ pub fn invite_person_of(host: &Host, code: &str) -> Result<Option<String>, Ident
 /// locks are taken in ([`crate::files`]).
 ///
 /// An expired code is spent too: it is removed, and then refused.
+///
+/// ★ The answer is the grant alone. A person's invite
+/// ([`crate::operator::invite_person`]) enrolls under that person, whose grants are read then:
+/// ask [`invite_person_of`] before redeeming, since the entry is gone afterward.
 pub fn redeem(host: &Host, code: &str, now: u64) -> Result<String, IdentityError> {
     let _lock = host.lock_invites()?;
     let mut doc = read_object(&host.invites_json())?;

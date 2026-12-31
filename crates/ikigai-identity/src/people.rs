@@ -224,12 +224,33 @@ pub struct Migration {
 }
 
 /// Give every enrollment from before people its person (ledger #4305), under the clients
-/// lock ([`migrate_locked`]). Returns how many passkeys were migrated.
+/// lock. Returns how many passkeys were migrated.
 pub fn migrate_people(host: &Host) -> Result<usize, IdentityError> {
     migrate(host).map(|m| m.migrated)
 }
 
-/// [`migrate_people`], saying what it did and which backup holds the file before.
+/// Give every enrollment from before people its own person (ledger #4305): a new `people`
+/// entry carrying that passkey's label and grants, and `person` and `rp_id` on the passkey.
+/// Nothing is merged: two passkeys become two people, and `passkey attach` is how an operator
+/// makes them one. The new file is written whole and renamed into place. A file with nothing
+/// to change is not written, so a second run changes nothing.
+///
+/// ★ **The backup is always a file from before people** (ledger #4368). Every writer of
+/// `clients.json` that holds passkeys runs this first, under the lock it holds, so no new-form
+/// entry is written before the first backup. The first is [`Host::people_backup`], never
+/// overwritten while it can be read as text; when it is there and differs from the file being migrated now (a rollback
+/// restored it, an older release changed it, and this is the re-upgrade), the file is kept as a
+/// stamped one beside it and that is the one [`Migration::backup`] names.
+///
+/// ★ **An old-form entry whose person already exists** (put back by hand from a backup, or
+/// written by `passkey attach` or an older release) is pointed at that person: its own grants
+/// are dropped, never copied over the person's, and a difference is reported.
+///
+/// ★ **Every migrated entry keeps its person's grants as `grants`** (`mirror_grants`), so
+/// an older release still starts on the file. A mirror that differs from its person's list is
+/// rewritten here, with a warning.
+///
+/// Takes the clients lock. Returns what it did and which backup holds the file before.
 pub fn migrate(host: &Host) -> Result<Migration, IdentityError> {
     match std::fs::metadata(host.clients_json()) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Migration::default()),
@@ -267,27 +288,8 @@ pub(crate) fn mirror_grants(object: &mut Map<String, Value>, grants: &[String]) 
     before != (object.get("grants").cloned(), object.get("grant").cloned())
 }
 
-/// Give every enrollment from before people its own person (ledger #4305): a new `people`
-/// entry carrying that passkey's label and grants, and `person` and `rp_id` on the passkey.
-/// Nothing is merged: two passkeys become two people, and `passkey attach` is how an operator
-/// makes them one. The new file is written whole and renamed into place. A file with nothing
-/// to change is not written, so a second run changes nothing.
-///
-/// ★ **The backup is always a file from before people** (ledger #4368). Every writer of
-/// `clients.json` that holds passkeys runs this first, under the lock it holds, so no new-form
-/// entry is written before the first backup. The first is [`Host::people_backup`], never
-/// overwritten; when it is there and differs from the file being migrated now (a rollback
-/// restored it, an older release changed it, and this is the re-upgrade), the file is kept as a
-/// stamped one beside it and that is the one [`Migration::backup`] names.
-///
-/// ★ **An old-form entry whose person already exists** (put back by hand from a backup, or
-/// written by `passkey attach` or an older release) is pointed at that person: its own grants
-/// are dropped, never copied over the person's, and a difference is reported.
-///
-/// ★ **Every migrated entry keeps its person's grants as `grants`** (`mirror_grants`), so
-/// an older release still starts on the file. A mirror that differs from its person's list is
-/// rewritten here, with a warning.
-pub fn migrate_locked(host: &Host, lock: &FileLock) -> Result<Migration, IdentityError> {
+/// [`migrate`], under a clients lock the caller holds.
+pub(crate) fn migrate_locked(host: &Host, lock: &FileLock) -> Result<Migration, IdentityError> {
     let staged = Staged::read(host, lock)?;
     if !staged.due() {
         return Ok(staged.done);
@@ -559,7 +561,14 @@ fn entry_grants(id: &str, entry: &Value) -> Result<Vec<String>, String> {
 /// Write one passkey entry into `clients.json`, keeping every other key (the QUIC clients,
 /// the default) exactly as it was. The caller holds `lock` from the read it decided on to
 /// here, so no other change to the file lands in between and is undone (ledger #2776).
-pub fn write_passkey(host: &Host, lock: &FileLock, entry: &Passkey) -> Result<(), IdentityError> {
+///
+/// ★ Not public: it asks no policy, checks no grant name and writes no `passkeys.log` line, and
+/// nothing says `lock` is this host's clients lock. Its callers do all four.
+pub(crate) fn write_passkey(
+    host: &Host,
+    lock: &FileLock,
+    entry: &Passkey,
+) -> Result<(), IdentityError> {
     // ★ The migration first, under this lock (ledger #4368), so the backup it keeps is the
     // file from before people, never one this write already changed; and in the same write
     // as the change (ledger #4432).
@@ -660,4 +669,49 @@ pub fn checked_passkeys(host: &Host) -> Result<BTreeMap<String, Passkey>, Identi
         }
     }
     read_passkeys(host).map_err(|e| IdentityError::Invalid(format!("{}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{common::gonk_host, operator, Which};
+
+    /// Ledger #2776, the library's part of `a_revoke_is_not_undone_by_a_concurrent_sign_in`: a
+    /// sign-in writes its counter back holding the clients lock from its read to its write, and
+    /// only for a passkey still enrolled. A revoke racing it waits for that lock, so it is never
+    /// undone; a sign-in after it finds the passkey gone and writes nothing back.
+    #[test]
+    fn a_revoke_is_not_undone_by_a_concurrent_counter_write() {
+        for round in 0..30 {
+            let home = tempfile::tempdir().unwrap();
+            let host = gonk_host(home.path());
+            std::fs::create_dir_all(host.dir()).unwrap();
+            std::fs::write(
+                host.clients_json(),
+                r#"{"passkeys":{"cGhvbmU":{"grant":"viewer","label":"phone","public_key":"BBBB"}}}"#,
+            )
+            .unwrap();
+            migrate(&host).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    // What a sign-in does with a moved counter (part 3 moves the sign-in itself).
+                    let lock = host.lock_clients().unwrap();
+                    if let Some(mut phone) = read_passkeys(&host).unwrap().remove("cGhvbmU") {
+                        phone.sign_count += 1;
+                        write_passkey(&host, &lock, &phone).unwrap();
+                    }
+                });
+                s.spawn(|| {
+                    barrier.wait();
+                    operator::revoke(&host, Which::Label("phone"), 0).unwrap();
+                });
+            });
+            assert!(
+                !read_passkeys(&host).unwrap().contains_key("cGhvbmU"),
+                "round {round}: the revoked passkey is enrolled again"
+            );
+        }
+    }
 }

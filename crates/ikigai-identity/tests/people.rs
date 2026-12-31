@@ -451,13 +451,13 @@ fn an_invites_grant_is_written_whole_or_not_at_all() {
     let host = gonk_host(home.path());
     let mut first = owned(&READ);
     first.push("urn:cap:ledger:read:notes".to_string());
-    operator::invite(&host, &name("chris"), &first, false, 30, 1_000).unwrap();
+    operator::invite(&host, &name("guest"), &first, false, 30, 1_000).unwrap();
     let mut forced = owned(&READ);
     forced.push("urn:cap:exec:read:git".to_string());
-    operator::invite(&host, &name("chris"), &forced, true, 30, 1_000).unwrap();
+    operator::invite(&host, &name("guest"), &forced, true, 30, 1_000).unwrap();
     let doc = read_object(&host.grants_json()).unwrap();
-    assert_eq!(doc["chris"], json!(forced), "written whole");
-    operator::invite(&host, &name("chris"), &forced, false, 30, 1_000).unwrap();
+    assert_eq!(doc["guest"], json!(forced), "written whole");
+    operator::invite(&host, &name("guest"), &forced, false, 30, 1_000).unwrap();
 
     let fresh = tempfile::tempdir().unwrap();
     let host = gonk_host(fresh.path());

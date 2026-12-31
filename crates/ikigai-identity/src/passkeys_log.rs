@@ -78,7 +78,7 @@ pub(crate) fn record(
 /// [`LogClass::GrantAdded`] or [`LogClass::GrantRemoved`] line ends with
 /// `person=<person IRI>` (ledger #4363): the grant list is the person's, so the change is every
 /// passkey of that person's.
-pub fn record_with(
+pub(crate) fn record_with(
     host: &Host,
     class: LogClass,
     target: &Passkey,

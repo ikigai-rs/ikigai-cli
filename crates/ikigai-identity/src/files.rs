@@ -2,9 +2,11 @@
 //! file is read and written.
 //!
 //! ★ Every write is atomic and private: a temporary file beside the target, created 0600,
-//! `sync_all`, renamed over it, under that file's [`FileLock`]; the directory is made 0700
-//! ([`private_dir`]) before the first write in every writer. The locks are taken in ONE
-//! order: clients, then grants, then invites.
+//! `sync_all`, renamed over it, under that file's [`FileLock`]. The certificate and grant
+//! writers and [`crate::operator::invite`] make the directory 0700 first ([`private_dir`]); the
+//! passkey commands, [`crate::invite::redeem`] and the people migration need it to be there and
+//! leave its mode alone, so a host calls [`Host::keep_private`] as it starts. The locks are taken
+//! in ONE order: clients, then grants, then invites.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -78,8 +80,8 @@ impl Host {
 
     /// The exclusive lock on `.<name>.lock` beside the authority file `name`. With no
     /// directory there is no file to write, and nothing to hold: the write itself will fail.
-    /// Every writer makes the directory first with [`private_dir`], so the first command in
-    /// an empty state directory leaves it at 0700, not the umask's mode (ledger #5472).
+    /// A writer that can be the first command in an empty state directory makes it first with
+    /// [`private_dir`], so it is left at 0700, not the umask's mode (ledger #5472).
     ///
     /// ★ **Taken in one order: clients, then grants, then invites**, never the reverse, so two
     /// writers that each need two of them cannot wait on each other. And never twice in one
