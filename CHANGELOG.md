@@ -8,7 +8,8 @@ from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 - `sessions.json` with its format 1 to 2 step and its one-time backup, and `sessions_unsaved`
   (gonk's ledger #5514).
 - Sealed challenges, and the session proof with its nonces.
-- Registration and sign-in (`SessionStore::register`, `login`, checked by `ikigai-passkey`).
+- Registration, sign-in, re-assertion and widening by invite (`SessionStore::register`,
+  `login`, `reassert`, `add_grant` and its preview), checked by `ikigai-passkey`.
 - `authenticate` (gonk's `identity_at`, in its order) and `signed_in`.
 - The `passkeys.log` tail, and every sign-out (`logout`, `logout_session` with
   `SessionSignOut`, `logout_all`, `logout_credential`).
@@ -20,8 +21,8 @@ from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 One change is not a copy: a random draw that comes back all zeros is refused, for an invite
 code, a new person id, a challenge's seal key and nonce, and a session token.
 
-Not moved yet: `reassert`, `add_grant` and their previews, `scopes`, `gate`, `split_unproven`
-and `Identity::open`. Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace
+`SessionStore::open` runs the people migration first, as gonk does. Not moved yet: `scopes`,
+`gate` and `split_unproven`. Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace
 changes.
 
 **`ikigai-identity`, part 2 of 4: people, passkeys and invites** (ledger #5516). Copied
