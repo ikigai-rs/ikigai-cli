@@ -14,6 +14,7 @@ from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 - The `passkeys.log` tail, and every sign-out (`logout`, `logout_session` with
   `SessionSignOut`, `logout_all`, `logout_credential`).
 - `Site` with its cookies, and `Bounds::parse`, which names each key under the host's prefix.
+- The proof gate (`SessionStore::gate`) by a new required `ScopePolicy::keeps_without_proof`.
 
 `Host` gains `cookie_name`, `audit` (an `AuditSink`) and `bounds`. `invite::redeem` and the
 `refuse_*` checks are now private to the crate: a host registers through `register`.
@@ -21,8 +22,7 @@ from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 One change is not a copy: a random draw that comes back all zeros is refused, for an invite
 code, a new person id, a challenge's seal key and nonce, and a session token.
 
-`SessionStore::open` runs the people migration first, as gonk does. Not moved yet: `scopes`,
-`gate` and `split_unproven`. Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace
+`SessionStore::open` runs the people migration first, as gonk does. Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace
 changes.
 
 **`ikigai-identity`, part 2 of 4: people, passkeys and invites** (ledger #5516). Copied
