@@ -1,0 +1,486 @@
+### step 1: each kind of entry connects for the first time
+connect 1111111111111111111111111111111111111111111111111111111111111111: admitted, session principal Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+connect 2222222222222222222222222222222222222222222222222222222222222222: admitted, session principal Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+connect 3333333333333333333333333333333333333333333333333333333333333333: admitted, session principal Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+connect 4444444444444444444444444444444444444444444444444444444444444444: refused
+a person's client (1111111111111111111111111111111111111111111111111111111111111111): grant "writer"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+a machine client (2222222222222222222222222222222222222222222222222222222222222222): grant "machine"
+  scopes: urn:cap:ledger:read:default urn:cap:principal:urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222 urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+a label-only entry under `default` (3333333333333333333333333333333333333333333333333333333333333333): grant "shared"
+  scopes: urn:cap:ledger:read:default urn:cap:principal:urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333 urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+an unknown fingerprint (4444444444444444444444444444444444444444444444444444444444444444): refused: this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+== clients.json
+{
+  "people": {
+    "XV5fYGFiY2Rl": {
+      "label": "test person",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "dGVzdC1maXh0dXJlLWNyZWRlbnRpYWw": {
+      "person": "urn:iki:gonk:person:id:XV5fYGFiY2Rl",
+      "rp_id": "localhost",
+      "label": "test person",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  },
+  "clients": {
+    "1111111111111111111111111111111111111111111111111111111111111111": "writer",
+    "2222222222222222222222222222222222222222222222222222222222222222": {
+      "grant": "machine",
+      "label": "test machine"
+    },
+    "3333333333333333333333333333333333333333333333333333333333333333": {
+      "label": "test spare"
+    }
+  },
+  "default": "shared"
+}
+== grants.json
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ],
+  "machine": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ],
+  "shared": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ]
+}
+
+### step 2: and again: no grant changed, so the minter prints nothing
+connect 1111111111111111111111111111111111111111111111111111111111111111: admitted, session principal Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+connect 2222222222222222222222222222222222222222222222222222222222222222: admitted, session principal Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+connect 3333333333333333333333333333333333333333333333333333333333333333: admitted, session principal Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+connect 4444444444444444444444444444444444444444444444444444444444444444: refused
+a person's client (1111111111111111111111111111111111111111111111111111111111111111): grant "writer"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+a machine client (2222222222222222222222222222222222222222222222222222222222222222): grant "machine"
+  scopes: urn:cap:ledger:read:default urn:cap:principal:urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222 urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+a label-only entry under `default` (3333333333333333333333333333333333333333333333333333333333333333): grant "shared"
+  scopes: urn:cap:ledger:read:default urn:cap:principal:urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333 urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+an unknown fingerprint (4444444444444444444444444444444444444444444444444444444444444444): refused: this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+== clients.json
+{
+  "people": {
+    "XV5fYGFiY2Rl": {
+      "label": "test person",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "dGVzdC1maXh0dXJlLWNyZWRlbnRpYWw": {
+      "person": "urn:iki:gonk:person:id:XV5fYGFiY2Rl",
+      "rp_id": "localhost",
+      "label": "test person",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  },
+  "clients": {
+    "1111111111111111111111111111111111111111111111111111111111111111": "writer",
+    "2222222222222222222222222222222222222222222222222222222222222222": {
+      "grant": "machine",
+      "label": "test machine"
+    },
+    "3333333333333333333333333333333333333333333333333333333333333333": {
+      "label": "test spare"
+    }
+  },
+  "default": "shared"
+}
+== grants.json
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ],
+  "machine": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ],
+  "shared": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ]
+}
+
+### step 3: the machine client is enrolled under `writer` (client add --force)
+connect 2222222222222222222222222222222222222222222222222222222222222222: admitted, session principal Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+connect 2222222222222222222222222222222222222222222222222222222222222222: admitted, session principal Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+a person's client (1111111111111111111111111111111111111111111111111111111111111111): grant "writer"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+a machine client (2222222222222222222222222222222222222222222222222222222222222222): grant "writer"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+a label-only entry under `default` (3333333333333333333333333333333333333333333333333333333333333333): grant "shared"
+  scopes: urn:cap:ledger:read:default urn:cap:principal:urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333 urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+an unknown fingerprint (4444444444444444444444444444444444444444444444444444444444444444): refused: this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+== clients.json
+{
+  "people": {
+    "XV5fYGFiY2Rl": {
+      "label": "test person",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "dGVzdC1maXh0dXJlLWNyZWRlbnRpYWw": {
+      "person": "urn:iki:gonk:person:id:XV5fYGFiY2Rl",
+      "rp_id": "localhost",
+      "label": "test person",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  },
+  "default": "shared",
+  "clients": {
+    "1111111111111111111111111111111111111111111111111111111111111111": "writer",
+    "2222222222222222222222222222222222222222222222222222222222222222": {
+      "grant": "writer",
+      "label": "writer"
+    },
+    "3333333333333333333333333333333333333333333333333333333333333333": {
+      "label": "test spare"
+    }
+  }
+}
+== grants.json
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ],
+  "machine": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ],
+  "shared": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ]
+}
+
+### step 4: `shared` widens under the same name: the minter prints nothing
+connect 3333333333333333333333333333333333333333333333333333333333333333: admitted, session principal Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+a person's client (1111111111111111111111111111111111111111111111111111111111111111): grant "writer"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+a machine client (2222222222222222222222222222222222222222222222222222222222222222): grant "writer"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+a label-only entry under `default` (3333333333333333333333333333333333333333333333333333333333333333): grant "shared"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+an unknown fingerprint (4444444444444444444444444444444444444444444444444444444444444444): refused: this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+== clients.json
+{
+  "people": {
+    "XV5fYGFiY2Rl": {
+      "label": "test person",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "dGVzdC1maXh0dXJlLWNyZWRlbnRpYWw": {
+      "person": "urn:iki:gonk:person:id:XV5fYGFiY2Rl",
+      "rp_id": "localhost",
+      "label": "test person",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  },
+  "default": "shared",
+  "clients": {
+    "1111111111111111111111111111111111111111111111111111111111111111": "writer",
+    "2222222222222222222222222222222222222222222222222222222222222222": {
+      "grant": "writer",
+      "label": "writer"
+    },
+    "3333333333333333333333333333333333333333333333333333333333333333": {
+      "label": "test spare"
+    }
+  }
+}
+== grants.json
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ],
+  "machine": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ],
+  "shared": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+
+client remove --fingerprint: bundle None, unenrolled Some("2222222222222222222222222222222222222222222222222222222222222222")
+### step 5: the machine client is revoked (client remove --fingerprint)
+connect 2222222222222222222222222222222222222222222222222222222222222222: refused
+connect 2222222222222222222222222222222222222222222222222222222222222222: refused
+a person's client (1111111111111111111111111111111111111111111111111111111111111111): grant "writer"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+a machine client (2222222222222222222222222222222222222222222222222222222222222222): refused: this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+a label-only entry under `default` (3333333333333333333333333333333333333333333333333333333333333333): grant "shared"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+an unknown fingerprint (4444444444444444444444444444444444444444444444444444444444444444): refused: this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+== clients.json
+{
+  "people": {
+    "XV5fYGFiY2Rl": {
+      "label": "test person",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "dGVzdC1maXh0dXJlLWNyZWRlbnRpYWw": {
+      "person": "urn:iki:gonk:person:id:XV5fYGFiY2Rl",
+      "rp_id": "localhost",
+      "label": "test person",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  },
+  "default": "shared",
+  "clients": {
+    "1111111111111111111111111111111111111111111111111111111111111111": "writer",
+    "3333333333333333333333333333333333333333333333333333333333333333": {
+      "label": "test spare"
+    }
+  }
+}
+== grants.json
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ],
+  "machine": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ],
+  "shared": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+
+client remove --fingerprint again: no certificate with fingerprint 2222222222222222222222222222222222222222222222222222222222222222 is enrolled in <home>/gonk/clients.json
+
+### step 6: the revoked client is enrolled again: the minter announces it
+connect 2222222222222222222222222222222222222222222222222222222222222222: admitted, session principal Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+a person's client (1111111111111111111111111111111111111111111111111111111111111111): grant "writer"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111")
+a machine client (2222222222222222222222222222222222222222222222222222222222222222): grant "machine"
+  scopes: urn:cap:ledger:read:default urn:cap:principal:urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222 urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222")
+a label-only entry under `default` (3333333333333333333333333333333333333333333333333333333333333333): grant "shared"
+  scopes: urn:cap:ledger:read:default urn:cap:ledger:write:default urn:cap:principal:urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333 urn:cap:store:read:graph:urn:collab:participants urn:cap:store:read:graph:urn:iki:ledger:graph:default urn:cap:store:read:graph:urn:iki:ledger:graph:default:session urn:cap:store:write:graph:urn:iki:ledger:graph:default urn:cap:store:write:graph:urn:iki:ledger:graph:default:session
+  capability principal: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+  principal at the QUIC door: Some("urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333")
+an unknown fingerprint (4444444444444444444444444444444444444444444444444444444444444444): refused: this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+== clients.json
+{
+  "people": {
+    "XV5fYGFiY2Rl": {
+      "label": "test person",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "dGVzdC1maXh0dXJlLWNyZWRlbnRpYWw": {
+      "person": "urn:iki:gonk:person:id:XV5fYGFiY2Rl",
+      "rp_id": "localhost",
+      "label": "test person",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  },
+  "default": "shared",
+  "clients": {
+    "1111111111111111111111111111111111111111111111111111111111111111": "writer",
+    "3333333333333333333333333333333333333333333333333333333333333333": {
+      "label": "test spare"
+    },
+    "2222222222222222222222222222222222222222222222222222222222222222": {
+      "grant": "machine",
+      "label": "machine"
+    }
+  }
+}
+== grants.json
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ],
+  "machine": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session"
+  ],
+  "shared": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+
+### the minter's stderr
+### step 1: each kind of entry connects for the first time
+ikigai-gonk: quic client urn:iki:host:gonk:client:1111111111111111111111111111111111111111111111111111111111111111 → grant "writer"
+ikigai-gonk: quic client urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222 → grant "machine"
+ikigai-gonk: quic client urn:iki:host:gonk:client:3333333333333333333333333333333333333333333333333333333333333333 → grant "shared"
+ikigai-gonk: REFUSED a trusted client certificate — this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+  fingerprint: 4444444444444444444444444444444444444444444444444444444444444444
+  enroll it with `ikigai-gonk client add <its name> --ledger <ledger>=<authority>`
+### step 2: and again: no grant changed, so the minter prints nothing
+ikigai-gonk: REFUSED a trusted client certificate — this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+  fingerprint: 4444444444444444444444444444444444444444444444444444444444444444
+  enroll it with `ikigai-gonk client add <its name> --ledger <ledger>=<authority>`
+### step 3: the machine client is enrolled under `writer` (client add --force)
+ikigai-gonk: quic client urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222 → grant "writer"
+### step 4: `shared` widens under the same name: the minter prints nothing
+### step 5: the machine client is revoked (client remove --fingerprint)
+ikigai-gonk: REFUSED a trusted client certificate — this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+  fingerprint: 2222222222222222222222222222222222222222222222222222222222222222
+  enroll it with `ikigai-gonk client add <its name> --ledger <ledger>=<authority>`
+ikigai-gonk: REFUSED a trusted client certificate — this certificate is not enrolled: the `clients` map has no entry for it (a `default` grant serves only enrolled entries that name no grant)
+  fingerprint: 2222222222222222222222222222222222222222222222222222222222222222
+  enroll it with `ikigai-gonk client add <its name> --ledger <ledger>=<authority>`
+### step 6: the revoked client is enrolled again: the minter announces it
+ikigai-gonk: quic client urn:iki:host:gonk:client:2222222222222222222222222222222222222222222222222222222222222222 → grant "machine"
+### end
+
+### a QUIC caller and urn:iki:gonk:passkey:{op}
+Source urn:iki:gonk:passkey:login-options: Unresolved(Iri("urn:iki:gonk:passkey:login-options"))
+Sink urn:iki:gonk:passkey:login-options: Unresolved(Iri("urn:iki:gonk:passkey:login-options"))
+Sink urn:iki:gonk:passkey:session: Unresolved(Iri("urn:iki:gonk:passkey:session"))
+Sink urn:iki:gonk:passkey:register-options: Unresolved(Iri("urn:iki:gonk:passkey:register-options"))
+Sink urn:iki:gonk:passkey:logout: Unresolved(Iri("urn:iki:gonk:passkey:logout"))
