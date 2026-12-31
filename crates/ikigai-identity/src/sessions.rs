@@ -3309,4 +3309,29 @@ mod tests {
             assert!(rp.gate(scopes, false).1.is_empty(), "{inert} is kept");
         }
     }
+
+    #[test]
+    fn a_budget_grant_is_kept_unproven_and_past_the_write_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = store(dir.path());
+        let budget = "urn:cap:store:budget:15000".to_string();
+        let scopes = vec![
+            "urn:cap:ledger:read:acme".to_string(),
+            "urn:cap:ledger:write:acme".to_string(),
+            budget.clone(),
+        ];
+        let (kept, rest) = rp.gate(scopes.clone(), false);
+        assert!(
+            kept.contains(&budget),
+            "unproven keeps the budget: {kept:?}"
+        );
+        assert_eq!(rest, ["urn:cap:ledger:write:acme"]);
+        let (kept, rest) = split_past_write(&scopes);
+        assert!(kept.contains(&budget), "{kept:?}");
+        assert_eq!(rest, ["urn:cap:ledger:write:acme"]);
+        // A budget never makes a read-only grant write, nor a session longer by itself.
+        let reader = vec!["urn:cap:ledger:read:acme".to_string(), budget.clone()];
+        assert!(split_past_write(&reader).1.is_empty());
+        assert!(!read_only(&[budget]));
+    }
 }
