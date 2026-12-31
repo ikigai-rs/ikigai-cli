@@ -56,6 +56,7 @@ pub fn gonk_host(config_home: &Path) -> Host {
         scope_policy: Arc::new(TestPolicy),
         name: "gonk".into(),
         random: Arc::new(OsRandom),
+        cookie_name: "gonk_session".into(),
     }
 }
 

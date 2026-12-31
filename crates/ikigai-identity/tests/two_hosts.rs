@@ -25,6 +25,7 @@ fn other_host(dir: &std::path::Path) -> Host {
         scope_policy: Arc::new(TestPolicy),
         name: "second".into(),
         random: Arc::new(OsRandom),
+        cookie_name: "second_session".into(),
     }
 }
 

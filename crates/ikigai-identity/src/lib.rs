@@ -41,12 +41,14 @@ pub mod operator;
 pub mod passkeys_log;
 pub mod people;
 pub mod sessions;
+pub mod site;
 
 pub use error::{IdentityError, Unrecorded};
 pub use operator::{GrantDiff, Which};
 pub use passkeys_log::GrantLogLine;
 pub use people::{Passkey, Person};
 pub use sessions::{Purpose, SessionStore};
+pub use site::Site;
 
 /// Everything a host decides about its identity files.
 #[derive(Clone)]
@@ -71,6 +73,10 @@ pub struct Host {
     /// Where an invite code's and a new person id's bytes come from: [`OsRandom`] everywhere
     /// but a snapshot test, which passes fixed bytes (ledger #5011).
     pub random: Arc<dyn Random>,
+    /// The session cookie's name (`gonk_session` for gonk). Two hosts on one machine need two
+    /// names: a browser sends both hosts' cookies to either, and a request carrying two
+    /// cookies of one name has no session.
+    pub cookie_name: String,
 }
 
 impl fmt::Debug for Host {
@@ -83,6 +89,7 @@ impl fmt::Debug for Host {
             .field("log_prefix", &self.log_prefix)
             .field("log_prefix_short", &self.log_prefix_short)
             .field("name", &self.name)
+            .field("cookie_name", &self.cookie_name)
             .finish_non_exhaustive()
     }
 }
