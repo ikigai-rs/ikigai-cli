@@ -2967,4 +2967,244 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "{mode:o}");
         }
     }
+
+    #[test]
+    fn one_passkey_signing_in_many_times_does_not_refuse_another_passkeys_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(dir.path(), Bounds::default(), 0);
+        let reads = vec!["urn:cap:ledger:read:default".to_string()];
+        for _ in 0..MAX_PENDING {
+            let reader = read_passkeys(&rp.host)
+                .ok()
+                .and_then(|mut p| p.remove("cmVhZGVy"));
+            match reader {
+                Some(reader) => {
+                    rp.open_session(reader, "login", None, 1_000).unwrap();
+                }
+                None => {
+                    session_as(&rp, "cmVhZGVy", "reader", &reads, 1_000);
+                }
+            }
+        }
+        session_as(&rp, "b3duZXI", "owner", &write_scopes(), 1_000);
+        let owner = read_passkeys(&rp.host).unwrap().remove("b3duZXI").unwrap();
+        let opened = rp.open_session(owner, "login", None, 1_010);
+        assert!(
+            opened.is_ok(),
+            "the owner cannot sign in: {:?}",
+            opened.err()
+        );
+    }
+
+    #[test]
+    fn a_passkeys_sign_in_past_its_bound_ends_its_least_recently_used_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(dir.path(), Bounds::default(), 0);
+        let reads = vec!["urn:cap:ledger:read:default".to_string()];
+        let daily = session_as(&rp, "cmVhZGVy", "reader", &reads, 1_000);
+        let reader = read_passkeys(&rp.host).unwrap().remove("cmVhZGVy").unwrap();
+        let mut idle = Vec::new();
+        for n in 1..MAX_SESSIONS_PER_PASSKEY as u64 {
+            idle.push(
+                rp.open_session(reader.clone(), "login", None, 1_000 + n)
+                    .unwrap()
+                    .0,
+            );
+        }
+        // The first sign-in is used again; none of the later ones is.
+        let now = 1_100;
+        assert!(rp.authenticate(&daily, now).is_some());
+        let (newest, _) = rp.open_session(reader, "login", None, now + 1).unwrap();
+        assert!(
+            rp.authenticate(&daily, now + 1).is_some(),
+            "the session signed in first but used just now stays"
+        );
+        assert!(
+            rp.authenticate(&idle[0], now + 1).is_none(),
+            "the least recently used session ended"
+        );
+        assert!(idle[1..]
+            .iter()
+            .all(|t| rp.authenticate(t, now + 1).is_some()));
+        assert!(rp.authenticate(&newest, now + 1).is_some());
+    }
+
+    #[test]
+    fn an_ended_session_stays_ended_after_a_restart() {
+        use crate::operator::{end_sessions, revoke};
+        use crate::Which;
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(dir.path(), Bounds::default(), 1_000);
+        let host = rp.host.clone();
+        let out = session_for(&rp, "b3V0", 1_000);
+        let page_all = session_for(&rp, "YWxs", 1_000);
+        let cli_up = session_for(&rp, "dXA", 1_000);
+        let cli_down = session_for(&rp, "ZG93bg", 1_000);
+        let revoked_up = session_for(&rp, "cmV2dXA", 1_000);
+        let revoked_down = session_for(&rp, "cmV2ZG93bg", 1_000);
+        let kept = session_for(&rp, "a2VwdA", 1_000);
+
+        rp.logout(&out);
+        assert_eq!(rp.logout_all(&page_all, 1_001), Some(1));
+        end_sessions(&host, Which::Credential("dXA"), 0).unwrap();
+        revoke(&host, Which::Credential("cmV2dXA"), 0).unwrap();
+        // The running server reads the log at its next request.
+        assert!(rp.authenticate(&kept, 1_002).is_some());
+        drop(rp);
+
+        // While no server runs.
+        end_sessions(&host, Which::Credential("ZG93bg"), 0).unwrap();
+        revoke(&host, Which::Credential("cmV2ZG93bg"), 0).unwrap();
+
+        let rp = SessionStore::open(host.clone(), 1_003);
+        // The revoked passkeys enrolled again under the same id: their old sessions stay ended.
+        for id in ["cmV2dXA", "cmV2ZG93bg"] {
+            let mut doc: Value =
+                serde_json::from_str(&std::fs::read_to_string(host.clients_json()).unwrap())
+                    .unwrap();
+            doc["passkeys"][id] = json!({
+                "grants": ["brian"], "label": id, "public_key": "AAAA", "sign_count": 0
+            });
+            std::fs::write(host.clients_json(), doc.to_string()).unwrap();
+        }
+        for (what, token) in [
+            ("signed out", &out),
+            ("signed out everywhere from the page", &page_all),
+            ("logout --all while up", &cli_up),
+            ("logout --all while down", &cli_down),
+            ("revoked while up", &revoked_up),
+            ("revoked while down", &revoked_down),
+        ] {
+            assert!(rp.authenticate(token, 1_004).is_none(), "{what}");
+        }
+        assert!(
+            rp.authenticate(&kept, 1_004).is_some(),
+            "the others' session is kept"
+        );
+
+        // A sign-in after a logout --all is not ended by reading that line again at a restart.
+        let fresh = session_for(&rp, "dXA", 1_005);
+        drop(rp);
+        let rp = SessionStore::open(host, 1_006);
+        assert!(rp.authenticate(&fresh, 1_006).is_some());
+    }
+
+    #[test]
+    fn a_budget_never_lengthens_a_session_only_a_read_does() {
+        let bounds = Bounds::parse("gonk.", Some("240"), None).unwrap();
+        let list = |scopes: &[&str]| scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let write_bound = bounds.write_seconds();
+        let longest = bounds.max_seconds();
+        assert!(longest > write_bound);
+        let budget = "urn:cap:store:budget:15000";
+        assert_eq!(
+            bounds.lifetime(&list(&[budget])),
+            write_bound,
+            "budget alone"
+        );
+        assert_eq!(
+            bounds.lifetime(&list(&["urn:cap:ledger:write:acme", budget])),
+            write_bound,
+            "a write plus a budget"
+        );
+        assert_eq!(
+            bounds.lifetime(&list(&["urn:cap:ledger:read:acme", budget])),
+            longest,
+            "a read plus a budget: the read outlasts the write bound"
+        );
+        assert_eq!(
+            bounds.lifetime(&list(&["urn:cap:ledger:read:acme"])),
+            longest,
+            "the read alone, as with the budget"
+        );
+    }
+
+    #[test]
+    fn only_reads_outlive_twelve_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounds = Bounds::parse("gonk.", Some("240"), Some(&minutes(240 * 3600))).unwrap();
+        let rp = bounded(dir.path(), bounds, 1_000);
+        let reads = vec!["urn:cap:ledger:read:default".to_string()];
+        let reader = session_as(&rp, "cmVhZA", "reader", &reads, 1_000);
+        let writer = session_as(&rp, "d3JpdGU", "writer", &write_scopes(), 1_000);
+        let widened = session_as(&rp, "d2lkZQ", "widened", &reads, 1_000);
+
+        let twelve = 1_000 + SESSION_SECONDS;
+        let who = rp.authenticate(&writer, twelve - 1).unwrap();
+        assert!(!read_only(&who.scopes));
+        let who = rp
+            .authenticate(&writer, twelve)
+            .expect("a write grant still reads");
+        assert!(read_only(&who.scopes), "a write grant only reads at 12 h");
+        assert!(!who.restore.is_empty());
+        let who = rp
+            .authenticate(&reader, twelve + 3_600)
+            .expect("read-only past 12 h");
+        assert_eq!(who.expires, 1_000 + 240 * 3_600);
+        assert!(
+            who.restore.is_empty(),
+            "nothing to restore: it never could write"
+        );
+        assert_eq!(who.write_seconds(twelve + 3_600), 0);
+        let who = rp.authenticate(&reader, 1_100).unwrap();
+        assert_eq!(
+            who.write_seconds(1_100),
+            0,
+            "a read-only grant has no write"
+        );
+
+        crate::operator::put_grant(
+            &rp.host,
+            &GrantName::new("widened").unwrap(),
+            &write_scopes(),
+            true,
+        )
+        .unwrap();
+        let who = rp
+            .authenticate(&widened, twelve + 3_600)
+            .expect("a grant that can write now still reads");
+        assert!(
+            read_only(&who.scopes),
+            "and writes no longer, 12 h after the sign-in"
+        );
+        assert!(!who.restore.is_empty());
+
+        let rp = SessionStore::open(rp.host.clone(), twelve + 7_200);
+        assert!(rp.authenticate(&reader, 1_000 + 239 * 3_600).is_some());
+        assert!(rp.authenticate(&reader, 1_000 + 240 * 3_600).is_none());
+    }
+
+    #[test]
+    fn a_short_setting_is_also_the_write_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounds = Bounds::parse("gonk.", Some("2"), Some("120")).unwrap();
+        let hours = bounds.max_seconds();
+        let rp = bounded(dir.path(), bounds, 1_000);
+        assert_eq!(bounds.write_seconds(), hours);
+        let token = session_for(&rp, "c2hvcnQ", 1_000);
+        let who = rp.authenticate(&token, 1_000 + hours - 1).unwrap();
+        assert!(who.restore.is_empty());
+        assert_eq!(who.write_seconds(1_000 + hours - 1), 1);
+        assert!(rp.authenticate(&token, 1_000 + hours).is_none());
+    }
+
+    #[test]
+    fn reads_and_git_reads_get_the_read_only_session() {
+        let mut git_reader = vec!["urn:cap:ledger:read:default".to_string()];
+        git_reader.push("urn:cap:exec:read:git".to_string());
+        assert!(read_only(&git_reader), "{git_reader:?}");
+        let mut retired = vec!["urn:cap:ledger:read:default".to_string()];
+        retired.push("urn:cap:exec:git".to_string());
+        assert!(!read_only(&retired), "the old spelling was never a read");
+
+        let dir = tempfile::tempdir().unwrap();
+        let bounds = Bounds::parse("gonk.", Some("240"), Some(&minutes(240 * 3600))).unwrap();
+        let rp = bounded(dir.path(), bounds, 1_000);
+        let token = session_as(&rp, "Y29kZQ", "code-reader", &git_reader, 1_000);
+        assert_eq!(bounds.lifetime(&git_reader), bounds.max_seconds());
+        let who = rp
+            .authenticate(&token, 1_000 + SESSION_SECONDS + 3_600)
+            .expect("a git reader's session outlives 12 h");
+        assert_eq!(who.expires, 1_000 + 240 * 3_600);
+    }
 }
