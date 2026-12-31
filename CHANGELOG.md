@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+**`ikigai mcp` lists a mounted host once per `tools/list`** (ledger #5569). Each templated
+tool was described by `Kernel::describe_pattern`, which lists the whole space again to find
+one entry. A mounted host answers every listing with its whole directory, so one mount took
+35 s to list its tools. Each tool is now described by the same `Meta` probe the selection walk
+made, and kept only if it is the contract the walk found. `tools/list` lists each mount once,
+and `tools/call` lists it once, down from two or three: the grant and the evidence are applied
+to that one listing. The tools, their names, schemas, descriptions and order, and every refusal
+sentence are unchanged. With a peer that takes 200 ms per listing and 20 templated tools,
+`tools/list` went from 4.61 s to 0.21 s and `tools/call` from 0.40 s to 0.21 s. Internal, a
+patch.
+
 **`ikigai-identity`, part 3 of 4: sessions** (ledger #5517). Copied without change
 from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 
