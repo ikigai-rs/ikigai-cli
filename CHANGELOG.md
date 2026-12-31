@@ -11,7 +11,7 @@ with each expiry sent as time left. The note reproduces on this release the hang
 two hosts that each `--override` one prefix to the other give no answer until the caller's
 300-second transport deadline. It measures why. A Unix-socket mount forwards one call at a time
 under a lock, so a deadline sent with the request does not end the loop. It proposes a bound on
-forwards for each caller and name, set by the operator, and shows which parts of the changes a
+forwards for each caller and identical request, set by the operator, and shows which parts of the changes a
 host library can build on core's `Kernel::listen` today. It ends with eleven decisions and
 fourteen build items. Documentation only; nothing in the binary or the libraries changes.
 

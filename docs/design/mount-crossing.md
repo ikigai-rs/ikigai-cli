@@ -215,7 +215,7 @@ Why this meets both requirements:
 and the depth, reset the depth to 0, or forward the request with no path at all, and nothing
 downstream can tell. The path protects against honest misconfiguration, not against a host on
 it. Against such a host, only the bounds that need no cooperation hold: the per-caller,
-per-name bound on forwards and the deadline in section 4. The same is true of an older peer
+per-request bound on forwards and the deadline in section 4. The same is true of an older peer
 that drops the path because it cannot read it (section 4).
 
 ### 2.2 What is carried, and how it is bounded
@@ -342,7 +342,9 @@ The refusal's display (drafted here, not emitted anywhere yet):
 > mount on a host it leads to. Each mount stays as it is until you do.`
 
 When the caller may not learn the mount (3.2), the clause in the middle reads `change a mount
-on a host this request passed`. The sentence follows `ACCESSIBILITY.md`: whole words, no
+on a host this request passed`. **A peer below v12 always gets that form.** It passes the sentence
+to its own caller as it stands, so it cannot replace a mount named for it with its own (3.2), and
+"this host" would be the wrong host. The sentence follows `ACCESSIBILITY.md`: whole words, no
 meaning carried by a symbol alone, and the target and the mount in the sentence itself.
 
 ### 3.2 Naming the hosts it passed, where the caller may know them
@@ -395,7 +397,7 @@ section 1's topology, for each combination. "Measured" rows ran on today's binar
 | **Today** (Unix socket mounts) | The holder's I/O deadline on the mount's one connection: 20 s for each describe, then 300 s for the forward. The client's own 300 s transport deadline ends *its* wait. | Measured: the client gets `timeout` at 303 s. With no client deadline (a long-lived host or a face with none), the client waits as long as the hosts do. |
 | **The deadline alone** (the mount sends its 300 s call deadline as time left when the run has none) | Nothing sooner. Every hop's wait is on a lock or on a describe that carries no run, and neither is bounded by the run's time left (1.2). | Measured with a **10 s** client deadline sent as time left (E4, 1.3): the answer came at **337 s**, a `timeout` from A's own 300 s socket deadline. A 300 s deadline cannot do better than a 10 s one. |
 | **The bound on forwards alone** (a forward past the bound is refused at once) | Over QUIC: the door's existing 16-call bound per connection refuses the 17th lap, and the refusal unwinds every hop. Over a Unix socket: nothing, while the mount holds one connection under a lock, because the second lap waits for the lock and never reaches the bound. | QUIC: a few milliseconds (32 hops; read from the source, not measured). Unix: as today. |
-| **Both, with the lock wait bounded** (build items 1 and 2) | The per-caller, per-name bound (below) is reached after a few laps, because each lap takes a connection from the mount's pool rather than waiting on one. | Milliseconds, the time of 8 laps. |
+| **Both, with the lock wait bounded** (build items 1 and 2) | The per-caller, per-request bound (below) is reached after a few laps, because each lap takes a connection from the mount's pool rather than waiting on one. | Milliseconds, the time of 8 laps. |
 | **With v12** (the path) | The first repeat. | One lap. |
 
 **What item 1 really buys.** It is not the deadline. It is that a mount over a Unix socket stops
@@ -405,51 +407,55 @@ one slow or looping name from holding every other name through the same mount. S
 mount's call deadline as time left stays in item 2, for a smaller reason: work the client gave up
 on stops on the peers by the same instant, instead of running to each hop's own deadline.
 
-**Is a shorter bound needed for a peer below v12? No.** The per-caller, per-name bound on
+**Is a shorter bound needed for a peer below v12? No.** The per-caller, per-request bound on
 forwards ends a loop through an older peer in a few laps, with no clock. So a slow honest answer
 keeps today's 300 s call deadline: a language model that loads for minutes, or a large file,
 answers as it does today. What it can meet instead is the concurrency bound below. A ninth
-identical read **by the same caller, of the same name, at once** is refused while the first
+**identical request by the same caller, at once** is refused while the first
 eight are in flight.
 
 ### 4.1 The bound on forwards
 
 A router serves many callers through one mount. One bound per mount would refuse honest
 traffic, and one looping name could take every slot and refuse all the others. A loop has a
-shape that honest traffic rarely has: **the same name, from the same caller, nested**, one more
-in flight at every lap. The options:
+shape that honest traffic rarely has: **the same request, from the same caller, nested**, one more
+in flight at every lap. The same *name* is not enough: `urn:llm:ask` with nine questions, or an
+item list with nine filters, is nine requests for one name. The options:
 
 | Bound | A loop | Honest traffic it refuses |
 |---|---|---|
 | Per mount (first round: 64, refuse the 65th) | Stopped after 64 laps | Every other caller and every other name through that mount, while the loop holds its 64 slots |
 | **Per name** (forwards of one target in flight) | Stopped after k laps | Any caller's k+1th concurrent read of a hot name |
 | **Per caller** (forwards for one inbound principal) | Stopped after k laps | That caller's other names. Through a router, every caller of the router shares the router's principal |
-| **Per caller and name** | Stopped after k laps | Only the same caller's k+1th concurrent read of the same name |
+| **Per caller and name** | Stopped after k laps | The same caller's k+1th concurrent request for that name, whatever its arguments |
+| **Per caller and request** (`Request::id`: verb, target and arguments) | Stopped after k laps, unless the arguments change at every lap | Only the same caller's k+1th concurrent copy of one request |
 | **By waiting** (queue past the bound) | Not stopped: a loop's slots free only at its deadline, so a wait only delays the refusal | Nothing, at the cost of the wait |
 
-**Recommendation: per caller and name, k = 8, refused at once, with a per-mount total behind
+**Recommendation: per caller and request, k = 8, refused at once, with a per-mount total behind
 it.**
 
 - **Key.** The forwarding mount keys on the principal of the capability it forwards under
-  (`inv.capability`, clamped by the server to the channel's principal) and the canonical target
-  it is about to send. A socket owner with no principal (section 1's topology) is one caller.
+  (`inv.capability`, clamped by the server to the channel's principal) and the `Request::id` of
+  the request it is about to send, which is what a loop repeats (2.4). A ring that changes the
+  arguments at every lap is not caught here. It fills the pool below and ends at the call
+  deadline, or, from v12, at the depth budget. A socket owner with no principal (section 1's topology) is one caller.
 - **Past k.** Refused at once with `RetryAfter { delay: None }`, naming the bound: "this host
-  is already forwarding 8 requests for urn:shared:x for this caller; one more is refused until
+  is already forwarding this request for urn:shared:x 8 times for this caller; one more is refused until
   one of them answers". `RetryAfter` with no delay is not transient, so no retry overlay re-sends
   it automatically into a loop, and the caller owns the wait. It is stored by no kernel, because
   the mount states no failure expiry. To a v7 or v8 peer it goes as `Endpoint(display)`, as today.
 - **The total.** A pool of connections per mount (16, the QUIC door's per-connection bound)
   holds the forwards of every key. A forward that finds no free connection **waits** for one,
   bounded by the run's time left and by the call deadline. Past either, `Timeout`. A wait is
-  right here, because the per-name bound has already stopped any loop, so the pool fills only with
-  honest work.
+  right here, because the bound above has already stopped a loop on one request, so the pool
+  fills with honest work.
 - **The describe `Meta` counts** under the same key as the forward it describes for.
 - **An operator can set both**, in the host config beside `describe.timeout`:
-  `mount.forwards.per_name` (k) and `mount.connections` (the pool). `0` for the first removes
-  the bound. A router whose callers read one hot name at once raises k, and accepts more laps
+  `mount.forwards.per_request` (k) and `mount.connections` (the pool). `0` for the first removes
+  the bound. A router whose callers send one identical request at once raises k, and accepts more laps
   before a loop is refused.
 
-Whether to bound by caller and name, and whether the operator may change it, is decision 4.
+Whether to bound by caller and request, and whether the operator may change it, is decision 4.
 
 ---
 
@@ -466,8 +472,14 @@ is a long-lived stream of `ChangeFrame`s on its own QUIC stream, or its own conn
 socket. The first frame is `Opened { subscription: [u8; 16], watermark: u64 }`, where the
 subscription id is random and the watermark is how many cuts the subscription has taken. The
 peer clamps the capability to the channel's principal, exactly as for `IssueAs`, and the
-subscription is bound to that clamped capability and to this connection. A second connection
-cannot drain or close it.
+subscription is bound to that clamped capability and lives as long as this stream.
+
+The tracked reads travel elsewhere: on other QUIC streams, or on other connections of a Unix
+socket's pool (build item 1). So a read names its subscription, and the peer accepts it only from
+the same principal with the same clamped capability. Anything else is answered
+`untracked(unknown subscription)`. Naming a subscription lets a caller add keys to it, never read
+or close it. On QUIC the stream must not hold one of the connection's 16 call places
+(`MAX_CALLS_PER_CONNECTION`) for as long as the mount lives.
 
 A read that should be tracked goes as an `IssueIn` carrying `track: Some((subscription, key))`.
 `key` is the **mounting side's own** opaque view key, 16 bytes it chose. The peer registers the
@@ -484,7 +496,7 @@ mounting side did not already know. This is core's target-matched subscription (
 "Add target-matched subscriptions"), keyed by the delivered read's threads on the peer.
 
 The other frames are `Degraded { lost: u64 }` (5.6), `Ended { why: WireError }` (5.3) and
-`Ping` (liveness, every 15 s, matching `LIVENESS_TIMEOUT` on QUIC).
+`Ping` (liveness, every 5 s; 5.5 says what silence means).
 
 ### 5.3 How it ends when a grant is withdrawn
 
@@ -513,8 +525,15 @@ host's act, and it forgets everything". On `Ended`, for any reason, the mounting
 The race between a cut on the peer and the read is closed on the peer by `push.md`'s watermark.
 A cut before registration is seen by the read. A cut between registration and install marks the
 install stale, and the peer reports it as `Changed` at once. A cut after install goes through
-the reverse map. On the mounting side, frames and replies for one connection are read in order
-on one task, so a `Changed` cannot overtake the reply it follows.
+the reverse map.
+
+**On the mounting side no order is assumed.** A `Changed` and the reply it concerns travel on
+different streams, so either may arrive first. Two rules make both orders safe. The key is in the
+mount's table before the call is sent. And a `Changed` **always** cuts the key's thread, whether or
+not a copy is held yet. Core takes a snapshot of its cut history before it invokes an endpoint
+(`CutSnapshot`, core `cache.rs`) and declines to store an answer whose thread was cut since. So a
+`Changed` that comes before the reply, or between the reply and the store, prevents the store, and
+one that comes after removes the copy.
 
 **How the mounting side cuts its copy.** The mount endpoint hangs each tracked answer on a
 thread of its own (`Invocation::depends_on`, a name derived from the mount and the key), and a
@@ -530,11 +549,22 @@ replay and no resume token: a reconnect starts a new subscription and re-reads o
 peer that restarts is the same case (its subscription ids are gone), so no incarnation id is
 needed for this.
 
+**A connection that goes silent.** A peer that loses power or its network sends no end. The
+mounting side treats 15 seconds with no frame as a lost connection and forgets as above. That is
+three missed `Ping`s, the same bound as QUIC's `LIVENESS_TIMEOUT`. So **for up to 15 seconds after
+a silent break, a copy may be served that the peer has already changed.** That is the price of
+serving from a local copy at all, and it is part of decision 5. The silence is measured on a clock
+that also runs while the machine sleeps, and it is checked when a copy is about to be served, not
+only by a timer: a laptop that wakes after an hour must not answer from an hour-old copy while it
+waits for its next timer. Whether the kernel can make that check today is an open question for
+build item 12. Without it, the mount gives each copy an expiry of the last frame plus 15 seconds
+and renews nothing, which caches less but is safe.
+
 ### 5.6 Bounds, and what happens past each
 
 | Bound | Proposed | Past it |
 |---|---|---|
-| Subscriptions per connection | 1 | A second `Changes` on one connection is refused with `Conflict`. |
+| Subscriptions per connection | 1 | A second `Changes` on one QUIC connection is refused with `Conflict`. (A Unix-socket connection carries nothing else.) |
 | Subscriptions per peer principal | 16 | Refused with `OverBudget`, naming the bound. |
 | Tracked keys per subscription | `max_targets`, capped by the peer at 4096 | The read is answered `untracked(OverBudget)`. The mounting side does not cache it, and nothing else breaks. |
 | Queued keys per subscription (peer side) | 1024 | The peer drops the queue and sends `Degraded { lost }`. The mounting side cuts every copy from that subscription, as in 5.5, but keeps the stream. |
@@ -690,14 +720,17 @@ in each face's repository.
    owner wants no core change. The mounts are named only where the caller could list them, and
    only the first host's (3.2).
 4. **How are forwards bounded against a loop through a peer that drops the path?** Recommend
-   per caller and name, 8 in flight, refused at once with `RetryAfter`, behind a pool of 16
+   per caller and identical request, 8 in flight, refused at once with `RetryAfter`, behind a pool of 16
    connections per mount whose wait is bounded by the run's time left. Both numbers settable by
-   the operator (`mount.forwards.per_name`, `mount.connections`) (section 4.1). The
+   the operator (`mount.forwards.per_request`, `mount.connections`) (section 4.1). The
    alternatives: one bound per mount (refuses every caller while one name loops), per name
-   (refuses any caller of a hot name), per caller (through a router, everyone is one caller),
+   (refuses any caller of a hot name), per caller and name (refuses the ninth question to one
+   language model), per caller (through a router, everyone is one caller),
    or waiting (does not stop a loop).
-5. **Does the mounting side forget everything on a lost connection, with no replay?** Recommend
-   yes (5.5).
+5. **Does the mounting side forget everything on a lost connection, with no replay, and after 15
+   seconds of silence?** Recommend yes (5.5). It means that after a silent break a copy can be up
+   to 15 seconds out of date. A shorter bound costs more pings and ends more healthy connections
+   on a bad network.
 6. **Does a change name only the subscriber's own keys, never thread names?** Recommend yes
    (5.2).
 7. **Does a tracked answer carry its expiry as time left, charged from before the send?**
@@ -715,17 +748,17 @@ in each face's repository.
 | # | Repository | Item | Tests |
 |---|---|---|---|
 | 1 | ikigai-cli (`ikigai-ipc`) | A Unix-socket mount stops waiting on one connection: a pool of connections per mount (16, `mount.connections`), and a wait for a free one bounded by the run's time left and the call deadline. Each exchange's I/O is bounded by the run's time left too. No wire change. | A slow read through a mount does not hold a second read of another name through it. A run with 1 s left that finds the pool full gets `Timeout` within 1 s plus a margin. A run with 1 s left whose peer is silent gets `Timeout` within 1 s plus a margin, not at 300 s. |
-| 2 | ikigai-engine (`ikigai-resolve`) | The bound on forwards: per caller and name, 8 in flight (`mount.forwards.per_name`), refused at once with `RetryAfter { delay: None }` and a sentence naming the bound. The describe `Meta` counts under the key of the forward it describes for, and goes **with the run** of that request, not with none. A forwarding mount sends its call deadline as `time_left_ms` when the run has none. Wire v9, no version bump. | Two in-process kernels mounting each other over the item 1 transport: `source`, `meta` and `list` of a looping name end with the refusal within 1 s. The ninth concurrent read of one name by one caller is refused, and an eighth is not. Another caller's read of that name, and the same caller's read of another name, both answer while eight are in flight. A read with its own deadline keeps that deadline. A describe carries the run's time left. |
-| 3 | ikigai-cli | Pin the loop as a CLI test: the section 1 topology (two `serve` sockets, `--override` each way) answers `source`, `meta` and `list` within a few seconds. The host config reads `mount.forwards.per_name` and `mount.connections`. Lands with or after the engine release carrying item 2. | `tests/mount_loop.rs`: each of the three calls returns the refusal naming `urn:shared:x` within 5 s. A host configured with `mount.forwards.per_name = 2` refuses the third concurrent read. |
+| 2 | ikigai-engine (`ikigai-resolve`) | The bound on forwards: per caller and identical request, 8 in flight (`mount.forwards.per_request`), refused at once with `RetryAfter { delay: None }` and a sentence naming the bound. The describe `Meta` counts under the key of the forward it describes for, and goes **with the run** of that request, not with none. A forwarding mount sends its call deadline as `time_left_ms` when the run has none. Wire v9, no version bump. | Two in-process kernels mounting each other over the item 1 transport: `source`, `meta` and `list` of a looping name end with the refusal within 1 s. The ninth concurrent copy of one request by one caller is refused, and an eighth is not. Another caller's copy of it, the same caller's read of another name, and the same caller's request for the same name with another argument all answer while eight are in flight. A read with its own deadline keeps that deadline. A describe carries the run's time left. |
+| 3 | ikigai-cli | Pin the loop as a CLI test: the section 1 topology (two `serve` sockets, `--override` each way) answers `source`, `meta` and `list` within a few seconds. The host config reads `mount.forwards.per_request` and `mount.connections`. Lands with or after the engine release carrying item 2. | `tests/mount_loop.rs`: each of the three calls returns the refusal naming `urn:shared:x` within 5 s. A host configured with `mount.forwards.per_request = 2` refuses the third concurrent read. |
 | 4 | ikigai-core | Additive: `IssueContext::with_depth(n)`, read back by `Invocation::depth` and refused by the existing budget, with no wrap at `u32::MAX`. An opaque path value in `IssueContext`, inherited unchanged by sub-requests and readable from the `Invocation`. `Error::Looped { target, hosts, through }`: class `Permanent`, never stored by the failure store, its kind word, display, JSON and Turtle faces, and vectors. | A request at `with_depth(63)` whose endpoint issues one sub-request is refused with `DepthExceeded { depth: 65 }` at `with_max_depth(64)` and is never stored. `with_depth(u32::MAX)` is refused, with no panic and no wrap. A sub-request sees its parent's path. A propagated `Looped` with a stated failure expiry is not stored. A composite that catches it is uncacheable. Its display matches 3.1 word for word. |
-| 5 | ikigai-cli (`ikigai-wire`) | Wire v12 codec: `Via`, `CallContext` (with `w3c`), `Call::IssueIn` (variant 6), `Call::EntriesIn` (variant 7), `WireError::Looped` (variant 15), `MAX_VIA_TAGS`. `for_peer` downgrades to `IssueWith`, `IssueAs` and `Entries`, and `Looped` to `OverBudget(sentence)` for v9 to v11 and `Endpoint(sentence)` for v7 and v8. Shared vectors for the faces. | Postcard layout pinned byte for byte. A 33-tag `Via` is refused before allocation. `for_peer(11)` drops `via` and `w3c` and keeps `IssueWith`'s fields. `Looped` reaches a v11 peer as `OverBudget` and a v8 peer as `Endpoint`, each with the same sentence. Vector drift covers the new vectors. |
+| 5 | ikigai-cli (`ikigai-wire`) | Wire v12 codec: `Via`, `CallContext` (with `w3c`), `Call::IssueIn` (variant 6), `Call::EntriesIn` (variant 7), `WireError::Looped` (variant 15), `MAX_VIA_TAGS`. `for_peer` downgrades to `IssueWith`, `IssueAs` and `Entries`, and `Looped` to `OverBudget(sentence)` for v9 to v11 and `Endpoint(sentence)` for v7 and v8. Shared vectors for the faces. | Postcard layout pinned byte for byte. A 33-tag `Via` is refused before allocation. `for_peer(11)` drops `via` and `w3c` and keeps `IssueWith`'s fields. `Looped` reaches a v11 peer as `OverBudget` and a v8 peer as `Endpoint`, each with the same sentence, which names no mount even when `through` is set. Vector drift covers the new vectors. |
 | 6 | ikigai-engine (`ikigai-resolve`) | The path in the mount: draw a nonce, append the tag for the request as received (2.4), carry depth, send it on the describe `Meta` too. On the way back, rewrite `Looped`'s `target` and replace `through` under the listing rule (3.2). An `EntriesIn` with a prefix prunes the walk. | A two-host ring refuses on the first repeat on `source`, `meta` and `list`. `urn:shared:x` one way and `urn:shared:y` the other way both answer. A callback for another name through the same two hosts answers. A forged tag from a third party does not refuse. A caller that cannot list the mount's rows reads no mount and no host. A `through` from downstream never reaches the caller. After a refusal, `<stem>:ikigai:mount-unavailable` still reports the peer as answering. Two hosts mounting disjoint prefixes of each other list without a loop. |
 | 7 | ikigai-cli (`ikigai-ipc`, `ikigai-quic`) | The servers read `Via`: refuse a repeat with `Looped` before the kernel resolves, start the request at `depth.checked_add(1)` (refuse on overflow or past the budget), and install the path. `EntriesIn` with a prefix prunes, then filters after `scoped_entries`. | The item 3 test now asserts a refusal on the first lap. A `Via` with depth `u32::MAX` is refused with `DepthExceeded`, not wrapped. A v11 client gets the loop as `OverBudget` with the sentence. A prefix listing returns only that prefix's rows, and none outside the capability. |
 | 8 | ikigai-cli (`ikigai-web`, the door) and the faces | #5120: a door's `traceparent` rides `CallContext::w3c` to a v12 peer. Each face adds `w3c` and `Looped` to its v12 codec. The door answers `Looped` with 508. | A traced door read through a mount shows the same W3C trace id on both hosts. A v11 peer gets no `w3c` and answers. A loop through the door is a 508 whose text and page carry the sentence. |
 | 9 | ikigai-cli (a new host library crate) | The peer side's record, built from what core exports today: one root `CutListener` with an empty prefix, per-subscription records keyed by the subscriber's own keys, the watermark, the reverse map, the bounds of 5.6, and time left computed as in 5.7. | `push.md`'s list: a composite with differently named parts, uncached and evicted answers, cuts racing register and install, listener overflow giving `Degraded` to every subscription, two subscribers sharing a capability hearing only their own keys. An answer whose expiry is `Always` is never registered. An `At` answer's time left is `t − now` rounded down, and an expired one is untracked. |
 | 10 | ikigai-cli (`ikigai-wire`) | Wire v13 codec: `Call::Changes`, `ChangesOpen`, `ChangeFrame` (`Opened`, `Changed`, `Degraded`, `Ended`, `Ping`), the `track` field, and the `tracked { left_ms }` / `untracked(reason)` reply flag. | Layout pinned, `for_peer(12)` drops `track`, and frames are bounded. |
-| 11 | ikigai-cli (servers) | The peer side of changes on the wire, over item 9: a subscription per connection, keys registered before resolve, `Changed` from the record, `Ended { Denied }` on a narrowed grant, and the grants-changed trigger where a host lacks one. | One test for each row of 5.6. A cut racing the read reports `Changed`. A narrowed grant ends the stream with no `Changed` after it. A second connection cannot drain the subscription. **Time:** a peer answer that is uncacheable comes back `untracked(uncacheable)` with no key registered. A peer whose clock is an hour ahead or behind sends the same `left_ms` for the same expiry. |
-| 12 | ikigai-engine (`ikigai-resolve`) | The mounting side: subscribe, store only when `tracked` and unraced, hang each copy on its own thread, cut on `Changed`, cut everything on `Ended`, `Degraded` or a drop, the `mount-untracked` uncached reason, and the expiry from 5.7. | A mounted read is a cache hit the second time, and fresh after the peer writes. A dropped connection makes the next read go to the peer. Untracked replies are never stored. **Time:** a copy expires at `sent + left_ms` on the mounting side's clock, even when the instant in the representation says later. A reply delayed in transit expires that much sooner. An `untracked(uncacheable)` reply is never stored. |
+| 11 | ikigai-cli (servers) | The peer side of changes on the wire, over item 9: a subscription per connection, keys registered before resolve, `Changed` from the record, `Ended { Denied }` on a narrowed grant, and the grants-changed trigger where a host lacks one. | One test for each row of 5.6. A cut racing the read reports `Changed`. A narrowed grant ends the stream with no `Changed` after it. Another principal that names the subscription registers nothing on it. A mount's open stream leaves all 16 call places free. **Time:** a peer answer that is uncacheable comes back `untracked(uncacheable)` with no key registered. A peer whose clock is an hour ahead or behind sends the same `left_ms` for the same expiry. |
+| 12 | ikigai-engine (`ikigai-resolve`) | The mounting side: subscribe, store only when `tracked` and unraced, hang each copy on its own thread, cut on `Changed`, cut everything on `Ended`, `Degraded` or a drop, the `mount-untracked` uncached reason, and the expiry from 5.7. | A mounted read is a cache hit the second time, and fresh after the peer writes. A dropped connection makes the next read go to the peer. So does 15 seconds of silence, and a clock that jumps an hour ahead. A `Changed` delivered before its reply, and one delivered between the reply and the store, each leave nothing stored. Untracked replies are never stored. **Time:** a copy expires at `sent + left_ms` on the mounting side's clock, even when the instant in the representation says later. A reply delayed in transit expires that much sooner. An `untracked(uncacheable)` reply is never stored. |
 | 13 | ikigai-engine + ikigai-cli | The chain: a middle host claims `tracked` only when every part is tracked, passes changes on, and sends the minimum time left. Tracked listings on `urn:kernel:bindings`. | Three hosts: a write on C reaches A's cache as a cut. C at v12 makes B answer `untracked`, so A caches nothing. A's copy never outlives C's expiry, with B's and C's clocks skewed. A binding added on the peer refreshes the mount's directory without waiting for `ENTRIES_REDIAL_AFTER`. |
 | 14 | ikigai-core (later, only if measured) | The residency-free hearing path keyed by delivered threads (`push.md` follow-ups 2 and 3), so item 9 no longer hears every cut. | `push.md`'s measurement under fan-out and churn, against item 9's root listener. |
 
