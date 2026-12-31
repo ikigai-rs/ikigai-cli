@@ -1,0 +1,253 @@
+//! Registration and sign-in through real ES256 answers, as a browser's authenticator makes
+//! them (ledger #5517).
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use common::{gonk_host, owned};
+use ikigai_identity::{
+    operator, GrantName, Host, IdentityError, Purpose, Random, SessionStore, Site,
+};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::pkcs8::EncodePublicKey;
+use sha2::{Digest, Sha256};
+
+const PORT: u16 = 1062;
+const CRED: &str = "Y3JlZC0x";
+
+struct Authenticator {
+    key: SigningKey,
+}
+
+impl Authenticator {
+    fn new(seed: u8) -> Authenticator {
+        Authenticator {
+            key: SigningKey::from_slice(&[seed; 32]).unwrap(),
+        }
+    }
+
+    fn spki(&self) -> String {
+        let der = self.key.verifying_key().to_public_key_der().unwrap();
+        URL_SAFE_NO_PAD.encode(der.as_bytes())
+    }
+
+    fn client_data(ty: &str, origin: &str, challenge: &str) -> String {
+        URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"type":"{ty}","challenge":"{challenge}","origin":"{origin}","crossOrigin":false}}"#
+        ))
+    }
+
+    /// The body `register` takes, for `invite` at `site`.
+    fn register_body(
+        &self,
+        site: &Site,
+        challenge: &str,
+        invite: &str,
+        label: Option<&str>,
+    ) -> Vec<u8> {
+        let mut body = serde_json::json!({
+            "challenge": challenge,
+            "invite": invite,
+            "id": CRED,
+            "publicKey": self.spki(),
+            "clientDataJSON": Self::client_data("webauthn.create", &site.origin, challenge),
+        });
+        if let Some(label) = label {
+            body["label"] = label.into();
+        }
+        body.to_string().into_bytes()
+    }
+
+    /// The body `login` takes: a user-verified assertion over `challenge` at `site`.
+    fn login_body(&self, site: &Site, challenge: &str, count: u32) -> Vec<u8> {
+        let client = format!(
+            r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{}","crossOrigin":false}}"#,
+            site.origin
+        );
+        let mut auth = Sha256::digest(site.rp_id.as_bytes()).to_vec();
+        auth.push(0x05);
+        auth.extend_from_slice(&count.to_be_bytes());
+        let mut msg = auth.clone();
+        msg.extend_from_slice(&Sha256::digest(client.as_bytes()));
+        let sig: Signature = self.key.sign(&msg);
+        serde_json::json!({
+            "challenge": challenge,
+            "id": CRED,
+            "authenticatorData": URL_SAFE_NO_PAD.encode(&auth),
+            "clientDataJSON": URL_SAFE_NO_PAD.encode(client.as_bytes()),
+            "signature": URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
+        })
+        .to_string()
+        .into_bytes()
+    }
+}
+
+fn setup(host: Host) -> (Host, SessionStore, Site, String) {
+    host.keep_private().unwrap();
+    let invite = operator::invite(
+        &host,
+        &GrantName::new("writer").unwrap(),
+        &owned(&[
+            "urn:cap:ledger:read:default",
+            "urn:cap:ledger:write:default",
+        ]),
+        false,
+        30,
+        100,
+    )
+    .unwrap();
+    let store = SessionStore::open(host.clone(), 100);
+    let site = Site::local(&host, PORT);
+    (host, store, site, invite)
+}
+
+#[test]
+fn an_invite_enrolls_a_passkey_that_then_signs_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    let enrolled = store
+        .register(
+            &site,
+            &device.register_body(&site, &c, &invite, Some("laptop")),
+            101,
+        )
+        .unwrap();
+    assert_eq!(enrolled.credential_id, CRED);
+    assert_eq!(enrolled.label, "laptop");
+    assert_eq!(enrolled.grants, ["writer"]);
+    assert!(host.person_id(&enrolled.person).is_some());
+    // The invite is spent.
+    let again = store.challenge(Purpose::Register, 102).unwrap();
+    assert_eq!(
+        store
+            .register(
+                &site,
+                &device.register_body(&site, &again, &invite, None),
+                102
+            )
+            .unwrap_err(),
+        IdentityError::InviteInvalid
+    );
+
+    let c = store.challenge(Purpose::Login, 200).unwrap();
+    let (token, who) = store
+        .login(&site, &device.login_body(&site, &c, 7), 201)
+        .unwrap();
+    assert_eq!(who.enrolled.credential_id, CRED);
+    assert_eq!(who.enrolled.sign_count, 7);
+    assert!(store.authenticate(&token, 202).is_some());
+    assert!(!std::fs::read_to_string(host.sessions_json())
+        .unwrap()
+        .contains(&token));
+    // The challenge is spent.
+    assert!(store
+        .login(&site, &device.login_body(&site, &c, 8), 203)
+        .is_err());
+    // A key the passkey was not enrolled with is refused.
+    let c = store.challenge(Purpose::Login, 300).unwrap();
+    let other = Authenticator::new(0x22);
+    let refusal = store
+        .login(&site, &other.login_body(&site, &c, 9), 301)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.starts_with("the passkey assertion was refused ("),
+        "{refusal}"
+    );
+}
+
+/// gonk's ledger #5398, ported: the invite is checked BEFORE any passkey is looked at, so a
+/// made-up invite is refused as an invite whether the credential is enrolled or the label is
+/// taken, and nobody can learn either from the answer.
+#[test]
+fn an_invite_is_refused_before_any_passkey_is_looked_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    store
+        .register(
+            &site,
+            &device.register_body(&site, &c, &invite, Some("laptop")),
+            101,
+        )
+        .unwrap();
+    for label in [None, Some("laptop")] {
+        let c = store.challenge(Purpose::Register, 102).unwrap();
+        let err = store
+            .register(
+                &site,
+                &device.register_body(&site, &c, "made-up", label),
+                103,
+            )
+            .unwrap_err();
+        assert_eq!(err, IdentityError::InviteInvalid, "{label:?}");
+        assert_eq!(
+            err.to_string(),
+            "this invite is not valid — it was never issued, or it has been used"
+        );
+    }
+}
+
+#[test]
+fn a_ceremony_at_another_origin_is_refused_in_gonks_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    let elsewhere = Site {
+        origin: "http://127.0.0.1:1062".into(),
+        ..Site::local(&host, PORT)
+    };
+    let body = device.register_body(&elsewhere, &c, &invite, None);
+    assert_eq!(
+        store.register(&site, &body, 101).unwrap_err().to_string(),
+        "the ceremony ran at `http://127.0.0.1:1062`, and this page accepts only \
+         `http://localhost:1062` — open the page through `localhost` (or the configured \
+         `gonk.http.public_origin`), not an IP address"
+    );
+}
+
+/// Real bytes, except that every 32-byte draw after the first (the seal key) is zeros: the
+/// session token.
+struct ZeroTokens(AtomicUsize);
+
+impl Random for ZeroTokens {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), String> {
+        if bytes.len() == 32 && self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
+        getrandom::fill(bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// Ledger #5517, not a copy: a session token drawn as all zeros is refused, and no session
+/// opens.
+#[test]
+fn a_session_token_of_all_zeros_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = gonk_host(dir.path());
+    host.random = Arc::new(ZeroTokens(AtomicUsize::new(0)));
+    let (_host, store, site, invite) = setup(host);
+    let device = Authenticator::new(0x11);
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    store
+        .register(&site, &device.register_body(&site, &c, &invite, None), 101)
+        .unwrap();
+    let c = store.challenge(Purpose::Login, 200).unwrap();
+    let err = store
+        .login(&site, &device.login_body(&site, &c, 1), 201)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        IdentityError::Random("the random source returned only zero bytes".into())
+    );
+    assert!(store.is_empty());
+}

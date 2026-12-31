@@ -2,24 +2,27 @@
 
 ## Unreleased
 
-**`ikigai-identity`, part 3 of 4: sessions, first half** (ledger #5517). Copied without change
-from `ikigai-gonk` at `457bccd6`: `sessions.json` and its step from format 1 to 2 with its
-one-time backup (`sessions::SessionStore::open`, `Host::sessions_backup`), the write that marks
-the table unsaved when it fails or when the file was there at start and could not be read
-(`SessionStore::sessions_unsaved`, gonk's ledger #5514), sealed challenges and proof nonces
-(`challenge`, `check_challenge`, `answer_challenge`, `proof_nonce`), and the session proof
-(`proof_message`, `proof_key_of`, `proof_verifies`, `proven`, `bound`, `session_id`), and `Site`
-with its session cookies; the cookie's name is the host's (`gonk_session` for gonk). `Bounds::parse`
-checks a host's session lifetime and idle bound as gonk's configuration did, with the keys named
-under the host's prefix (`bounds`: `write_seconds`, `lifetime`, `read_only`, `split_reads`,
-`split_past_write`). `authenticate` (gonk's `identity_at`, in its order), `signed_in` and
-`Authenticated`; the log tail that ends the sessions a revoke names; every sign-out (`logout`,
-`logout_session` with `SessionSignOut`, `logout_all`, `logout_credential`); and an `AuditSink`
-on `Host` for their lines. `Host` gains `cookie_name`, `audit` and `bounds`. One change
-that is not a copy: a random draw that comes back all zeros is refused (an invite code, a new
-person id, a challenge's seal key and nonce). The ceremonies (`register`, `login`, `reassert`,
-`add_grant`), `scopes`, `gate` and `split_unproven` are not moved yet.
-Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace changes.
+**`ikigai-identity`, part 3 of 4: sessions, most of it** (ledger #5517). Copied without change
+from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
+
+- `sessions.json` with its format 1 to 2 step and its one-time backup, and `sessions_unsaved`
+  (gonk's ledger #5514).
+- Sealed challenges, and the session proof with its nonces.
+- Registration and sign-in (`SessionStore::register`, `login`, checked by `ikigai-passkey`).
+- `authenticate` (gonk's `identity_at`, in its order) and `signed_in`.
+- The `passkeys.log` tail, and every sign-out (`logout`, `logout_session` with
+  `SessionSignOut`, `logout_all`, `logout_credential`).
+- `Site` with its cookies, and `Bounds::parse`, which names each key under the host's prefix.
+
+`Host` gains `cookie_name`, `audit` (an `AuditSink`) and `bounds`. `invite::redeem` and the
+`refuse_*` checks are now private to the crate: a host registers through `register`.
+
+One change is not a copy: a random draw that comes back all zeros is refused, for an invite
+code, a new person id, a challenge's seal key and nonce, and a session token.
+
+Not moved yet: `reassert`, `add_grant` and their previews, `scopes`, `gate`, `split_unproven`
+and `Identity::open`. Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace
+changes.
 
 **`ikigai-identity`, part 2 of 4: people, passkeys and invites** (ledger #5516). Copied
 without change from `ikigai-gonk` at `4d5d4d6f`: people and passkeys in `clients.json` and the

@@ -6,10 +6,12 @@
 //! for a person's invite, the person's IRI. The code itself is never written anywhere.
 //!
 //! ★ **An invite is checked before anything about the passkeys enrolled** (ledger #5398): a
-//! registration asks [`invite_grant`] first and only then [`refuse_taken_label`], so a stranger
+//! registration asks [`invite_grant`] first and only then `refuse_taken_label`, so a stranger
 //! whose code was never issued, or has been redeemed, learns nothing about the labels enrolled.
-//! The registration itself moves in part 3 (sessions); these are the checks it calls, in that
-//! order.
+//! The registration is [`crate::SessionStore::register`] (part 3, ledger #5517); these are the
+//! checks it calls, in that order. `redeem` and the `refuse_*` checks are private to the
+//! crate: a host registers through `register`, which never makes a person from a person's
+//! invite.
 //!
 //! Copied from `ikigai-gonk`'s `src/identity.rs` at `4d5d4d6f` (ledger #5516).
 
@@ -43,7 +45,7 @@ pub fn invite_person_of(host: &Host, code: &str) -> Result<Option<String>, Ident
 /// ★ The answer is the grant alone. A person's invite
 /// ([`crate::operator::invite_person`]) enrolls under that person, whose grants are read then:
 /// ask [`invite_person_of`] before redeeming, since the entry is gone afterward.
-pub fn redeem(host: &Host, code: &str, now: u64) -> Result<String, IdentityError> {
+pub(crate) fn redeem(host: &Host, code: &str, now: u64) -> Result<String, IdentityError> {
     let _lock = host.lock_invites()?;
     let mut doc = read_object(&host.invites_json())?;
     let key = sha256_hex(code.as_bytes());
@@ -65,7 +67,7 @@ pub fn redeem(host: &Host, code: &str, now: u64) -> Result<String, IdentityError
 
 /// The grant the invite `code` names, read WITHOUT redeeming it: what an enrollment with no
 /// label is labeled, checked before the invite is spent. Unknown codes are refused as
-/// [`redeem`] refuses them; expiry is left to [`redeem`].
+/// `redeem` refuses them; expiry is left to `redeem`.
 pub fn invite_grant(host: &Host, code: &str) -> Result<String, IdentityError> {
     let _lock = host.lock_invites()?;
     let doc = read_object(&host.invites_json())?;
@@ -79,7 +81,9 @@ pub fn invite_grant(host: &Host, code: &str) -> Result<String, IdentityError> {
 
 /// Refuse redeeming a person's invite ([`crate::operator::invite_person`]) to widen a
 /// signed-in passkey: it enrolls a new passkey of that person, and widens nobody.
-pub fn refuse_person_invite(host: &Host, code: &str) -> Result<(), IdentityError> {
+// Called by `add_grant`, which moves in the rest of part 3 (ledger #5517); tested meanwhile.
+#[allow(dead_code)]
+pub(crate) fn refuse_person_invite(host: &Host, code: &str) -> Result<(), IdentityError> {
     match invite_person_of(host, code)? {
         Some(iri) => Err(IdentityError::InviteEnrollsPerson { person: iri }),
         None => Ok(()),
@@ -90,7 +94,7 @@ pub fn refuse_person_invite(host: &Host, code: &str) -> Result<(), IdentityError
 /// `site_rp_id` (ledger #4305, #4367): a passkey is bound to the site it was made for, so the
 /// local listener takes only `localhost` passkeys and the public one only those registered at
 /// its host, whatever the signature says.
-pub fn refuse_other_rp(enrolled: &Passkey, site_rp_id: &str) -> Result<(), IdentityError> {
+pub(crate) fn refuse_other_rp(enrolled: &Passkey, site_rp_id: &str) -> Result<(), IdentityError> {
     if enrolled.rp_id != site_rp_id {
         return Err(IdentityError::OtherSite {
             label: enrolled.label.clone(),
@@ -103,7 +107,9 @@ pub fn refuse_other_rp(enrolled: &Passkey, site_rp_id: &str) -> Result<(), Ident
 
 /// Refuse adding `grant` to a passkey that already holds it: nothing would change, and the
 /// invite is better kept for someone it would widen.
-pub fn refuse_held(enrolled: &Passkey, grant: &str) -> Result<(), IdentityError> {
+// Called by `add_grant`, which moves in the rest of part 3 (ledger #5517); tested meanwhile.
+#[allow(dead_code)]
+pub(crate) fn refuse_held(enrolled: &Passkey, grant: &str) -> Result<(), IdentityError> {
     if enrolled.grants.iter().any(|g| g == grant) {
         return Err(IdentityError::InviteGrantHeld {
             label: enrolled.label.clone(),
@@ -117,7 +123,7 @@ pub fn refuse_held(enrolled: &Passkey, grant: &str) -> Result<(), IdentityError>
 /// <label>` refuses a label two passkeys share, and the system's passkey picker cannot tell
 /// them apart, so enrollment must not create the ambiguity. Labels compare exactly, as
 /// [`crate::operator::revoke`] compares them.
-pub fn refuse_taken_label(
+pub(crate) fn refuse_taken_label(
     enrolled: &BTreeMap<String, Passkey>,
     label: &str,
 ) -> Result<(), IdentityError> {

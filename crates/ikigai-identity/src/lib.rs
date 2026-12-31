@@ -43,6 +43,8 @@ pub mod passkeys_log;
 pub mod people;
 pub mod sessions;
 pub mod site;
+#[cfg(test)]
+mod unit_tests;
 
 pub use bounds::Bounds;
 pub use error::{IdentityError, Unrecorded};

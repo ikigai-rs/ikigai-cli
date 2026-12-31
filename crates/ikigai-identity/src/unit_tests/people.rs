@@ -3,7 +3,7 @@
 //! moved, and the library's part of `passkey_grants_3388.rs` and `invite_scope_3401.rs`
 //! (ledger #5516).
 
-mod common;
+use crate::common;
 
 use common::{gonk_host, owned};
 use ikigai_identity::files::{pretty, read_object};

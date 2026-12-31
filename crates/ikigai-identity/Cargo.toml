@@ -21,12 +21,16 @@ getrandom = "0.3"
 ikigai-quic = { path = "../ikigai-quic", version = "0.8.2" }
 # Seals a challenge (gonk pins the same).
 hmac = "0.12.1"
+# `principal_refusal`: whether a passkey's IRI can name a capability's holder.
+ikigai-core = { workspace = true }
+# Verifies a sign-in's assertion (ES256).
+ikigai-passkey = { workspace = true }
 # The session proof: a page's WebCrypto P-256 key and its signatures (ledger #4543).
 p256 = { version = "0.13", features = ["ecdsa"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
 
 [dev-dependencies]
-# Signs a proof in `tests/sessions.rs`.
-p256 = { version = "0.13", features = ["ecdsa"] }
+# Signs a proof in `tests/sessions.rs` and an authenticator's answers in `tests/ceremonies.rs`.
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
 tempfile = "3"

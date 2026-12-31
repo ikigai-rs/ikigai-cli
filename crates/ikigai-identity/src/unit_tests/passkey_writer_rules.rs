@@ -5,7 +5,7 @@
 //! library's part of gonk's race test `invite_redeem_race_2777`; that of `passkey_revoke_race_2776`
 //! is a unit test in `src/people.rs`, since the write it races is not public.
 
-mod common;
+use crate::common;
 
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier};

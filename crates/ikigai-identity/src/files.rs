@@ -4,7 +4,7 @@
 //! ★ Every write is atomic and private: a temporary file beside the target, created 0600,
 //! `sync_all`, renamed over it, under that file's [`FileLock`]. The certificate and grant
 //! writers and [`crate::operator::invite`] make the directory 0700 first ([`private_dir`]); the
-//! passkey commands, [`crate::invite::redeem`] and the people migration need it to be there and
+//! passkey commands, `invite::redeem` and the people migration need it to be there and
 //! leave its mode alone, so a host calls [`Host::keep_private`] as it starts. The locks are taken
 //! in ONE order: clients, then grants, then invites.
 

@@ -20,9 +20,13 @@ use sha2::Sha256;
 use crate::bounds::split_past_write;
 use crate::files::{fill_random, pretty, sha256_hex, write_private};
 use crate::files::{read_grants, scopes_for_grant};
+use crate::invite::{invite_grant, invite_person_of, redeem, refuse_other_rp, refuse_taken_label};
+use crate::operator::resolve_person;
 use crate::passkeys_log::{encoded, LogClass};
-use crate::people::{read_passkeys, Passkey};
+use crate::people::{new_person_id, read_passkeys, write_passkey, Passkey};
+use crate::site::Site;
 use crate::{Host, IdentityError};
+use ikigai_passkey::{Assertion, Policy, RegisteredCredential};
 
 pub use crate::bounds::READ_ONLY_SESSION_SECONDS;
 
@@ -321,6 +325,57 @@ pub fn scopes_of_all(host: &Host, names: &[String]) -> Result<Vec<String>, Ident
         }
     }
     Ok(out)
+}
+
+/// The most sessions held at once. ★ The bound REFUSES past it rather than evicting: an
+/// evicted session would sign someone out with an error that names nothing. Only a passkey
+/// can open a session, so no anonymous caller can fill it, and since
+/// [`MAX_SESSIONS_PER_PASSKEY`] no single passkey can either. Challenges are NOT bounded by
+/// it, because they are not held (ledger #2804): a challenge is SEALED.
+pub const MAX_PENDING: usize = 256;
+
+/// The most sessions one passkey holds at once. ★ Past it, a sign-in by that passkey ENDS its
+/// own least recently used session (the oldest `last_seen`, then the oldest sign-in), so the
+/// person signing in again is the only one signed out, on a device they used least recently.
+pub const MAX_SESSIONS_PER_PASSKEY: usize = 16;
+
+/// A ceremony's refusal, as gonk says it.
+fn refused(why: impl Into<String>) -> IdentityError {
+    IdentityError::Ceremony(why.into())
+}
+
+/// Why a passkey credential id cannot name its holder, or `None` when it can: its IRI must be
+/// a principal a capability can carry.
+pub fn principal_refusal(host: &Host, id: &str) -> Option<String> {
+    let iri = host.passkey_iri(id);
+    ikigai_core::Capability::scoped(Vec::<String>::new())
+        .with_principal(&iri)
+        .err()
+        .map(|e| {
+            format!(
+                "this passkey's credential id ({} characters) is too long to name its holder \
+                 ({e}); use another authenticator",
+                id.len()
+            )
+        })
+}
+
+fn b64(text: &str, field: &str) -> Result<Vec<u8>, IdentityError> {
+    URL_SAFE_NO_PAD
+        .decode(text.trim_end_matches('='))
+        .map_err(|_| refused(format!("`{field}` is not base64url")))
+}
+
+/// A `navigator.credentials.get` answer that verified.
+struct Verified {
+    /// The passkey that signed, as the file held it when it was checked.
+    enrolled: Passkey,
+    /// The authenticator's signature counter.
+    count: u32,
+    /// The challenge it answered, not yet marked answered.
+    challenge: String,
+    /// When that challenge expires.
+    expires: u64,
 }
 
 /// The most of `passkeys.log` one read takes, in bytes. A larger backlog is read over the next
@@ -977,6 +1032,343 @@ impl SessionStore {
             write_expires,
             restore,
         })
+    }
+
+    /// Finish a registration at `site`, the listener the ceremony ran at: its origin is the
+    /// one accepted, and the passkey records its relying party (ledger #4367). The body is the
+    /// page's JSON: `{challenge, invite, id, publicKey, clientDataJSON, label?}` (byte fields
+    /// base64url).
+    pub fn register(&self, site: &Site, body: &[u8], now: u64) -> Result<Passkey, IdentityError> {
+        let v: Value =
+            serde_json::from_slice(body).map_err(|e| refused(format!("not JSON: {e}")))?;
+        let text = |name: &str| {
+            v.get(name)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| refused(format!("`{name}` is missing")))
+        };
+        let challenge = text("challenge")?;
+        let expires = self.check_challenge(&challenge, Purpose::Register, now)?;
+        let client_data = b64(&text("clientDataJSON")?, "clientDataJSON")?;
+        self.check_client_data(site, &client_data, "webauthn.create", &challenge)?;
+        let id = text("id")?;
+        if let Some(why) = principal_refusal(&self.host, &id) {
+            return Err(refused(why));
+        }
+        let key = b64(&text("publicKey")?, "publicKey")?;
+        // Parsing is the check that this is an ES256 key this server can verify against.
+        RegisteredCredential::from_spki_der(b64(&id, "id")?, &key, 0).map_err(|e| {
+            refused(format!(
+                "{e} — this server verifies ES256 (P-256) passkeys only"
+            ))
+        })?;
+        let invite = text("invite")?;
+        let lock = self.host.lock_clients()?;
+        // ★ The invite is checked BEFORE anything about the passkeys enrolled (ledger #5398):
+        // checked after the label, a made-up invite told a taken label ("already labeled")
+        // from a free one ("not valid"), so anyone could test whether a named person has a
+        // passkey here. Reading the invite spends nothing.
+        let invited = invite_grant(&self.host, &invite)?;
+        let enrolled = read_passkeys(&self.host)?;
+        if enrolled.contains_key(&id) {
+            return Err(refused("this credential is already enrolled"));
+        }
+        // No label falls back to the invite's grant, so that is the label checked.
+        let label = match v
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            Some(label) => label.to_string(),
+            None => invited,
+        };
+        // Under the clients lock, so two enrollments racing for one label cannot both pass.
+        refuse_taken_label(&enrolled, &label)?;
+        // The invite is redeemed LAST, after everything that could refuse the credential:
+        // a malformed key or a taken label must not burn a single-use code.
+        // ★ An invite made for a person (ledger #4305) binds this passkey to that person, who
+        // must still be there, and it holds that person's grants from its first request.
+        let person = match invite_person_of(&self.host, &invite)? {
+            Some(iri) => Some(resolve_person(&self.host, &iri)?),
+            None => None,
+        };
+        let grant = redeem(&self.host, &invite, now)?;
+        scopes_for_grant(&self.host, &read_grants(&self.host.grants_json())?, &grant)?;
+        // Answered only now that an invite was spent on it ([`MAX_PENDING`]).
+        self.answer_challenge(&challenge, expires, now)?;
+        let (person, grants) = match person {
+            Some((iri, who)) => (iri, who.grants),
+            None => (
+                self.host.person_iri(new_person_id(&self.host)?.as_str()),
+                vec![grant],
+            ),
+        };
+        let entry = Passkey {
+            credential_id: id,
+            person,
+            rp_id: site.rp_id.clone(),
+            grants,
+            label,
+            public_key: URL_SAFE_NO_PAD.encode(&key),
+            sign_count: 0,
+        };
+        write_passkey(&self.host, &lock, &entry)?;
+        Ok(entry)
+    }
+
+    /// Finish a login at `site`: only a passkey registered at its relying party signs in. The
+    /// body: `{challenge, id, authenticatorData, clientDataJSON, signature, proofKey?}`.
+    /// Returns the session token (the only copy) and the identity.
+    ///
+    /// Records one login line either way: `outcome` `ok` naming the passkey, or `denied`
+    /// naming the credential the body claimed and no principal.
+    pub fn login(
+        &self,
+        site: &Site,
+        body: &[u8],
+        now: u64,
+    ) -> Result<(String, Authenticated), IdentityError> {
+        let answer = self.sign_in(site, body, now);
+        let claimed = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string));
+        self.audit(
+            AuditClass::Login,
+            AuditLine {
+                op: "login",
+                door: "http",
+                outcome: if answer.is_ok() { "ok" } else { "denied" },
+                credential: claimed.as_deref(),
+                authenticated: answer.is_ok(),
+                sessions: usize::from(answer.is_ok()),
+                why: None,
+            },
+        );
+        answer
+    }
+
+    fn sign_in(
+        &self,
+        site: &Site,
+        body: &[u8],
+        now: u64,
+    ) -> Result<(String, Authenticated), IdentityError> {
+        let v: Value =
+            serde_json::from_slice(body).map_err(|e| refused(format!("not JSON: {e}")))?;
+        let proof_key = proof_key_of(&v)?;
+        let verified = self.verify_assertion(site, &v, Purpose::Login, now)?;
+        // Answered only now that a passkey signed it ([`MAX_PENDING`]).
+        self.answer_challenge(&verified.challenge, verified.expires, now)?;
+        // ★ Decided again under the lock, against the file as it is NOW: a `passkey revoke`
+        // (or a re-enrolment under another key) may have landed while this was verifying, and
+        // writing the entry read before it back would undo it (ledger #2776). So the entry
+        // written is the one read now, under the same key: a grant added or removed meanwhile
+        // (#3388) stands, and this session opens with it.
+        let lock = self.host.lock_clients()?;
+        let mut enrolled = read_passkeys(&self.host)?
+            .remove(&verified.enrolled.credential_id)
+            .filter(|now| now.public_key == verified.enrolled.public_key)
+            .ok_or_else(|| refused("this passkey is not enrolled on this server"))?;
+        if verified.count > enrolled.sign_count {
+            enrolled.sign_count = verified.count;
+            write_passkey(&self.host, &lock, &enrolled)?;
+        }
+        drop(lock);
+        self.open_session(enrolled, "login", proof_key, now)
+    }
+
+    /// Check a `navigator.credentials.get` answer in `v` (`{challenge, id, authenticatorData,
+    /// clientDataJSON, signature}`) against the enrolled key: the challenge sealed here for
+    /// `purpose`, this origin and RP ID, user verification REQUIRED. Answers nothing and writes
+    /// nothing: the caller marks the challenge answered once it acts on it.
+    fn verify_assertion(
+        &self,
+        site: &Site,
+        v: &Value,
+        purpose: Purpose,
+        now: u64,
+    ) -> Result<Verified, IdentityError> {
+        let text = |name: &str| {
+            v.get(name)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| refused(format!("`{name}` is missing")))
+        };
+        let challenge = text("challenge")?;
+        let expires = self.check_challenge(&challenge, purpose, now)?;
+        let id = text("id")?;
+        let enrolled = read_passkeys(&self.host)?
+            .remove(&id)
+            .ok_or_else(|| refused("this passkey is not enrolled on this server"))?;
+        refuse_other_rp(&enrolled, &site.rp_id)?;
+        let credential = RegisteredCredential::from_spki_der(
+            b64(&id, "id")?,
+            &b64(&enrolled.public_key, "public_key")?,
+            enrolled.sign_count,
+        )
+        .map_err(|e| refused(e.to_string()))?;
+        let (auth, client, signature) = (
+            b64(&text("authenticatorData")?, "authenticatorData")?,
+            b64(&text("clientDataJSON")?, "clientDataJSON")?,
+            b64(&text("signature")?, "signature")?,
+        );
+        let count = ikigai_passkey::verify(
+            &credential,
+            &Assertion {
+                credential_id: &credential.id,
+                authenticator_data: &auth,
+                client_data_json: &client,
+                signature: &signature,
+            },
+            &Policy {
+                rp_id: &site.rp_id,
+                origin: &site.origin,
+                challenge_b64url: &challenge,
+                require_user_verified: true,
+            },
+        )
+        // One refusal on the wire; the precise reason is in the error the caller logs.
+        .map_err(|e| refused(format!("the passkey assertion was refused ({e})")))?;
+        Ok(Verified {
+            enrolled,
+            count,
+            challenge,
+            expires,
+        })
+    }
+
+    /// Open a session for `enrolled`, as its grants resolve now: the token (the only copy) and
+    /// the identity. `op` is the operation that opens it (`login`, `add-grant`, `reassert`),
+    /// named in the line for any session it ends to stay within
+    /// [`MAX_SESSIONS_PER_PASSKEY`].
+    ///
+    /// ★ Not a copy (ledger #5517): a token drawn as all zeros is refused.
+    fn open_session(
+        &self,
+        enrolled: Passkey,
+        op: &'static str,
+        proof_key: Option<String>,
+        now: u64,
+    ) -> Result<(String, Authenticated), IdentityError> {
+        let bounds = self.host.bounds;
+        let scopes = scopes_of_all(&self.host, &enrolled.grants)?;
+        let token = crate::files::random_b64(&self.host, 32)?;
+        let expires = now + bounds.lifetime(&scopes);
+        let write_expires = expires.min(now + bounds.write_seconds());
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| IdentityError::StatePoisoned)?;
+        // ★ Before the new session exists: a revocation already in the log ends the OLD
+        // sessions of this credential, never the one this sign-in opens.
+        self.read_log(&mut state);
+        let idle = bounds.idle_seconds();
+        let before = state.sessions.len();
+        state.sessions.retain(|_, s| s.over(now, idle).is_none());
+        state.dirty |= state.sessions.len() != before;
+        // ★ This passkey's own least recently used sessions (oldest `last_seen`, then oldest
+        // sign-in) make room for this one ([`MAX_SESSIONS_PER_PASSKEY`]); every other passkey's
+        // are untouched. A table an older release wrote with more than the bound shrinks here,
+        // at this passkey's next sign-in.
+        let mut own: Vec<(u64, u64, String)> = state
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.credential_id == enrolled.credential_id)
+            .map(|(key, s)| (s.last_seen, s.issued, key.clone()))
+            .collect();
+        let surplus = (own.len() + 1).saturating_sub(MAX_SESSIONS_PER_PASSKEY);
+        let mut replaced = 0;
+        if surplus > 0 {
+            own.sort_unstable();
+            for (_, _, key) in own.into_iter().take(surplus) {
+                replaced += usize::from(state.sessions.remove(&key).is_some());
+            }
+            state.dirty = true;
+        }
+        if state.sessions.len() >= MAX_PENDING {
+            self.save(&mut state);
+            drop(state);
+            self.log_replaced(&enrolled.credential_id, op, replaced);
+            return Err(refused(format!("{MAX_PENDING} sessions are already open")));
+        }
+        state.sessions.insert(
+            sha256_hex(token.as_bytes()),
+            Session {
+                credential_id: enrolled.credential_id.clone(),
+                grants: enrolled.grants.clone(),
+                issued: now,
+                expires,
+                last_seen: now,
+                stored_seen: now,
+                proof_key,
+            },
+        );
+        state.dirty = true;
+        self.save(&mut state);
+        drop(state);
+        self.log_replaced(&enrolled.credential_id, op, replaced);
+        Ok((
+            token,
+            Authenticated {
+                enrolled,
+                scopes,
+                expires,
+                write_expires,
+                restore: Vec::new(),
+            },
+        ))
+    }
+
+    /// The logout line for the `replaced` sessions of `credential_id` that `op` ended to stay
+    /// within [`MAX_SESSIONS_PER_PASSKEY`]; none when it ended none.
+    fn log_replaced(&self, credential_id: &str, op: &'static str, replaced: usize) {
+        if replaced == 0 {
+            return;
+        }
+        self.audit(
+            AuditClass::Logout,
+            AuditLine {
+                op,
+                door: "http",
+                outcome: "ok",
+                credential: Some(credential_id),
+                authenticated: true,
+                sessions: replaced,
+                why: Some("session-bound"),
+            },
+        );
+    }
+
+    fn check_client_data(
+        &self,
+        site: &Site,
+        bytes: &[u8],
+        kind: &str,
+        challenge: &str,
+    ) -> Result<(), IdentityError> {
+        let v: Value =
+            serde_json::from_slice(bytes).map_err(|_| refused("clientDataJSON is not JSON"))?;
+        let field = |name: &str| v.get(name).and_then(Value::as_str).unwrap_or_default();
+        if field("type") != kind {
+            return Err(refused(format!(
+                "clientDataJSON is not a `{kind}` ceremony"
+            )));
+        }
+        if field("origin") != site.origin {
+            return Err(refused(format!(
+                "the ceremony ran at `{}`, and this page accepts only `{}` — open the page \
+                 through `localhost` (or the configured `{}http.public_origin`), not an IP \
+                 address",
+                field("origin"),
+                site.origin,
+                self.host.config_prefix
+            )));
+        }
+        if field("challenge") != challenge {
+            return Err(refused("clientDataJSON answers a different challenge"));
+        }
+        Ok(())
     }
 
     /// The credential id of the live session stored under `key`, without touching it.
