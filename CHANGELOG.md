@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+**New crate `ikigai-identity`, part 1 of 4: files, certificates and grants** (ledger #5515).
+A host's identity files as a library, copied without change from `ikigai-gonk` at `4d5d4d6f`: the
+state directory's paths and per-file locks, the atomic private write (temporary file,
+`sync_all`, rename, mode 0600; the directory 0700), the QUIC certificate map in `clients.json`
+(`certificate::enrol`, `unenrol`, `rotate_enrolment`, `remove_client`, `client_iri`, …), the
+grant writers (`operator::put_grant`, `set_grant`) and the grants respelling
+(`migration::respell_grants`). Everything a host decides is a field of `Host`; errors are a
+typed `IdentityError` whose text is the host's sentence before the move. It has its own version
+line, `0.1.0-rc.1`, and is `publish = false` until part 4, so this release does not carry it.
+Nothing else in the workspace changes.
+
 **A mounted QUIC peer that is down is an error, not a dropped connection** (ledger #5506). A
 `--pending` mount dials on first use. When that dial failed inside a door (`serve --http`), the
 request's task panicked and the client got an empty reply. The door now answers 503, and the next
