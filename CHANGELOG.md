@@ -16,7 +16,7 @@ from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 - `Site` with its cookies, and `Bounds::parse`, which names each key under the host's prefix.
 - The proof gate (`SessionStore::gate`) by a new required `ScopePolicy::keeps_without_proof`.
 
-`Host` gains `cookie_name`, `audit` (an `AuditSink`) and `bounds`. `invite::redeem` and the
+`Host` gains `cookie_name`, `audit` (an `AuditSink`), `bounds` and `proof_domain`. `invite::redeem` and the
 `refuse_*` checks are now private to the crate: a host registers through `register`.
 
 One change is not a copy: a random draw that comes back all zeros is refused, for an invite
