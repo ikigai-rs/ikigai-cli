@@ -1,0 +1,36 @@
+{
+  "format": 3,
+  "log_seen": 0,
+  "sessions": {
+    "07f6c4d7b0de7da12bf0274bf496e71265f69eb4140684406713b5556d6eda91": {
+      "principal": "urn:iki:gonk:passkey:kCFZrZSDcgoTxZGgesu1WA",
+      "grants": [
+        "alice"
+      ],
+      "issued": 1798758387,
+      "last_seen": 1798758387,
+      "expires": 1798801587,
+      "proof_key": "BME-t51HSZDcDwxhBJscO80Mt5_aYp5Ak7Yk-_WlDQ2uECEIPvevnxFIn4nKpcjwRQLoZtEVT8vlsnsbnLNBz5I"
+    },
+    "ca96946800e65210bef02e8b65c3b66be68fe995072cec13f33a7fbc32865821": {
+      "principal": "urn:iki:gonk:passkey:TB-wm6aJgA62EmR_tU9QWg",
+      "grants": [
+        "alice"
+      ],
+      "issued": 1798758387,
+      "last_seen": 1798758387,
+      "expires": 1798801587,
+      "proof_key": null
+    },
+    "7557922cf71ad4cc66663e43763a21d5a322485f295d8fc9fdc3eac0554c5485": {
+      "principal": "urn:iki:gonk:passkey:7USSe1dH93FVQ5qbOr0Vqg",
+      "grants": [
+        "bob"
+      ],
+      "issued": 1798758387,
+      "last_seen": 1798758387,
+      "expires": 1798801587,
+      "proof_key": null
+    }
+  }
+}
