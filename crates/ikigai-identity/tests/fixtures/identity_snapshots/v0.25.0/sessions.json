@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "log_seen": 0,
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "expires": 1790003600,
+      "grants": [
+        "brian",
+        "reviewer"
+      ],
+      "issued": 1789999940,
+      "last_seen": 1789999970,
+      "principal": "urn:iki:gonk:passkey:bGFwdG9w"
+    }
+  }
+}

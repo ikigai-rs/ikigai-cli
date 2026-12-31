@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-identity"
-description = "A host's identity files as a library: the QUIC certificate map, grants, and their migrations, written atomically under per-file locks. Part 1 of the move of a host's people, passkeys, grants, sessions and invites out of one binary (ledger #5515)."
+description = "A host's identity files as a library: the QUIC certificate map, grants, people, passkeys and invites, and their migrations, written atomically under per-file locks. Parts 1 and 2 of the move of a host's people, passkeys, grants, sessions and invites out of one binary (ledger #5515, #5516)."
 # Its own version line, not the workspace's: the crate lands in four parts and is published
 # only after the last (ledger #5515). Until then nothing is published, so a release of the
 # workspace never carries a half-moved crate.
@@ -13,6 +13,10 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+# base64url without padding: an invite code, a new person id.
+base64 = "0.22"
+# The operating system's random source behind `OsRandom`.
+getrandom = "0.3"
 # `fingerprint_of_pem`: a client certificate's fingerprint, as the QUIC door computes it.
 ikigai-quic = { path = "../ikigai-quic", version = "0.8.2" }
 serde_json = { workspace = true }

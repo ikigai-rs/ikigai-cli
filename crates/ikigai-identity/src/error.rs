@@ -62,6 +62,143 @@ pub enum IdentityError {
     },
     /// A file that could not be read, written, locked or parsed as JSON; the sentence names it.
     File(String),
+    /// The host's [`Random`](crate::Random) source failed; its sentence.
+    Random(String),
+    /// A grant name `grants.json` does not define, or defines with no scopes.
+    GrantUnknown {
+        /// The grant.
+        grant: String,
+    },
+    /// An invite code that was never issued, or has been used.
+    InviteInvalid,
+    /// An invite whose entry names no grant.
+    InviteNamesNoGrant,
+    /// An invite past its expiry (spent by the attempt).
+    InviteExpired,
+    /// A person's invite offered to widen a passkey already enrolled.
+    InviteEnrollsPerson {
+        /// The person's IRI.
+        person: String,
+    },
+    /// A passkey registered at another relying party than the page's.
+    OtherSite {
+        /// The passkey's label.
+        label: String,
+        /// The relying party it was registered at.
+        registered: String,
+        /// The relying party of the page.
+        site: String,
+    },
+    /// An invite redeemed to add a grant the signed-in passkey already holds.
+    InviteGrantHeld {
+        /// The signed-in passkey's label.
+        label: String,
+        /// The grant.
+        grant: String,
+    },
+    /// An enrollment's label already names another passkey.
+    LabelTaken {
+        /// The label.
+        label: String,
+    },
+    /// No passkey has that label.
+    NoPasskeyLabeled {
+        /// The label.
+        label: String,
+        /// The host's command, which lists the passkeys.
+        cli_name: String,
+    },
+    /// No passkey has that credential id.
+    NoPasskeyCredential {
+        /// The credential id.
+        id: String,
+        /// The host's command, which lists the passkeys.
+        cli_name: String,
+    },
+    /// More than one passkey has that label.
+    ManyPasskeysLabeled {
+        /// Their credential ids.
+        ids: Vec<String>,
+    },
+    /// `remove-grant` of a grant the passkey does not hold.
+    GrantNotHeld {
+        /// The passkey's label.
+        label: String,
+        /// The grant.
+        grant: String,
+        /// Every grant it holds, joined.
+        holds: String,
+    },
+    /// `remove-grant` of a passkey's only grant.
+    OnlyGrant {
+        /// The passkey's label.
+        label: String,
+        /// The grant.
+        grant: String,
+        /// The host's command.
+        cli_name: String,
+    },
+    /// `grant add` of a grant the passkey already holds.
+    GrantAlreadyHeld {
+        /// The passkey's label.
+        label: String,
+        /// The grant.
+        grant: String,
+        /// Every grant it holds, joined.
+        holds: String,
+    },
+    /// `grant add` of a grant that does not resolve to scopes.
+    GrantUndefined {
+        /// Why it does not resolve.
+        why: Box<IdentityError>,
+        /// The grant.
+        grant: String,
+        /// The host's command.
+        cli_name: String,
+        /// `grants.json`.
+        file: PathBuf,
+    },
+    /// No person has that IRI.
+    NoPersonIri {
+        /// The IRI.
+        key: String,
+        /// The host's command.
+        cli_name: String,
+    },
+    /// No person has that label.
+    NoPersonLabeled {
+        /// The label.
+        key: String,
+        /// The host's command.
+        cli_name: String,
+    },
+    /// More than one person has that label.
+    ManyPeopleLabeled {
+        /// The label.
+        key: String,
+        /// Their IRIs.
+        iris: Vec<String>,
+    },
+    /// `attach` to the person the passkey already names.
+    AlreadyAttached {
+        /// The passkey's label.
+        label: String,
+        /// The person's label.
+        person_label: String,
+        /// The person's IRI.
+        iri: String,
+    },
+    /// A change made, or not, whose `passkeys.log` line could not be written.
+    NotRecorded {
+        /// What happened to the change.
+        what: Unrecorded,
+        /// The passkey's label.
+        label: String,
+        /// `passkeys.log`.
+        file: PathBuf,
+        /// Why the line could not be written.
+        error: String,
+    },
     /// A file's content is not the shape it must be; the sentence says how.
     Invalid(String),
 }
@@ -112,9 +249,183 @@ impl fmt::Display for IdentityError {
                 "grant set {grant}: these flags name no scope; nothing was written. Name one with \
                  --ledger, --browse, --browse-graph, --script or --scope"
             ),
-            IdentityError::File(why) | IdentityError::Invalid(why) => f.write_str(why),
+            IdentityError::File(why)
+            | IdentityError::Invalid(why)
+            | IdentityError::Random(why) => f.write_str(why),
+            IdentityError::GrantUnknown { grant } => write!(
+                f,
+                "grant `{grant}` is unknown or grants no scopes (check grants.json)"
+            ),
+            IdentityError::InviteInvalid => f.write_str(
+                "this invite is not valid — it was never issued, or it has been used",
+            ),
+            IdentityError::InviteNamesNoGrant => f.write_str("the invite names no grant"),
+            IdentityError::InviteExpired => f.write_str(
+                "this invite has expired — ask the person who sent it to you for a new one",
+            ),
+            IdentityError::InviteEnrollsPerson { person } => write!(
+                f,
+                "this invite enrolls a new passkey of person {person}, and adds no grant to one \
+                 already enrolled — sign out and create the passkey with it; the invite is still \
+                 good"
+            ),
+            IdentityError::OtherSite {
+                label,
+                registered,
+                site,
+            } => write!(
+                f,
+                "passkey `{label}` was registered for the site `{registered}`, and this page is \
+                 `{site}`: a passkey signs in only at the site it was registered for"
+            ),
+            IdentityError::InviteGrantHeld { label, grant } => write!(
+                f,
+                "the passkey you are signed in with (`{label}`) already holds grant `{grant}`; \
+                 the invite is still good"
+            ),
+            IdentityError::LabelTaken { label } => write!(
+                f,
+                "another passkey is already labeled `{label}` — choose a different label; the \
+                 invite is still good"
+            ),
+            IdentityError::NoPasskeyLabeled { label, cli_name } => write!(
+                f,
+                "no passkey is labeled `{label}` — `{cli_name} passkey list` shows what there is"
+            ),
+            IdentityError::NoPasskeyCredential { id, cli_name } => write!(
+                f,
+                "no passkey has credential id `{id}` — `{cli_name} passkey list` shows what \
+                 there is"
+            ),
+            IdentityError::ManyPasskeysLabeled { ids } => write!(
+                f,
+                "{} passkeys are labeled that way ({}): name one with --credential <id>, and \
+                 nothing was written",
+                ids.len(),
+                ids.join(", ")
+            ),
+            IdentityError::GrantNotHeld {
+                label,
+                grant,
+                holds,
+            } => write!(
+                f,
+                "passkey `{label}` does not hold grant `{grant}` (it holds {holds}); nothing was \
+                 written"
+            ),
+            IdentityError::OnlyGrant {
+                label,
+                grant,
+                cli_name,
+            } => write!(
+                f,
+                "`{grant}` is the only grant passkey `{label}` holds, and a passkey with none \
+                 cannot sign in: `{cli_name} passkey revoke` removes the passkey. Nothing was \
+                 written"
+            ),
+            IdentityError::GrantAlreadyHeld {
+                label,
+                grant,
+                holds,
+            } => write!(
+                f,
+                "passkey `{label}` already holds grant `{grant}` (it holds {holds}); nothing was \
+                 written"
+            ),
+            IdentityError::GrantUndefined {
+                why,
+                grant,
+                cli_name,
+                file,
+            } => write!(
+                f,
+                "{why} — `{cli_name} passkey invite {grant} …` defines a grant in {}; nothing \
+                 was written",
+                file.display()
+            ),
+            IdentityError::NoPersonIri { key, cli_name } => write!(
+                f,
+                "no person is `{key}` — `{cli_name} passkey list` shows who there is"
+            ),
+            IdentityError::NoPersonLabeled { key, cli_name } => write!(
+                f,
+                "no person is labeled `{key}` — `{cli_name} passkey list` shows who there is"
+            ),
+            IdentityError::ManyPeopleLabeled { key, iris } => write!(
+                f,
+                "{} people are labeled `{key}` ({}): name one by its IRI, and nothing was written",
+                iris.len(),
+                iris.join(", ")
+            ),
+            IdentityError::AlreadyAttached {
+                label,
+                person_label,
+                iri,
+            } => write!(
+                f,
+                "passkey `{label}` already names person `{person_label}` ({iri}); nothing was \
+                 written"
+            ),
+            IdentityError::NotRecorded {
+                what,
+                label,
+                file,
+                error,
+            } => {
+                let file = file.display();
+                match what {
+                    Unrecorded::Revoked => write!(
+                        f,
+                        "passkey `{label}` WAS revoked, but its audit line could not be written \
+                         to {file}: {error}"
+                    ),
+                    Unrecorded::NothingEnded => write!(
+                        f,
+                        "nothing was ended: the line for passkey `{label}` could not be written \
+                         to {file}: {error}"
+                    ),
+                    Unrecorded::GrantRemoved { grant } => write!(
+                        f,
+                        "grant `{grant}` WAS removed from passkey `{label}`, but its audit line \
+                         could not be written to {file}: {error}"
+                    ),
+                    Unrecorded::GrantNotAdded { grant } => write!(
+                        f,
+                        "grant `{grant}` was NOT added to passkey `{label}`: its line could not \
+                         be written to {file}: {error}"
+                    ),
+                    Unrecorded::NotAttached => write!(
+                        f,
+                        "passkey `{label}` was NOT attached: its line could not be written to \
+                         {file}: {error}"
+                    ),
+                }
+            }
         }
     }
 }
 
 impl std::error::Error for IdentityError {}
+
+/// What became of a change whose `passkeys.log` line could not be written
+/// ([`IdentityError::NotRecorded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unrecorded {
+    /// `revoke`: the passkey was removed; the line is missing.
+    Revoked,
+    /// `end_sessions`: nothing was ended, since the line is how a server hears of it.
+    NothingEnded,
+    /// `remove_grant`: the grant was removed; the line is missing.
+    GrantRemoved {
+        /// The grant.
+        grant: String,
+    },
+    /// `add_grant`: the change was undone, since no widening goes unrecorded.
+    GrantNotAdded {
+        /// The grant.
+        grant: String,
+    },
+    /// `attach`: the change was undone.
+    NotAttached,
+}

@@ -1,0 +1,479 @@
+### `software` enrolled under `writer`, unrecorded
+
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/.invites.json.lock 600
+== gonk/clients.json 600
+{
+  "people": {
+    "Pj9AQUJDREVG": {
+      "label": "software",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "c29mdHdhcmUtY3JlZGVudGlhbC0x": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 0,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  }
+}
+== gonk/grants.json 600
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+== gonk/invites.json 600
+{}
+access log:
+
+### invite --person software
+code HyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2
+person urn:iki:gonk:person:id:Pj9AQUJDREVG
+Person { label: "software", grants: ["writer"] }
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/.invites.json.lock 600
+== gonk/clients.json 600
+{
+  "people": {
+    "Pj9AQUJDREVG": {
+      "label": "software",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "c29mdHdhcmUtY3JlZGVudGlhbC0x": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 0,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  }
+}
+== gonk/grants.json 600
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+== gonk/invites.json 600
+{
+  "1fdc760112ca2f0d1139100f2d830dff28d9d71676e0e6c41b195bd6fded9ea6": {
+    "grant": "writer",
+    "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+    "expires": <now+1800>
+  }
+}
+access log:
+
+### register-options with the person's invite
+status 200
+Content-Type: application/json
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+Content-Length: 128
+Connection: close
+body:
+{"challenge":"<challenge-1>","rpId":"localhost","grant":"writer"}
+files: unchanged
+access log:
+
+### register
+status 200
+Content-Type: application/json
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+Content-Length: 43
+Connection: close
+body:
+{"label":"software-phone","grant":"writer"}
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/.invites.json.lock 600
+== gonk/clients.json 600
+{
+  "people": {
+    "Pj9AQUJDREVG": {
+      "label": "software",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "c29mdHdhcmUtY3JlZGVudGlhbC0x": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 0,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    },
+    "c29mdHdhcmUtY3JlZGVudGlhbC1waG9uZQ": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software-phone",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAHShGoI23JmdmAq7yG3yKFlc27H3X_3eVoyI5WCyjXv4VLTDWnzMjym7BeiabBowU178x7b9njEIoV4Zi60QxA",
+      "sign_count": 0,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  }
+}
+== gonk/grants.json 600
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+== gonk/invites.json 600
+{}
+access log:
+
+### login-options
+status 200
+Content-Type: application/json
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+Content-Length: 111
+Connection: close
+body:
+{"challenge":"<challenge-2>","rpId":"localhost"}
+files: unchanged
+access log:
+
+### login
+status 200
+Content-Type: application/json
+Set-Cookie: gonk_session=m5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubo; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+Content-Length: 158
+Connection: close
+body:
+{"sessionId":"e137949cefcf9c84af430f017ec5a5e14b158fd7a684d264e24d615c6ffd771c","seconds":"<about 43200>","label":"software-phone","grant":"writer","grants":["writer"]}
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/.invites.json.lock 600
+== gonk/clients.json 600
+{
+  "people": {
+    "Pj9AQUJDREVG": {
+      "label": "software",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "c29mdHdhcmUtY3JlZGVudGlhbC0x": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 0,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    },
+    "c29mdHdhcmUtY3JlZGVudGlhbC1waG9uZQ": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software-phone",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAHShGoI23JmdmAq7yG3yKFlc27H3X_3eVoyI5WCyjXv4VLTDWnzMjym7BeiabBowU178x7b9njEIoV4Zi60QxA",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  }
+}
+== gonk/grants.json 600
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+== gonk/invites.json 600
+{}
+== gonk/sessions.json 600
+{
+  "format": 2,
+  "log_seen": 0,
+  "sessions": {
+    "e137949cefcf9c84af430f017ec5a5e14b158fd7a684d264e24d615c6ffd771c": {
+      "principal": "urn:iki:gonk:passkey:c29mdHdhcmUtY3JlZGVudGlhbC1waG9uZQ",
+      "grants": [
+        "writer"
+      ],
+      "issued": <now+0>,
+      "last_seen": <now+0>,
+      "expires": <now+43200>,
+      "proof_key": "BPaLHeD1zmhhkvS9D9NBY4Y_LonThfi8-4WXlTOlesmwTwIqtrCWyL9CgE2OZ9OLP4iGaYDMkD9o_enS4UPZMmc"
+    }
+  }
+}
+access log:
+<stamp> <urn:iki:gonk:class:Login> urn:iki:gonk:passkey:login seq=2 door=http outcome=ok principal=urn:iki:gonk:person:id:Pj9AQUJDREVG credential=https://ikigai-rs.dev/ns/log#passkey passkey=c29mdHdhcmUtY3JlZGVudGlhbC1waG9uZQ sessions=1
+
+### session (GET)
+status 200
+Content-Type: application/json
+Etag: "<digest>"
+Cache-Control: no-store
+Vary: Authorization, Cookie
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+Content-Length: 644
+Connection: close
+body:
+{"label":"software-phone","grant":"writer","grants":["writer"],"scopes":["urn:cap:ledger:read:default","urn:cap:store:read:graph:urn:iki:ledger:graph:default","urn:cap:store:read:graph:urn:iki:ledger:graph:default:session","urn:cap:ledger:write:default","urn:cap:store:write:graph:urn:iki:ledger:graph:default","urn:cap:store:write:graph:urn:iki:ledger:graph:default:session","urn:cap:store:read:graph:urn:collab:participants"],"seconds":"<about 43200>","writeSeconds":"<about 43200>","restore":[],"person":{"iri":"urn:iki:gonk:person:id:Pj9AQUJDREVG","label":"software"},"proofNonce":"<proof-nonce-3>"}
+files: unchanged
+access log:
+
+### `software` signed in too (<token-software>), unrecorded: two passkeys of one person
+
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/.invites.json.lock 600
+== gonk/clients.json 600
+{
+  "people": {
+    "Pj9AQUJDREVG": {
+      "label": "software",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "c29mdHdhcmUtY3JlZGVudGlhbC0x": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    },
+    "c29mdHdhcmUtY3JlZGVudGlhbC1waG9uZQ": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software-phone",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAHShGoI23JmdmAq7yG3yKFlc27H3X_3eVoyI5WCyjXv4VLTDWnzMjym7BeiabBowU178x7b9njEIoV4Zi60QxA",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  }
+}
+== gonk/grants.json 600
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+== gonk/invites.json 600
+{}
+== gonk/sessions.json 600
+{
+  "format": 2,
+  "log_seen": 0,
+  "sessions": {
+    "0758b10950db1bd6f42dfa6a61924af5640965da0e7a81dea6c30e7c11f14f8f": {
+      "principal": "urn:iki:gonk:passkey:c29mdHdhcmUtY3JlZGVudGlhbC0x",
+      "grants": [
+        "writer"
+      ],
+      "issued": <now+0>,
+      "last_seen": <now+0>,
+      "expires": <now+43200>,
+      "proof_key": "BPaLHeD1zmhhkvS9D9NBY4Y_LonThfi8-4WXlTOlesmwTwIqtrCWyL9CgE2OZ9OLP4iGaYDMkD9o_enS4UPZMmc"
+    },
+    "e137949cefcf9c84af430f017ec5a5e14b158fd7a684d264e24d615c6ffd771c": {
+      "principal": "urn:iki:gonk:passkey:c29mdHdhcmUtY3JlZGVudGlhbC1waG9uZQ",
+      "grants": [
+        "writer"
+      ],
+      "issued": <now+0>,
+      "last_seen": <now+0>,
+      "expires": <now+43200>,
+      "proof_key": "BPaLHeD1zmhhkvS9D9NBY4Y_LonThfi8-4WXlTOlesmwTwIqtrCWyL9CgE2OZ9OLP4iGaYDMkD9o_enS4UPZMmc"
+    }
+  }
+}
+access log:
+<stamp> <urn:iki:gonk:class:Login> urn:iki:gonk:passkey:login seq=3 door=http outcome=ok principal=urn:iki:gonk:person:id:Pj9AQUJDREVG credential=https://ikigai-rs.dev/ns/log#passkey passkey=c29mdHdhcmUtY3JlZGVudGlhbC0x sessions=1
+
+### logout by the phone, signed in
+status 200
+Content-Type: application/json
+Set-Cookie: gonk_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+Content-Length: 18
+Connection: close
+body:
+{"signedOut":true}
+files:
+== gonk/ 700
+== gonk/.clients.json.lock 600
+== gonk/.grants.json.lock 600
+== gonk/.invites.json.lock 600
+== gonk/clients.json 600
+{
+  "people": {
+    "Pj9AQUJDREVG": {
+      "label": "software",
+      "grants": [
+        "writer"
+      ]
+    }
+  },
+  "passkeys": {
+    "c29mdHdhcmUtY3JlZGVudGlhbC0x": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK_Qlhx-NwdaZ5GjnGH1YpWwK20mVnthXmCqQe4cjoM4jQ",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    },
+    "c29mdHdhcmUtY3JlZGVudGlhbC1waG9uZQ": {
+      "person": "urn:iki:gonk:person:id:Pj9AQUJDREVG",
+      "rp_id": "localhost",
+      "label": "software-phone",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAHShGoI23JmdmAq7yG3yKFlc27H3X_3eVoyI5WCyjXv4VLTDWnzMjym7BeiabBowU178x7b9njEIoV4Zi60QxA",
+      "sign_count": 1,
+      "grants": [
+        "writer"
+      ],
+      "grant": "writer"
+    }
+  }
+}
+== gonk/grants.json 600
+{
+  "writer": [
+    "urn:cap:ledger:read:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:read:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:ledger:write:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:default:session",
+    "urn:cap:store:read:graph:urn:collab:participants"
+  ]
+}
+== gonk/invites.json 600
+{}
+== gonk/sessions.json 600
+{
+  "format": 2,
+  "log_seen": 0,
+  "sessions": {}
+}
+access log:
+<stamp> <urn:iki:gonk:class:Logout> urn:iki:gonk:passkey:logout seq=4 door=http outcome=ok principal=urn:iki:gonk:person:id:Pj9AQUJDREVG credential=https://ikigai-rs.dev/ns/log#passkey passkey=c29mdHdhcmUtY3JlZGVudGlhbC0x sessions=1 why=logout
+<stamp> <urn:iki:gonk:class:Logout> urn:iki:gonk:passkey:logout seq=5 door=http outcome=ok principal=urn:iki:gonk:person:id:Pj9AQUJDREVG credential=https://ikigai-rs.dev/ns/log#passkey passkey=c29mdHdhcmUtY3JlZGVudGlhbC1waG9uZQ sessions=1 why=logout
+
+### session (GET) of `software` after
+status 200
+Content-Type: application/json
+Etag: "<digest>"
+Cache-Control: no-store
+Vary: Authorization, Cookie
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Opener-Policy: same-origin
+Content-Length: 2
+Connection: close
+body:
+{}
+files: unchanged
+access log:
+

@@ -1,0 +1,27 @@
+{
+  "clients": {
+    "deadbeef": {
+      "grant": "agent",
+      "label": "worker"
+    }
+  },
+  "passkeys": {
+    "bGFwdG9w": {
+      "grants": [
+        "brian",
+        "reviewer"
+      ],
+      "label": "laptop",
+      "public_key": "AAAA",
+      "sign_count": 7
+    },
+    "cGhvbmU": {
+      "grants": [
+        "reviewer"
+      ],
+      "label": "phone",
+      "public_key": "BBBB",
+      "sign_count": 2
+    }
+  }
+}

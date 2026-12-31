@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ikigai_identity::{GrantName, Host, IriScheme, ScopePolicy};
+use ikigai_identity::{GrantName, Host, IriScheme, OsRandom, ScopePolicy};
 
 /// The two retired exec spellings and what replaced them (gonk's `grants::RETIRED_EXEC`).
 pub const RETIRED_EXEC: [(&str, &str); 2] = [
@@ -54,6 +54,8 @@ pub fn gonk_host(config_home: &Path) -> Host {
         log_prefix: "ikigai-gonk:".into(),
         log_prefix_short: "gonk:".into(),
         scope_policy: Arc::new(TestPolicy),
+        name: "gonk".into(),
+        random: Arc::new(OsRandom),
     }
 }
 

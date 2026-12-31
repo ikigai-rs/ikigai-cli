@@ -336,3 +336,54 @@ pub fn restrict(path: &Path, mode: u32) -> Result<(), IdentityError> {
 pub fn restrict(_path: &Path, _mode: u32) -> Result<(), IdentityError> {
     Ok(())
 }
+
+/// `grants.json` parsed, or an empty map when there is none; a file that does not parse is
+/// named in the refusal.
+pub fn read_grants(path: &Path) -> Result<BTreeMap<String, Vec<String>>, IdentityError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_grants(&text)
+            .map_err(|e| IdentityError::Invalid(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(IdentityError::File(format!(
+            "reading {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// The scopes `grant` holds in `grants`, fail-closed: an unknown grant, one with no scopes, or
+/// one the host's [`ScopePolicy::refuse`](crate::ScopePolicy::refuse) refuses is an error. The
+/// per-use copy of the rule [`check_grants`] applies at startup.
+pub fn scopes_for_grant(
+    host: &Host,
+    grants: &BTreeMap<String, Vec<String>>,
+    grant: &str,
+) -> Result<Vec<String>, IdentityError> {
+    let scopes = grants
+        .get(grant)
+        .filter(|scopes| !scopes.is_empty())
+        .ok_or_else(|| IdentityError::GrantUnknown {
+            grant: grant.to_string(),
+        })?;
+    host.scope_policy
+        .refuse(&GrantName::read(grant), scopes)
+        .map_err(IdentityError::Refused)?;
+    Ok(scopes.clone())
+}
+
+/// The SHA-256 of `bytes` as lowercase hex: how an invite code is kept.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `bytes` random bytes from the host's source, base64url without padding.
+pub(crate) fn random_b64(host: &Host, bytes: usize) -> Result<String, IdentityError> {
+    use base64::Engine;
+    let mut buf = vec![0u8; bytes];
+    host.random.fill(&mut buf).map_err(IdentityError::Random)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf))
+}

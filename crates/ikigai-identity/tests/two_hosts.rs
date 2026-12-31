@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{gonk_host, owned, TestPolicy};
-use ikigai_identity::{certificate, migration, operator, GrantName, Host, IriScheme};
+use ikigai_identity::{certificate, migration, operator, GrantName, Host, IriScheme, OsRandom};
 
 const FP: &str = "6f1c00aa";
 
@@ -23,6 +23,8 @@ fn other_host(dir: &std::path::Path) -> Host {
         log_prefix: "second:".into(),
         log_prefix_short: "second:".into(),
         scope_policy: Arc::new(TestPolicy),
+        name: "second".into(),
+        random: Arc::new(OsRandom),
     }
 }
 

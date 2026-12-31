@@ -1,0 +1,12 @@
+{
+  "agent": [
+    "urn:cap:ledger:default"
+  ],
+  "brian": [
+    "urn:cap:ledger:default",
+    "urn:cap:exec:git"
+  ],
+  "reviewer": [
+    "urn:cap:ledger:default:read"
+  ]
+}
