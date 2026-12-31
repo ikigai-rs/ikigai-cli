@@ -94,6 +94,35 @@ pub fn split_past_write(scopes: &[String]) -> (Vec<String>, Vec<String>) {
     })
 }
 
+/// The families an unproven request keeps beside its reads ([`kept_without_proof`], ledger
+/// #4543): scopes that change no state by themselves. A derivation (`urn:cap:net:`) spends but
+/// writes only through a store or ledger write scope; a script run (`urn:cap:script:run:`) runs
+/// under the caller's capability, so a Sink it composes needs a write scope too;
+/// `urn:cap:store:answer:` sizes an answer; `urn:cap:store:budget:` (ledger #4810) only
+/// lengthens a read the grant already allows. An allowlist: a family added later is held back
+/// until someone decides.
+///
+/// ★ **`urn:cap:kernel:inspect` stays out, on purpose** (ledger #4731): it changes nothing,
+/// but what it opens shows the NAMES of what other callers have read, so a copied session
+/// cookie must not see them.
+pub const UNPROVEN_KEEPS: [&str; 4] = [
+    "urn:cap:net:",
+    "urn:cap:script:run:",
+    "urn:cap:store:answer:",
+    BUDGET_PREFIX,
+];
+
+/// Whether a request with no proof of possession keeps `scope` by the library's rule: a read
+/// ([`read_only`]) or a family in [`UNPROVEN_KEEPS`]. gonk's `split_unproven` is this plus its
+/// own fixed reads (`urn:cap:gonk:…:read`), which a host adds in
+/// [`ScopePolicy::keeps_without_proof`](crate::ScopePolicy::keeps_without_proof).
+pub fn kept_without_proof(scope: &str) -> bool {
+    read_only(std::slice::from_ref(&scope.to_string()))
+        || UNPROVEN_KEEPS
+            .iter()
+            .any(|family| scope.starts_with(family))
+}
+
 /// A session's absolute lifetime and idle bound, as checked. No free fields: the write bound
 /// is derived ([`Bounds::write_seconds`]), so a host cannot set it past [`SESSION_SECONDS`]
 /// nor an idle bound past the absolute one.

@@ -140,6 +140,12 @@ pub trait ScopePolicy: Send + Sync {
     /// Required, and the only place a host states them: a host that left it out would keep
     /// its old spellings and hear nothing.
     fn respellings(&self) -> Vec<(String, String)>;
+
+    /// Whether a request with no proof of possession keeps `scope` (the proof gate,
+    /// [`SessionStore::gate`]). gonk's rule is [`bounds::kept_without_proof`] plus its own
+    /// fixed reads, spelled with `read` LAST (`urn:cap:gonk:layers:read`). Required: a host
+    /// states its own reads here or holds them back.
+    fn keeps_without_proof(&self, scope: &str) -> bool;
 }
 
 /// A source of random bytes: it fills the buffer it is given, or says why it could not.

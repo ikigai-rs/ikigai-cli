@@ -2031,6 +2031,19 @@ impl SessionStore {
             && self.answer_challenge(nonce, expires, now).is_ok()
     }
 
+    /// The proof gate (gonk's `split_unproven` as `doors::proof_gated` applies it): with a
+    /// proof, every scope; without, what the host's
+    /// [`ScopePolicy::keeps_without_proof`](crate::ScopePolicy::keeps_without_proof) keeps, and
+    /// the rest held back, which the host turns into its unproven markers.
+    pub fn gate(&self, scopes: Vec<String>, proven: bool) -> (Vec<String>, Vec<String>) {
+        if proven {
+            return (scopes, Vec::new());
+        }
+        scopes
+            .into_iter()
+            .partition(|scope| self.host.scope_policy.keeps_without_proof(scope))
+    }
+
     /// Whether the session under `token` holds a bound proof key (one an older host wrote
     /// holds none).
     pub fn bound(&self, token: &str) -> bool {
@@ -3239,5 +3252,61 @@ mod tests {
                 && refused.contains("only at the site it was registered for"),
             "{refused}"
         );
+    }
+
+    /// gonk's `split_unproven` doctest and `a_budget_grant_is_kept_unproven…`'s unproven half,
+    /// through the gate with gonk's policy.
+    #[test]
+    fn the_proof_gate_keeps_reads_and_the_unproven_families_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = store(dir.path());
+        let scopes: Vec<String> = [
+            "urn:cap:ledger:read:acme",
+            "urn:cap:net:localhost",
+            "urn:cap:ledger:write:acme",
+            "urn:cap:annotate",
+            "urn:cap:gonk:layers:read",
+            "urn:cap:store:budget:15000",
+            "urn:cap:kernel:inspect",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (kept, rest) = rp.gate(scopes.clone(), false);
+        assert_eq!(
+            kept,
+            [
+                "urn:cap:ledger:read:acme",
+                "urn:cap:net:localhost",
+                "urn:cap:gonk:layers:read",
+                "urn:cap:store:budget:15000"
+            ]
+        );
+        assert_eq!(
+            rest,
+            [
+                "urn:cap:ledger:write:acme",
+                "urn:cap:annotate",
+                "urn:cap:kernel:inspect"
+            ]
+        );
+        assert_eq!(rp.gate(scopes.clone(), true), (scopes, Vec::new()));
+        // gonk's `only_the_budget_family_itself_is_kept`, its unproven half.
+        for held in ["urn:cap:store:budgetary:1", "urn:cap:store:budget"] {
+            let scopes = vec!["urn:cap:ledger:read:acme".to_string(), held.to_string()];
+            assert_eq!(
+                rp.gate(scopes, false).1,
+                [held],
+                "unproven holds back {held}"
+            );
+        }
+        for inert in [
+            "urn:cap:store:budget:forever",
+            "urn:cap:store:budget:",
+            "urn:cap:store:budget:*",
+        ] {
+            let scopes = vec!["urn:cap:ledger:read:acme".to_string(), inert.to_string()];
+            assert!(rp.gate(scopes, false).1.is_empty(), "{inert} is kept");
+        }
     }
 }

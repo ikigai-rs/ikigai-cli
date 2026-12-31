@@ -31,6 +31,13 @@ impl ScopePolicy for TestPolicy {
         Ok(())
     }
 
+    /// gonk's `split_unproven` rule.
+    fn keeps_without_proof(&self, scope: &str) -> bool {
+        ikigai_identity::bounds::kept_without_proof(scope)
+            // gonk's own fixed reads are spelled with `read` LAST (`urn:cap:gonk:layers:read`).
+            || (scope.starts_with("urn:cap:gonk:") && scope.ends_with(":read"))
+    }
+
     fn respellings(&self) -> Vec<(String, String)> {
         RETIRED_EXEC
             .iter()
