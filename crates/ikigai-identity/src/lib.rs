@@ -11,12 +11,14 @@
 //! is the host's that it was moved from. With that host's values in [`Host`], every
 //! [`IdentityError`] renders today's sentence byte for byte.
 //!
-//! This is part 3 of 4. Part 1 moved the files, certificates and grants; part 2 the people
+//! It landed in four parts. Part 1 moved the files, certificates and grants; part 2 the people
 //! and passkeys in `clients.json` and their migration ([`people`]), `passkeys.log`
 //! ([`passkeys_log`]), invites ([`invite`]) and the operator's passkey commands
 //! ([`operator`]). Part 3 moves the sessions: the ceremonies, `authenticate`, the sign-outs, the
 //! session proof and `sessions.json` ([`sessions`]), the site a ceremony runs at and its cookies
 //! ([`site`]), and a session's bounds ([`bounds`]).
+//! Part 4 added no code: the upgrade fixtures each gonk tag's own binary wrote, and the tests
+//! that run over them.
 
 #![forbid(unsafe_code)]
 
