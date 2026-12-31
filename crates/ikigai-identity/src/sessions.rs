@@ -2866,4 +2866,105 @@ mod tests {
         assert!(rp.authenticate(&other, 12).is_some());
         assert_eq!(rp.len(), 1);
     }
+
+    #[test]
+    fn a_passkeys_sign_in_past_its_bound_ends_its_own_oldest_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(dir.path(), Bounds::default(), 0);
+        let other = session_as(&rp, "b3duZXI", "owner", &write_scopes(), 999);
+        let reads = vec!["urn:cap:ledger:read:default".to_string()];
+        let first = session_as(&rp, "cmVhZGVy", "reader", &reads, 1_000);
+        let reader = read_passkeys(&rp.host).unwrap().remove("cmVhZGVy").unwrap();
+        let mut tokens = vec![first];
+        for n in 1..MAX_SESSIONS_PER_PASSKEY as u64 {
+            tokens.push(
+                rp.open_session(reader.clone(), "login", None, 1_000 + n)
+                    .unwrap()
+                    .0,
+            );
+        }
+        let now = 1_000 + MAX_SESSIONS_PER_PASSKEY as u64;
+        assert!(tokens.iter().all(|t| rp.authenticate(t, now).is_some()));
+        let (newest, _) = rp.open_session(reader, "login", None, now).unwrap();
+        assert!(
+            rp.authenticate(&tokens[0], now).is_none(),
+            "the oldest ended"
+        );
+        assert!(tokens[1..]
+            .iter()
+            .all(|t| rp.authenticate(t, now).is_some()));
+        assert!(
+            rp.authenticate(&newest, now).is_some(),
+            "the new sign-in opened"
+        );
+        assert!(
+            rp.authenticate(&other, now).is_some(),
+            "another passkey's session"
+        );
+        let held = rp
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .filter(|s| s.credential_id == "cmVhZGVy")
+            .count();
+        assert_eq!(held, MAX_SESSIONS_PER_PASSKEY);
+    }
+
+    #[test]
+    fn a_session_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(dir.path(), Bounds::default(), 1_000);
+        let token = session_for(&rp, "Y3JlZA", 1_000);
+        let idle = session_for(&rp, "aWRsZQ", 1_000);
+        assert!(rp.authenticate(&token, 2_000).is_some());
+        let host = rp.host.clone();
+        drop(rp);
+
+        let rp = SessionStore::open(host.clone(), 3_000);
+        let who = rp
+            .authenticate(&token, 3_000)
+            .expect("accepted after the restart");
+        assert_eq!(who.enrolled.credential_id, "Y3JlZA");
+        assert_eq!(
+            who.expires,
+            1_000 + SESSION_SECONDS,
+            "its end is carried over"
+        );
+        assert!(
+            rp.authenticate(&idle, 4_601).is_none(),
+            "the idle bound counts from its last request before the restart"
+        );
+        drop(rp);
+
+        // Past its end: dropped at load, and gone from the file.
+        let rp = SessionStore::open(host, 1_000 + SESSION_SECONDS);
+        assert!(rp.state.lock().unwrap().sessions.is_empty());
+        let file = std::fs::read_to_string(rp.host.sessions_json()).unwrap();
+        assert!(!file.contains(&sha256_hex(token.as_bytes())), "{file}");
+    }
+
+    #[test]
+    fn the_stored_file_holds_no_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = bounded(dir.path(), Bounds::default(), 1_000);
+        let token = session_for(&rp, "Y3JlZA", 1_000);
+        let path = rp.host.sessions_json();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&token), "{text}");
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let entry = &doc["sessions"][sha256_hex(token.as_bytes())];
+        assert_eq!(entry["principal"], rp.host.passkey_iri("Y3JlZA"));
+        assert_eq!(entry["grants"], json!(["brian"]));
+        assert_eq!(entry["issued"], 1_000);
+        assert_eq!(entry["last_seen"], 1_000);
+        assert_eq!(entry["expires"], 1_000 + SESSION_SECONDS);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        }
+    }
 }
