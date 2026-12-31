@@ -1,0 +1,17 @@
+[package]
+name = "fixture-tag-authenticator"
+description = "A software passkey authenticator for `fixture-tag.sh`: makes ES256 keys and answers a gonk tag's registration and login options. Run by hand, never in CI, never published."
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+# Not a member of the ikigai-cli workspace: it is built only by `fixture-tag.sh`, by hand.
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.3"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+serde_json = "1"
+sha2 = "0.10"
