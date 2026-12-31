@@ -3,9 +3,9 @@
 //! proof's message and key checks.
 //!
 //! ★ Copied, not changed, from gonk's `src/identity.rs` at `457bccd6` (ledger #5517): every
-//! rule, limit and sentence is gonk's. This is the storage half of part 3; the ceremonies
-//! (`register`, `login`, `reassert`, `add_grant`), `authenticate` and the sign-outs that act on
-//! this table come with the rest of the part, and are listed in its pull request.
+//! rule, limit and sentence is gonk's. The ceremonies (`register`, `login`, `reassert`,
+//! `add_grant`), `authenticate` and `logout_all` (which authenticates first) come with the rest
+//! of the part, and are listed in its pull request.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,6 +18,8 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::files::{fill_random, pretty, sha256_hex, write_private};
+use crate::passkeys_log::{encoded, LogClass};
+use crate::people::read_passkeys;
 use crate::{Host, IdentityError};
 
 pub use crate::bounds::READ_ONLY_SESSION_SECONDS;
@@ -163,6 +165,74 @@ pub fn session_id(token: &str) -> String {
     sha256_hex(token.as_bytes())
 }
 
+/// What a sign-in or sign-out line records: gonk's `Login` or `Logout` class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditClass {
+    /// A session opened (gonk: `urn:iki:gonk:class:Login`).
+    Login,
+    /// Sessions ended (gonk: `urn:iki:gonk:class:Logout`).
+    Logout,
+}
+
+/// One sign-in or sign-out line's fields, as gonk's `Passkeys::audit` builds them before it
+/// hands them to its access log. Never a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord<'a> {
+    /// Which class of line.
+    pub class: AuditClass,
+    /// The passkey resource's last segment: `login`, `logout`, `logout-all`, `session`. The
+    /// line's resource is [`Host::passkey_iri`] of it (`urn:iki:gonk:passkey:<op>`).
+    pub op: &'a str,
+    /// `http`, or `cli` for a line read from `passkeys.log`.
+    pub door: &'a str,
+    /// `ok`, or the refusal's kind.
+    pub outcome: &'a str,
+    /// The principal: the PERSON the passkey names (ledger #4305), or the passkey's own IRI
+    /// when it is no longer enrolled; `None` when the credential was not authenticated, which
+    /// the host writes as its anonymous principal.
+    pub principal: Option<String>,
+    /// The credential id, [`encoded`]; `None` when there is none (gonk writes `-`). The host
+    /// cuts it to its log's field limit.
+    pub passkey: Option<String>,
+    /// How many sessions the event opened or ended.
+    pub sessions: usize,
+    /// Why a session ended.
+    pub why: Option<&'a str>,
+}
+
+/// Where sign-in and sign-out lines go (gonk: its access log). The host builds its own log
+/// entry from each record.
+pub trait AuditSink: Send + Sync {
+    /// Record one line.
+    fn record(&self, record: &AuditRecord<'_>);
+}
+
+/// What [`SessionStore::logout_session`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionSignOut {
+    /// How many sessions ended, of every passkey it reached.
+    pub sessions: usize,
+    /// `clients.json` could not be read, so the person's other passkeys could not be
+    /// listed: only the sessions of the session's own passkey ended, and the others may still
+    /// be signed in. gonk's HTTP answer says so as `"otherPasskeysUnchecked": true`.
+    pub others_unchecked: bool,
+}
+
+/// gonk's `AuditLine`: what a caller says about one line, before the principal is resolved.
+struct AuditLine<'a> {
+    op: &'a str,
+    door: &'a str,
+    outcome: &'a str,
+    credential: Option<&'a str>,
+    authenticated: bool,
+    sessions: usize,
+    why: Option<&'a str>,
+}
+
+/// The most of `passkeys.log` one read takes, in bytes. A larger backlog is read over the next
+/// requests, a whole line at a time, so a huge file costs a bounded read per request.
+const LOG_READ_MAX: u64 = 1 << 20;
+
 impl Session {
     // Used by `authenticate`, which lands with the rest of part 3 (ledger #5517).
     #[allow(dead_code)]
@@ -198,8 +268,6 @@ struct State {
 }
 
 impl State {
-    // Used by the sign-outs, which land with the rest of part 3 (ledger #5517).
-    #[allow(dead_code)]
     /// Delete every session of `credential_id`; how many there were.
     fn end_sessions(&mut self, credential_id: &str) -> usize {
         let before = self.sessions.len();
@@ -368,9 +436,9 @@ fn load_sessions(host: &Host, now: u64) -> Option<Loaded> {
 
 /// The session table as `sessions.json` keeps it, and whether its last write failed.
 ///
-/// What gonk's `Passkeys` holds of its sessions: [`SessionStore::open`] is the sessions half
-/// of gonk's `Passkeys::with_random` (its people migration and log tail come with
-/// `Identity::open`, in the rest of this part), and `save` and
+/// What gonk's `Passkeys` holds of its sessions: [`SessionStore::open`] is gonk's
+/// `Passkeys::with_random` less its people migration (which comes with `Identity::open`, in
+/// the rest of this part), and `save`, `read_log`, the sign-outs and
 /// [`sessions_unsaved`](SessionStore::sessions_unsaved) are gonk's, unchanged.
 pub struct SessionStore {
     host: Host,
@@ -379,7 +447,7 @@ pub struct SessionStore {
 
 impl SessionStore {
     /// The sessions `sessions.json` keeps that have not expired at `now`, a format-1 file
-    /// backed up and rewritten as format 2.
+    /// backed up and rewritten as format 2, then `passkeys.log` read from where they stop.
     ///
     /// With no `sessions.json`, lines already in `passkeys.log` are history: no session
     /// existed when they were written, so this server reads only what is appended after it
@@ -408,9 +476,270 @@ impl SessionStore {
             state: Mutex::new(state),
         };
         if let Ok(mut state) = store.state.lock() {
+            store.read_log(&mut state);
             store.save(&mut state);
         }
         store
+    }
+
+    /// Record one sign-in or sign-out line through [`Host::audit`], if the host has one:
+    /// `class`, the op, the door, the outcome, the principal, the credential's `passkey`, how
+    /// many `sessions`, and for a logout `why`. Never a token.
+    fn audit(&self, class: AuditClass, line: AuditLine<'_>) {
+        let Some(sink) = &self.host.audit else {
+            return;
+        };
+        let passkey = line.credential.map(encoded);
+        // The principal is named only once the credential is authenticated: a refused sign-in
+        // names the credential it CLAIMED, and nobody. It is built from the whole id, never
+        // the cut `passkey` column (ledger #3414).
+        // ★ The PERSON the passkey names (ledger #4305), as the door stamps it; a passkey
+        // no longer enrolled is named by its own IRI.
+        let principal = match line.credential {
+            Some(id) if line.authenticated => Some(
+                read_passkeys(&self.host)
+                    .ok()
+                    .and_then(|enrolled| enrolled.get(id).map(|e| e.person.clone()))
+                    .unwrap_or_else(|| self.host.passkey_iri(id)),
+            ),
+            _ => None,
+        };
+        sink.record(&AuditRecord {
+            class,
+            op: line.op,
+            door: line.door,
+            outcome: line.outcome,
+            principal,
+            passkey,
+            sessions: line.sessions,
+            why: line.why,
+        });
+    }
+
+    /// Read what was appended to `passkeys.log` since the last read, and end every session of
+    /// a credential a revoke or sessions-ended line names. A file shorter than what was read
+    /// was replaced or cut: it is read again from the start, which can only end sessions.
+    fn read_log(&self, state: &mut State) {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = self.host.passkeys_log();
+        let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
+            state.log_seen = 0;
+            return;
+        };
+        if len < state.log_seen {
+            state.log_seen = 0;
+            state.dirty = true;
+        }
+        if len == state.log_seen {
+            return;
+        }
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(state.log_seen)).is_err()
+            || file
+                .take((len - state.log_seen).min(LOG_READ_MAX))
+                .read_to_end(&mut bytes)
+                .is_err()
+        {
+            return;
+        }
+        // Whole lines only: a line still being written is read next time. A read that is all
+        // one unended line is no line this server writes, and is stepped over.
+        let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+            if bytes.len() as u64 == LOG_READ_MAX {
+                state.log_seen += LOG_READ_MAX;
+                state.dirty = true;
+            }
+            return;
+        };
+        let revoked = self.host.log_class(LogClass::Revoked);
+        let sessions_ended = self.host.log_class(LogClass::SessionsEnded);
+        let whole = &bytes[..=end];
+        for line in String::from_utf8_lossy(whole).lines() {
+            let mut fields = line.split(' ');
+            let (Some(_at), Some(class), Some(iri)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let why = if class == revoked {
+                "revoked"
+            } else if class == sessions_ended {
+                "logout-all"
+            } else {
+                continue;
+            };
+            if let Some(credential) = self.host.passkey_credential(iri) {
+                let ended = state.end_sessions(credential);
+                self.audit(
+                    AuditClass::Logout,
+                    AuditLine {
+                        op: "session",
+                        door: "cli",
+                        outcome: "ok",
+                        credential: Some(credential),
+                        authenticated: true,
+                        sessions: ended,
+                        why: Some(why),
+                    },
+                );
+            }
+        }
+        state.log_seen += whole.len() as u64;
+        state.dirty = true;
+    }
+
+    /// End a session. Unknown tokens are not an error: signing out twice is still signed out.
+    /// Records one logout line, `sessions` 0 for a token that named none.
+    pub fn logout(&self, token: &str) {
+        let ended = self.state.lock().ok().and_then(|mut state| {
+            let ended = state.sessions.remove(&sha256_hex(token.as_bytes()));
+            state.dirty |= ended.is_some();
+            self.save(&mut state);
+            ended
+        });
+        self.audit(
+            AuditClass::Logout,
+            AuditLine {
+                op: "logout",
+                door: "http",
+                outcome: "ok",
+                credential: ended.as_ref().map(|s| s.credential_id.as_str()),
+                authenticated: true,
+                sessions: usize::from(ended.is_some()),
+                why: Some("logout"),
+            },
+        );
+    }
+
+    /// End every session of the passkey whose session is stored under `key` (the SHA-256 of
+    /// its token, [`session_id`]), and of every other passkey of the same person when
+    /// `clients.json` names them — the sign-out the HTTP door asks for when the cookie
+    /// resolves to nobody (ledger #5426). `op` names the step in the logout lines, one per
+    /// passkey.
+    ///
+    /// `Ok(None)` when `key` names no session (it ended already, or never was): signing out
+    /// twice is still signed out, and nothing is written. With `clients.json` unreadable the
+    /// person's other passkeys cannot be listed, so only this passkey's sessions end and the
+    /// answer says so ([`SessionSignOut::others_unchecked`]). `Err` only when the session table
+    /// cannot be reached at all, and then nothing ended. A full disk is not one: the sessions
+    /// end in memory, `save` says so on stderr, and [`SessionStore::sessions_unsaved`] says so
+    /// to the caller (ledger #5514).
+    pub fn logout_session(
+        &self,
+        key: &str,
+        op: &'static str,
+    ) -> Result<Option<SessionSignOut>, IdentityError> {
+        let credential = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| IdentityError::SessionTablePoisoned)?;
+            self.read_log(&mut state);
+            match state.sessions.get(key) {
+                Some(session) => session.credential_id.clone(),
+                None => return Ok(None),
+            }
+        };
+        let (credentials, others_unchecked) = match read_passkeys(&self.host) {
+            Ok(enrolled) => match enrolled.get(&credential) {
+                Some(this) => (
+                    enrolled
+                        .values()
+                        .filter(|e| e.person == this.person)
+                        .map(|e| e.credential_id.clone())
+                        .collect(),
+                    false,
+                ),
+                None => (vec![credential], false),
+            },
+            Err(_) => (vec![credential], true),
+        };
+        let ended: Vec<usize> = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| IdentityError::SessionTablePoisoned)?;
+            let ended = credentials.iter().map(|c| state.end_sessions(c)).collect();
+            self.save(&mut state);
+            ended
+        };
+        for (credential, &sessions) in credentials.iter().zip(&ended) {
+            self.audit(
+                AuditClass::Logout,
+                AuditLine {
+                    op,
+                    door: "http",
+                    outcome: "ok",
+                    credential: Some(credential),
+                    authenticated: true,
+                    sessions,
+                    why: Some(op),
+                },
+            );
+        }
+        Ok(Some(SessionSignOut {
+            sessions: ended.iter().sum(),
+            others_unchecked,
+        }))
+    }
+
+    /// End EVERY session of the passkey `credential_id` — what signing out does now that the
+    /// page cannot read its own token (the cookie is HttpOnly), so it cannot name the one
+    /// session to end. Returns how many ended; records one logout line.
+    pub fn logout_credential(&self, credential_id: &str, op: &'static str) -> usize {
+        let ended = self
+            .state
+            .lock()
+            .map(|mut state| {
+                let ended = state.end_sessions(credential_id);
+                self.save(&mut state);
+                ended
+            })
+            .unwrap_or(0);
+        self.audit(
+            AuditClass::Logout,
+            AuditLine {
+                op,
+                door: "http",
+                outcome: "ok",
+                credential: Some(credential_id),
+                authenticated: true,
+                sessions: ended,
+                why: Some(op),
+            },
+        );
+        ended
+    }
+
+    /// The credential id of the live session stored under `key`, without touching it.
+    pub fn session_credential(&self, key: &str) -> Option<String> {
+        let mut state = self.state.lock().ok()?;
+        self.read_log(&mut state);
+        state.sessions.get(key).map(|s| s.credential_id.clone())
+    }
+
+    /// The credential ids a door's principal stands for (ledger #4305): the one passkey a
+    /// [`Host::passkey_iri`] names (a session restored from before people), or every enrolled
+    /// passkey of the person a [`Host::person_iri`] names, as the door now stamps. Empty for
+    /// any other principal, or a person no passkey names any more.
+    pub fn credentials_of(&self, principal: &str) -> Vec<String> {
+        if let Some(credential) = self.host.passkey_credential(principal) {
+            return vec![credential.to_string()];
+        }
+        if self.host.person_id(principal).is_none() {
+            return Vec::new();
+        }
+        read_passkeys(&self.host)
+            .map(|enrolled| {
+                enrolled
+                    .values()
+                    .filter(|e| e.person == principal)
+                    .map(|e| e.credential_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Write `sessions.json` if anything in it changed. A failure is said on stderr and
@@ -882,5 +1211,200 @@ mod tests {
         let rp = SessionStore::open(host, 0);
         assert_eq!(rp.challenge(Purpose::Register, 0).unwrap_err(), refused);
         assert!(rp.state.lock().unwrap().seal_key.is_some());
+    }
+
+    /// A sink that keeps every record, for the tests.
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<String>>);
+
+    impl AuditSink for Kept {
+        fn record(&self, r: &AuditRecord<'_>) {
+            self.0.lock().unwrap().push(format!(
+                "{:?} {} {} {} {} {} {} {}",
+                r.class,
+                r.op,
+                r.door,
+                r.outcome,
+                r.principal.as_deref().unwrap_or("anonymous"),
+                r.passkey.as_deref().unwrap_or("-"),
+                r.sessions,
+                r.why.unwrap_or("-"),
+            ));
+        }
+    }
+
+    /// Two passkeys of person P, one of person Q.
+    const CLIENTS: &str = r#"{"people": {
+        "P": {"grants": ["writer"], "label": "P"},
+        "Q": {"grants": ["writer"], "label": "Q"}},
+      "passkeys": {
+        "one": {"person": "urn:iki:gonk:person:id:P", "public_key": "k"},
+        "two": {"person": "urn:iki:gonk:person:id:P", "public_key": "k"},
+        "three": {"person": "urn:iki:gonk:person:id:Q", "public_key": "k"}}}"#;
+
+    fn audited(dir: &std::path::Path) -> (SessionStore, std::sync::Arc<Kept>) {
+        let kept = std::sync::Arc::new(Kept::default());
+        let mut host = gonk_host(dir);
+        host.keep_private().unwrap();
+        std::fs::write(host.clients_json(), CLIENTS).unwrap();
+        host.audit = Some(kept.clone());
+        (SessionStore::open(host, 0), kept)
+    }
+
+    fn put(store: &SessionStore, token: &str, credential: &str) {
+        let mut state = store.state.lock().unwrap();
+        state
+            .sessions
+            .insert(session_id(token), session(credential, 1, 10_000));
+        state.dirty = true;
+        store.save(&mut state);
+    }
+
+    fn lines(kept: &Kept) -> Vec<String> {
+        std::mem::take(&mut *kept.0.lock().unwrap())
+    }
+
+    #[test]
+    fn the_log_ends_the_sessions_it_names_and_no_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, kept) = audited(dir.path());
+        put(&store, "a", "one");
+        put(&store, "b", "one");
+        put(&store, "c", "two");
+        put(&store, "d", "three");
+        let log = store.host.passkeys_log();
+        std::fs::write(
+            &log,
+            "1 gonk:PasskeyRevoked urn:iki:gonk:passkey:one\n\
+             2 gonk:PasskeyGrantAdded urn:iki:gonk:passkey:two\n\
+             3 gonk:PasskeySessionsEnded urn:iki:gonk:passkey:three\n\
+             4 gonk:PasskeyRevoked urn:iki:gonk:passkey:two",
+        )
+        .unwrap();
+        assert_eq!(store.session_credential(&session_id("a")), None);
+        assert_eq!(
+            store.session_credential(&session_id("c")).as_deref(),
+            Some("two")
+        );
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            lines(&kept),
+            [
+                "Logout session cli ok urn:iki:gonk:person:id:P one 2 revoked",
+                "Logout session cli ok urn:iki:gonk:person:id:Q three 1 logout-all",
+            ]
+        );
+        // The unended last line is read once it ends.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut file, b"\n").unwrap();
+        assert_eq!(store.session_credential(&session_id("c")), None);
+        assert!(store.is_empty());
+        // A restart reads from where this server stopped: nothing again.
+        let again = SessionStore::open(store.host.clone(), 0);
+        assert_eq!(again.log_seen(), std::fs::metadata(&log).unwrap().len());
+    }
+
+    #[test]
+    fn a_logout_ends_its_session_and_twice_is_still_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, kept) = audited(dir.path());
+        put(&store, "a", "one");
+        put(&store, "b", "one");
+        store.logout("a");
+        store.logout("a");
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            lines(&kept),
+            [
+                "Logout logout http ok urn:iki:gonk:person:id:P one 1 logout",
+                "Logout logout http ok anonymous - 0 logout",
+            ]
+        );
+        assert!(!std::fs::read_to_string(store.host.sessions_json())
+            .unwrap()
+            .contains(&session_id("a")));
+    }
+
+    /// Ledger #5426: a sign-out whose cookie resolves to nobody ends every passkey of the
+    /// session's person, one line per passkey.
+    #[test]
+    fn a_session_sign_out_ends_every_passkey_of_its_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, kept) = audited(dir.path());
+        put(&store, "a", "one");
+        put(&store, "b", "two");
+        put(&store, "c", "three");
+        assert_eq!(
+            store.logout_session(&session_id("x"), "logout").unwrap(),
+            None
+        );
+        assert!(lines(&kept).is_empty());
+        assert_eq!(
+            store.logout_session(&session_id("a"), "logout").unwrap(),
+            Some(SessionSignOut {
+                sessions: 2,
+                others_unchecked: false
+            })
+        );
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            lines(&kept),
+            [
+                "Logout logout http ok urn:iki:gonk:person:id:P one 1 logout",
+                "Logout logout http ok urn:iki:gonk:person:id:P two 1 logout",
+            ]
+        );
+    }
+
+    /// With `clients.json` unreadable only the session's own passkey is signed out, and the
+    /// answer says the others were not checked.
+    #[test]
+    fn an_unreadable_clients_file_signs_out_one_passkey_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, kept) = audited(dir.path());
+        put(&store, "a", "one");
+        put(&store, "b", "one");
+        put(&store, "c", "two");
+        std::fs::write(store.host.clients_json(), "not json").unwrap();
+        assert_eq!(
+            store.logout_session(&session_id("a"), "logout").unwrap(),
+            Some(SessionSignOut {
+                sessions: 2,
+                others_unchecked: true
+            })
+        );
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            lines(&kept),
+            ["Logout logout http ok urn:iki:gonk:passkey:one one 2 logout"]
+        );
+    }
+
+    /// Ledger #5514 through a sign-out: the sessions end in memory, and the caller is told
+    /// the end may not last.
+    #[test]
+    fn a_sign_out_that_cannot_be_written_says_it_is_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _kept) = audited(dir.path());
+        put(&store, "a", "one");
+        std::fs::remove_file(store.host.sessions_json()).unwrap();
+        std::fs::create_dir(store.host.sessions_json()).unwrap();
+        std::fs::write(store.host.sessions_json().join("x"), "x").unwrap();
+        assert_eq!(store.logout_credential("one", "logout"), 1);
+        assert!(store.is_empty());
+        assert!(store.sessions_unsaved());
+    }
+
+    #[test]
+    fn a_principal_stands_for_its_passkeys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _kept) = audited(dir.path());
+        assert_eq!(
+            store.credentials_of("urn:iki:gonk:person:id:P"),
+            ["one", "two"]
+        );
+        assert_eq!(store.credentials_of("urn:iki:gonk:passkey:zzz"), ["zzz"]);
+        assert!(store.credentials_of("urn:iki:gonk:person:id:").is_empty());
+        assert!(store.credentials_of("someone").is_empty());
     }
 }

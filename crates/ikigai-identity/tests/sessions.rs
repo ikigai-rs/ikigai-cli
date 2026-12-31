@@ -122,18 +122,26 @@ fn a_sessions_file_that_cannot_be_read_at_start_is_unsaved() {
     assert!(!SessionStore::open(host, 10).sessions_unsaved());
 }
 
-/// The log offset a file names past the end of today's log is reset: the log was replaced.
+/// A log offset past the end of today's log means the log was replaced: it is read again from
+/// its start, which can only end sessions, here the one its revoke line names. With no
+/// `sessions.json`, the log already there is history and is skipped.
 #[test]
 fn a_log_offset_past_the_log_is_read_from_the_start() {
     let dir = tempfile::tempdir().unwrap();
     let host = gonk_host(dir.path());
     host.keep_private().unwrap();
-    std::fs::write(host.passkeys_log(), "x\n").unwrap();
-    let doc = serde_json::json!({"format": 2, "log_seen": 99, "sessions": {}});
+    let line = format!("1 gonk:PasskeyRevoked {}\n", host.passkey_iri(CREDENTIAL));
+    std::fs::write(host.passkeys_log(), &line).unwrap();
+    let doc = serde_json::json!({"format": 2, "log_seen": 999, "sessions": {
+        session_id("t"): {"principal": host.passkey_iri(CREDENTIAL), "grants": ["writer"],
+            "issued": 10, "last_seen": 10, "expires": 100, "proof_key": null},
+    }});
     std::fs::write(host.sessions_json(), doc.to_string()).unwrap();
-    assert_eq!(SessionStore::open(host.clone(), 10).log_seen(), 0);
+    let store = SessionStore::open(host.clone(), 10);
+    assert!(store.is_empty());
+    assert_eq!(store.log_seen(), line.len() as u64);
     std::fs::remove_file(host.sessions_json()).unwrap();
-    assert_eq!(SessionStore::open(host, 10).log_seen(), 2);
+    assert_eq!(SessionStore::open(host, 10).log_seen(), line.len() as u64);
 }
 
 #[test]

@@ -49,7 +49,7 @@ pub use error::{IdentityError, Unrecorded};
 pub use operator::{GrantDiff, Which};
 pub use passkeys_log::GrantLogLine;
 pub use people::{Passkey, Person};
-pub use sessions::{Purpose, SessionStore};
+pub use sessions::{AuditClass, AuditRecord, AuditSink, Purpose, SessionSignOut, SessionStore};
 pub use site::Site;
 
 /// Everything a host decides about its identity files.
@@ -79,6 +79,8 @@ pub struct Host {
     /// names: a browser sends both hosts' cookies to either, and a request carrying two
     /// cookies of one name has no session.
     pub cookie_name: String,
+    /// Where sign-in and sign-out lines go (gonk: its access log); `None` records nothing.
+    pub audit: Option<Arc<dyn sessions::AuditSink>>,
 }
 
 impl fmt::Debug for Host {
