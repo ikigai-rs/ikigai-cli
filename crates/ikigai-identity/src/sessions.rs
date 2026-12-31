@@ -18,6 +18,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::bounds::split_past_write;
+use crate::files::read_object;
 use crate::files::{fill_random, pretty, sha256_hex, write_private};
 use crate::files::{read_grants, scopes_for_grant};
 use crate::invite::{
@@ -27,7 +28,10 @@ use crate::invite::{
 use crate::operator::resolve_person;
 use crate::passkeys_log::record_with;
 use crate::passkeys_log::{encoded, LogClass};
-use crate::people::{new_person_id, read_passkeys, write_passkey, Passkey};
+use crate::people::{
+    migrate, migration_line, new_person_id, parse_passkeys, parse_people, read_passkeys,
+    write_passkey, Passkey,
+};
 use crate::site::Site;
 use crate::{Host, IdentityError};
 use ikigai_passkey::{Assertion, Policy, RegisteredCredential};
@@ -386,6 +390,24 @@ struct Verified {
 /// requests, a whole line at a time, so a huge file costs a bounded read per request.
 const LOG_READ_MAX: u64 = 1 << 20;
 
+/// [`SessionStore::labels`], for a caller with a host and no store (gonk's `author_labels`).
+pub fn author_labels(host: &Host) -> std::collections::BTreeMap<String, String> {
+    let Ok(doc) = read_object(&host.clients_json()) else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut out: std::collections::BTreeMap<String, String> = parse_people(&doc)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, p)| (host.person_iri(&id), p.label))
+        .collect();
+    for e in parse_passkeys(host, &doc).unwrap_or_default().into_values() {
+        let label = out.get(&e.person).cloned().unwrap_or(e.label);
+        out.entry(e.person.clone()).or_insert_with(|| label.clone());
+        out.insert(host.passkey_iri(&e.credential_id), label);
+    }
+    out
+}
+
 impl Session {
     /// Why this session is over at `now`, or `None` while it is live.
     fn over(&self, now: u64, idle_seconds: u64) -> Option<&'static str> {
@@ -605,7 +627,22 @@ impl SessionStore {
     /// starts. With one, it reads from where the server that wrote it stopped. (A log now
     /// shorter than that was replaced, and is read from its start, which can only end
     /// sessions.)
+    ///
+    /// First, as gonk's `Passkeys::with_random` does, enrollments from before people get theirs
+    /// ([`migrate`], ledger #4305). A file that cannot migrate is read as it is and reported
+    /// on stderr.
     pub fn open(host: Host, now: u64) -> SessionStore {
+        match migrate(&host) {
+            Ok(done) => {
+                if let Some(line) = migration_line(&host, &done) {
+                    eprintln!("{line}");
+                }
+            }
+            Err(e) => eprintln!(
+                "{} passkeys were not given people: {e}",
+                host.log_prefix_short
+            ),
+        }
         let log_len = std::fs::metadata(host.passkeys_log())
             .map(|m| m.len())
             .unwrap_or(0);
@@ -1373,6 +1410,49 @@ impl SessionStore {
             return Err(refused("clientDataJSON answers a different challenge"));
         }
         Ok(())
+    }
+
+    /// Refuse `label` if an enrolled passkey already has it — what `register-options` asks
+    /// when the page names its label with a valid invite (ledger #5398: never without one, so
+    /// the door is no test of who has a passkey), so a taken one is refused BEFORE the
+    /// authenticator mints a credential that could then never be enrolled.
+    /// [`SessionStore::register`] checks again under the clients lock; this early answer is
+    /// only a courtesy.
+    pub fn check_label(&self, label: &str) -> Result<(), IdentityError> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Ok(());
+        }
+        refuse_taken_label(&read_passkeys(&self.host)?, label)
+    }
+
+    /// The grant `invite` would enroll a passkey under, spending nothing — what
+    /// `register-options` answers when the page names its invite (ledger #3387). An invite
+    /// never issued or already used is refused here, before the authenticator mints a
+    /// credential [`SessionStore::register`] would refuse.
+    pub fn invite_grant(&self, invite: &str) -> Result<String, IdentityError> {
+        invite_grant(&self.host, invite)
+    }
+
+    /// How many passkeys are enrolled (for the banner). An unreadable file counts as none
+    /// here; every use that matters re-reads and fails loud.
+    pub fn enrolled_count(&self) -> usize {
+        read_passkeys(&self.host).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Whether this host has no passkey at all, so no sign-in can succeed yet: what a page says
+    /// beside its sign-in button (ledger #1847). ★ Unlike
+    /// [`SessionStore::enrolled_count`], an unreadable file is NOT "none": a page must not tell
+    /// a person with passkeys to go and make one because a read failed.
+    pub fn none_enrolled(&self) -> bool {
+        read_passkeys(&self.host).is_ok_and(|enrolled| enrolled.is_empty())
+    }
+
+    /// The CURRENT label of every author IRI this host names, keyed by the IRI: each person
+    /// IRI and each enrolled passkey IRI, both as their PERSON's label (ledger #4305). An
+    /// unreadable file is an empty map here, and a caller falls back to the IRI's tail.
+    pub fn labels(&self) -> std::collections::BTreeMap<String, String> {
+        author_labels(&self.host)
     }
 
     /// What redeeming `invite` while signed in as `signed_in` would add, spending nothing:

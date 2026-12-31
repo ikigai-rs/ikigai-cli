@@ -500,3 +500,48 @@ fn a_passkey_of_another_person_cannot_widen_and_the_invite_stays_good() {
         "the invite is still good"
     );
 }
+
+/// The readers a page asks before a ceremony, and the people migration `open` runs first.
+#[test]
+fn the_readers_answer_from_the_file_and_open_gives_old_passkeys_people() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = gonk_host(dir.path());
+    host.keep_private().unwrap();
+    // An enrollment from before people.
+    std::fs::write(
+        host.clients_json(),
+        r#"{"passkeys": {"b2xk": {"grant": "writer", "label": "old", "public_key": "AAAA"}}}"#,
+    )
+    .unwrap();
+    let store = SessionStore::open(host.clone(), 0);
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(host.clients_json()).unwrap()).unwrap();
+    assert_eq!(
+        doc["people"].as_object().unwrap().len(),
+        1,
+        "migrated at open"
+    );
+    assert!(host.people_backup().exists());
+    assert_eq!(store.enrolled_count(), 1);
+    assert!(!store.none_enrolled());
+    assert_eq!(
+        store.check_label(" old ").unwrap_err(),
+        IdentityError::LabelTaken {
+            label: "old".into()
+        }
+    );
+    assert_eq!(store.check_label("  "), Ok(()));
+    assert_eq!(store.check_label("new"), Ok(()));
+    let labels = store.labels();
+    assert_eq!(labels[&host.passkey_iri("b2xk")], "old");
+    assert_eq!(labels.len(), 2, "the passkey and its person");
+    // An unreadable file is none for the banner, never "none enrolled" for the page.
+    std::fs::write(host.clients_json(), "not json").unwrap();
+    assert_eq!(store.enrolled_count(), 0);
+    assert!(!store.none_enrolled());
+    assert!(store.labels().is_empty());
+    assert_eq!(
+        store.invite_grant("made-up").unwrap_err(),
+        IdentityError::InviteInvalid
+    );
+}
