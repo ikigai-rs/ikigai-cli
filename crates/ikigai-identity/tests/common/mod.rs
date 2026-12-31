@@ -66,6 +66,7 @@ pub fn gonk_host(config_home: &Path) -> Host {
         cookie_name: "gonk_session".into(),
         audit: None,
         bounds: ikigai_identity::Bounds::default(),
+        proof_domain: "gonk-proof-1".into(),
     }
 }
 

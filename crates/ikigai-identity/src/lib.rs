@@ -88,6 +88,9 @@ pub struct Host {
     pub audit: Option<Arc<dyn sessions::AuditSink>>,
     /// A session's absolute lifetime and idle bound, from [`Bounds::parse`].
     pub bounds: Bounds,
+    /// The tag a session proof signs first (`gonk-proof-1` for gonk): its domain separator,
+    /// so a proof made for one host is never a proof for another.
+    pub proof_domain: String,
 }
 
 impl fmt::Debug for Host {
@@ -102,6 +105,7 @@ impl fmt::Debug for Host {
             .field("name", &self.name)
             .field("cookie_name", &self.cookie_name)
             .field("bounds", &self.bounds)
+            .field("proof_domain", &self.proof_domain)
             .finish_non_exhaustive()
     }
 }

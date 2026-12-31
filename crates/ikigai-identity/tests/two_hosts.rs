@@ -28,6 +28,7 @@ fn other_host(dir: &std::path::Path) -> Host {
         cookie_name: "second_session".into(),
         audit: None,
         bounds: ikigai_identity::Bounds::default(),
+        proof_domain: "second-proof-1".into(),
     }
 }
 

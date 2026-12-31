@@ -474,7 +474,7 @@ fn a_passkey_of_another_person_cannot_widen_and_the_invite_stays_good() {
     let mut body: serde_json::Value =
         serde_json::from_slice(&stranger.login_body(&site, &c, 1)).unwrap();
     body["id"] = "c3RyYW5nZXI".into();
-    // Re-sign is not needed: the id only selects the enrolled key the signature is checked by.
+    // The signature is the stranger's own: `id` names the enrolled key it is checked by.
     body["session"] = token.clone().into();
     body["invite"] = more.clone().into();
     assert_eq!(

@@ -175,13 +175,13 @@ fn the_proof_signs_method_target_time_and_nonce_with_the_bound_key() {
             .to_string(),
         "`proofKey` is not a string"
     );
-    let message = proof_message("POST", "/k", 7, "n");
+    let message = proof_message("gonk-proof-1", "POST", "/k", 7, "n");
     let sig: p256::ecdsa::Signature = secret.sign(message.as_bytes());
     let sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
     assert!(proof_verifies(&public, &message, &sig));
     assert!(!proof_verifies(
         &public,
-        &proof_message("POST", "/k", 8, "n"),
+        &proof_message("gonk-proof-1", "POST", "/k", 8, "n"),
         &sig
     ));
     assert!(!proof_verifies(&public, &message, "not-a-signature"));

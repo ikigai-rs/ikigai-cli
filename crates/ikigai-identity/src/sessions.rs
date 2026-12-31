@@ -126,14 +126,21 @@ impl Host {
 pub const PROOF_SKEW_SECONDS: u64 = 120;
 
 /// What a proof signs: the method, the request path (as sent, up to any `?`), the
-/// timestamp and the door-issued nonce, one per line after a fixed tag.
+/// timestamp and the door-issued nonce, one per line after a fixed tag, the host's
+/// [`Host::proof_domain`] (`gonk-proof-1` for gonk).
 ///
 /// ```
 /// use ikigai_identity::sessions::proof_message;
-/// assert_eq!(proof_message("POST", "/k", 7, "n"), "gonk-proof-1\nPOST\n/k\n7\nn");
+/// assert_eq!(proof_message("gonk-proof-1", "POST", "/k", 7, "n"), "gonk-proof-1\nPOST\n/k\n7\nn");
 /// ```
-pub fn proof_message(method: &str, target: &str, timestamp: u64, nonce: &str) -> String {
-    format!("gonk-proof-1\n{method}\n{target}\n{timestamp}\n{nonce}")
+pub fn proof_message(
+    domain: &str,
+    method: &str,
+    target: &str,
+    timestamp: u64,
+    nonce: &str,
+) -> String {
+    format!("{domain}\n{method}\n{target}\n{timestamp}\n{nonce}")
 }
 
 /// The `proofKey` a sign-in body carries, checked to be a P-256 SEC1 point (base64url), or
@@ -2026,7 +2033,13 @@ impl SessionStore {
         let Ok(expires) = self.check_challenge(nonce, Purpose::Proof, now) else {
             return false;
         };
-        let message = proof_message(&method.to_ascii_uppercase(), target, timestamp, nonce);
+        let message = proof_message(
+            &self.host.proof_domain,
+            &method.to_ascii_uppercase(),
+            target,
+            timestamp,
+            nonce,
+        );
         proof_verifies(&key, &message, signature)
             && self.answer_challenge(nonce, expires, now).is_ok()
     }
@@ -2271,7 +2284,7 @@ mod tests {
                 .insert(session_id("keyless"), session("cred", 0, 1000));
         }
         let header = |nonce: &str, at: u64| {
-            let message = proof_message("POST", "/k", at, nonce);
+            let message = proof_message("gonk-proof-1", "POST", "/k", at, nonce);
             let sig: p256::ecdsa::Signature = secret.sign(message.as_bytes());
             format!("{at}.{nonce}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
         };
