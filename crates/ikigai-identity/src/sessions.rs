@@ -1,14 +1,18 @@
-//! Passkey sessions as they are kept: `sessions.json`, its step from format 1 to 2, the
-//! in-memory session table and whether its last write failed (ledger #5514), and the session
-//! proof's message and key checks.
+//! Passkey sessions: the ceremonies that open them (`register`, `login`, `reassert`,
+//! `add_grant`), `authenticate`, which every request asks, every sign-out, the session proof,
+//! and `sessions.json`, where they are kept, with its step from format 1 to 2.
 //!
 //! ★ Copied, not changed, from gonk's `src/identity.rs` at `457bccd6` (ledger #5517): every
-//! rule, limit and sentence is gonk's. The ceremonies (`register`, `login`, `reassert`,
-//! `add_grant`), `authenticate` and `logout_all` (which authenticates first) come with the rest
-//! of the part, and are listed in its pull request.
+//! rule, limit and sentence is gonk's, but for one addition: a random draw that comes back all
+//! zeros is refused.
+//!
+//! ★ **One [`SessionStore`] per state directory.** `sessions.json` has no lock: the open store
+//! holds the table in memory and writes the whole file, so a second store over the same
+//! directory keeps a session the first one ended, and its next write puts that session back in
+//! the file. A host makes sure of it before it opens one (gonk binds its port first).
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -18,9 +22,10 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::bounds::split_past_write;
-use crate::files::read_object;
-use crate::files::{fill_random, pretty, sha256_hex, write_private};
-use crate::files::{read_grants, scopes_for_grant};
+use crate::file_cache::FileCache;
+use crate::files::{
+    fill_random, parse_grants, pretty, read_object, scopes_for_grant, sha256_hex, write_private,
+};
 use crate::invite::{
     invite_grant, invite_person_of, redeem, refuse_held, refuse_other_rp, refuse_person_invite,
     refuse_taken_label,
@@ -73,7 +78,7 @@ pub enum Purpose {
 
 impl Purpose {
     /// The byte a sealed challenge carries for it.
-    pub fn tag(self) -> u8 {
+    fn tag(self) -> u8 {
         match self {
             Purpose::Register => b'r',
             Purpose::Login => b'l',
@@ -111,7 +116,7 @@ struct Session {
 /// [`Host::sessions_backup`] once, and rewritten as format 2, its sessions keyless.
 pub const SESSIONS_FORMAT: u64 = 2;
 
-/// The format-1 `sessions.json` shape older hosts wrote (and, before #3388, with `grant`).
+/// The format-1 `sessions.json` shape older hosts wrote (and, before ledger #3388, with `grant`).
 const OLDER_SESSIONS_FORMAT: u64 = 1;
 
 impl Host {
@@ -145,7 +150,7 @@ pub fn proof_message(
 
 /// The `proofKey` a sign-in body carries, checked to be a P-256 SEC1 point (base64url), or
 /// `None` when the body has none (an older page, a socket caller).
-pub fn proof_key_of(v: &Value) -> Result<Option<String>, IdentityError> {
+pub(crate) fn proof_key_of(v: &Value) -> Result<Option<String>, IdentityError> {
     match v.get("proofKey") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => {
@@ -164,7 +169,7 @@ pub fn proof_key_of(v: &Value) -> Result<Option<String>, IdentityError> {
 }
 
 /// Whether `signature` (base64url P1363) by the SEC1 key `key` (base64url) signs `message`.
-pub fn proof_verifies(key: &str, message: &str, signature: &str) -> bool {
+pub(crate) fn proof_verifies(key: &str, message: &str, signature: &str) -> bool {
     use p256::ecdsa::signature::Verifier;
     let (Ok(key), Ok(sig)) = (
         URL_SAFE_NO_PAD.decode(key),
@@ -223,8 +228,13 @@ pub struct AuditRecord<'a> {
 
 /// Where sign-in and sign-out lines go (gonk: its access log). The host builds its own log
 /// entry from each record.
+///
+/// ⚠ A line for a session `passkeys.log` ended is recorded while the session table is LOCKED.
+/// So `record` must not call the [`SessionStore`] it is given to (that call never returns), and
+/// must not panic (every later request would be refused until the host restarts). It returns
+/// nothing: a sink that cannot write says so itself.
 pub trait AuditSink: Send + Sync {
-    /// Record one line.
+    /// Record one line. See the trait for what this may not do.
     fn record(&self, record: &AuditRecord<'_>);
 }
 
@@ -321,15 +331,37 @@ impl SignedIn<'_> {
     }
 }
 
+/// `grants.json` as it is now, through `cache` (gonk's `Layout::current_grants`). No file is an
+/// error: a passkey's grants cannot resolve without one.
+fn current_grants(
+    host: &Host,
+    cache: &FileCache<BTreeMap<String, Vec<String>>>,
+) -> Result<Arc<BTreeMap<String, Vec<String>>>, IdentityError> {
+    cache
+        .get(&host.grants_json(), |text| {
+            parse_grants(text).map_err(|e| e.to_string())
+        })
+        .map_err(IdentityError::File)
+}
+
 /// The scopes a passkey holding `names` holds: the union of each grant's scopes, in
 /// first-seen order, through the same resolution, read once. Fail-closed as each is: one grant
 /// that does not resolve refuses the whole identity, never serves it the rest, so a grant
 /// deleted from `grants.json` is noticed rather than silently narrowed around.
 pub fn scopes_of_all(host: &Host, names: &[String]) -> Result<Vec<String>, IdentityError> {
+    scopes_through(host, &FileCache::default(), names)
+}
+
+/// [`scopes_of_all`], reading `grants.json` through `cache`.
+fn scopes_through(
+    host: &Host,
+    cache: &FileCache<BTreeMap<String, Vec<String>>>,
+    names: &[String],
+) -> Result<Vec<String>, IdentityError> {
     if names.is_empty() {
         return Err(IdentityError::NoGrantHeld);
     }
-    let grants = read_grants(&host.grants_json())?;
+    let grants = current_grants(host, cache)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for name in names {
@@ -559,7 +591,7 @@ fn load_sessions(host: &Host, now: u64) -> Option<Loaded> {
             .get("principal")
             .and_then(Value::as_str)
             .and_then(|p| host.passkey_credential(p));
-        // `grants` as this server writes it; `grant`, one name, as servers before #3388 did.
+        // `grants` as this server writes it; `grant`, one name, as servers before ledger #3388 did.
         let grants = match (entry.get("grants"), entry.get("grant")) {
             (Some(Value::Array(names)), _) => names
                 .iter()
@@ -614,15 +646,18 @@ fn load_sessions(host: &Host, now: u64) -> Option<Loaded> {
     Some((sessions, log_seen, dropped))
 }
 
-/// The session table as `sessions.json` keeps it, and whether its last write failed.
+/// A host's passkey sessions, and the ceremonies that open them: gonk's `Passkeys`.
 ///
-/// What gonk's `Passkeys` holds of its sessions: [`SessionStore::open`] is gonk's
-/// `Passkeys::with_random` less its people migration (which comes with `Identity::open`, in
-/// the rest of this part), and `save`, `read_log`, the sign-outs and
-/// [`sessions_unsaved`](SessionStore::sessions_unsaved) are gonk's, unchanged.
+/// ★ Open ONE per state directory, and keep it for as long as the host runs (see the
+/// [module](self) for what a second one does).
 pub struct SessionStore {
     host: Host,
     state: Mutex<State>,
+    /// `clients.json` and `grants.json` as last parsed. Every request reads both, so each is
+    /// parsed again only when the file changed; a file that cannot be read is an error, never
+    /// the parse before it.
+    passkeys_cache: FileCache<BTreeMap<String, Passkey>>,
+    grants_cache: FileCache<BTreeMap<String, Vec<String>>>,
 }
 
 impl SessionStore {
@@ -638,7 +673,11 @@ impl SessionStore {
     /// First, as gonk's `Passkeys::with_random` does, enrollments from before people get theirs
     /// ([`migrate`], ledger #4305). A file that cannot migrate is read as it is and reported
     /// on stderr.
-    pub fn open(host: Host, now: u64) -> SessionStore {
+    ///
+    /// The sessions this ends are not recorded through [`Host::audit`], as gonk's are not: it
+    /// attaches its log once this has run.
+    pub fn open(mut host: Host, now: u64) -> SessionStore {
+        let audit = host.audit.take();
         match migrate(&host) {
             Ok(done) => {
                 if let Some(line) = migration_line(&host, &done) {
@@ -666,15 +705,37 @@ impl SessionStore {
                 ..State::default()
             },
         };
-        let store = SessionStore {
+        let mut store = SessionStore {
             host,
             state: Mutex::new(state),
+            passkeys_cache: FileCache::default(),
+            grants_cache: FileCache::default(),
         };
         if let Ok(mut state) = store.state.lock() {
             store.read_log(&mut state);
             store.save(&mut state);
         }
+        store.host.audit = audit;
         store
+    }
+
+    /// `clients.json`'s passkeys as they are now (gonk's `Layout::current_passkeys`). No file
+    /// is no passkey, so a request ends the sessions it finds.
+    fn current_passkeys(&self) -> Result<Arc<BTreeMap<String, Passkey>>, IdentityError> {
+        Ok(self
+            .passkeys_cache
+            .get_optional(&self.host.clients_json(), |text| {
+                let doc =
+                    serde_json::from_str(text).map_err(|e| format!("not a JSON object: {e}"))?;
+                parse_passkeys(&self.host, &doc)
+            })
+            .map_err(IdentityError::File)?
+            .unwrap_or_default())
+    }
+
+    /// `grants.json` as it is now: [`current_grants`].
+    fn current_grants(&self) -> Result<Arc<BTreeMap<String, Vec<String>>>, IdentityError> {
+        current_grants(&self.host, &self.grants_cache)
     }
 
     /// Record one sign-in or sign-out line through [`Host::audit`], if the host has one:
@@ -692,7 +753,7 @@ impl SessionStore {
         // no longer enrolled is named by its own IRI.
         let principal = match line.credential {
             Some(id) if line.authenticated => Some(
-                read_passkeys(&self.host)
+                self.current_passkeys()
                     .ok()
                     .and_then(|enrolled| enrolled.get(id).map(|e| e.person.clone()))
                     .unwrap_or_else(|| self.host.passkey_iri(id)),
@@ -837,7 +898,7 @@ impl SessionStore {
                 None => return Ok(None),
             }
         };
-        let (credentials, others_unchecked) = match read_passkeys(&self.host) {
+        let (credentials, others_unchecked) = match self.current_passkeys() {
             Ok(enrolled) => match enrolled.get(&credential) {
                 Some(this) => (
                     enrolled
@@ -969,6 +1030,10 @@ impl SessionStore {
     /// bound or stored end; the end of an unenrolled passkey's sessions; the grant's
     /// resolution; the end past the absolute end the grant's lifetime gives; last the idle
     /// clock.
+    ///
+    /// ★ [`Authenticated::scopes`] is not yet what the request may do: the host puts it through
+    /// [`SessionStore::gate`]. `None` is every reason there is no identity, an unreadable
+    /// `clients.json` included (which ends nothing), so a host does not clear the cookie on it.
     pub fn authenticate(&self, token: &str, now: u64) -> Option<Authenticated> {
         self.authenticate_key(sha256_hex(token.as_bytes()), now)
     }
@@ -1010,7 +1075,7 @@ impl SessionStore {
             self.save(&mut state);
             found
         };
-        let Some(enrolled) = read_passkeys(&self.host).ok()?.get(&credential_id).cloned() else {
+        let Some(enrolled) = self.current_passkeys().ok()?.get(&credential_id).cloned() else {
             let ended = {
                 let mut state = self.state.lock().ok()?;
                 let ended = state.end_sessions(&credential_id);
@@ -1031,7 +1096,7 @@ impl SessionStore {
             );
             return None;
         };
-        let scopes = scopes_of_all(&self.host, &enrolled.grants).ok()?;
+        let scopes = scopes_through(&self.host, &self.grants_cache, &enrolled.grants).ok()?;
         // ★ The grant is re-read NOW, and so are both bounds: past the write bound only the
         // read scopes (ledger #3815) and a store budget (ledger #4810) are left, and a grant
         // with no read scope ends there.
@@ -1142,7 +1207,7 @@ impl SessionStore {
             None => None,
         };
         let grant = redeem(&self.host, &invite, now)?;
-        scopes_for_grant(&self.host, &read_grants(&self.host.grants_json())?, &grant)?;
+        scopes_for_grant(&self.host, &*self.current_grants()?, &grant)?;
         // Answered only now that an invite was spent on it ([`MAX_PENDING`]).
         self.answer_challenge(&challenge, expires, now)?;
         let (person, grants) = match person {
@@ -1212,7 +1277,7 @@ impl SessionStore {
         // (or a re-enrolment under another key) may have landed while this was verifying, and
         // writing the entry read before it back would undo it (ledger #2776). So the entry
         // written is the one read now, under the same key: a grant added or removed meanwhile
-        // (#3388) stands, and this session opens with it.
+        // (ledger #3388) stands, and this session opens with it.
         let lock = self.host.lock_clients()?;
         let mut enrolled = read_passkeys(&self.host)?
             .remove(&verified.enrolled.credential_id)
@@ -1300,7 +1365,7 @@ impl SessionStore {
         now: u64,
     ) -> Result<(String, Authenticated), IdentityError> {
         let bounds = self.host.bounds;
-        let scopes = scopes_of_all(&self.host, &enrolled.grants)?;
+        let scopes = scopes_through(&self.host, &self.grants_cache, &enrolled.grants)?;
         let token = crate::files::random_b64(&self.host, 32)?;
         let expires = now + bounds.lifetime(&scopes);
         let write_expires = expires.min(now + bounds.write_seconds());
@@ -1483,7 +1548,7 @@ impl SessionStore {
     }
 
     /// Redeem an invite while signed in by ADDING its grant to the signed-in PERSON (ledger
-    /// #3388, #4305), instead of enrolling a new passkey, at `site`, the listener the
+    /// #3388, ledger #4305), instead of enrolling a new passkey, at `site`, the listener the
     /// assertion ran at. The body: `{session?, invite, challenge, id, authenticatorData,
     /// clientDataJSON, signature}`, the last five a FRESH `navigator.credentials.get` answer to
     /// an [`Purpose::AddGrant`] challenge; a body with no `session` is signed in as `door`
@@ -1574,7 +1639,7 @@ impl SessionStore {
         refuse_person_invite(&self.host, &invite)?;
         let grant = invite_grant(&self.host, &invite)?;
         refuse_held(&current, &grant)?;
-        scopes_for_grant(&self.host, &read_grants(&self.host.grants_json())?, &grant)?;
+        scopes_for_grant(&self.host, &*self.current_grants()?, &grant)?;
         // Answered before the invite is spent, so a replayed answer cannot burn it; only the
         // signed-in passkey's own verified answer gets here ([`MAX_PENDING`]).
         self.answer_challenge(&verified.challenge, verified.expires, now)?;
@@ -1717,7 +1782,7 @@ impl SessionStore {
     }
 
     /// Reopen write with a fresh assertion by the SAME passkey (ledger #3816), once a session's
-    /// write has lapsed (#3815), at `site`, the listener the assertion ran at. The body:
+    /// write has lapsed (ledger #3815), at `site`, the listener the assertion ran at. The body:
     /// `{session?, sessionId?, challenge, id, authenticatorData, clientDataJSON, signature}`,
     /// the last five a fresh `navigator.credentials.get` answer to a [`Purpose::Reassert`]
     /// challenge. It replaces the session `session` (a token) names; else the one `sessionId`
@@ -1823,7 +1888,7 @@ impl SessionStore {
     }
 
     /// The credential id of the live session stored under `key`, without touching it.
-    pub fn session_credential(&self, key: &str) -> Option<String> {
+    fn session_credential(&self, key: &str) -> Option<String> {
         let mut state = self.state.lock().ok()?;
         self.read_log(&mut state);
         state.sessions.get(key).map(|s| s.credential_id.clone())
@@ -1840,7 +1905,7 @@ impl SessionStore {
         if self.host.person_id(principal).is_none() {
             return Vec::new();
         }
-        read_passkeys(&self.host)
+        self.current_passkeys()
             .map(|enrolled| {
                 enrolled
                     .values()
@@ -1935,7 +2000,7 @@ impl SessionStore {
     /// expires. Checked first, so a ceremony refuses a foreign challenge before any work;
     /// [`SessionStore::answer_challenge`] decides again, atomically, once the ceremony
     /// succeeds.
-    pub fn check_challenge(
+    fn check_challenge(
         &self,
         challenge: &str,
         purpose: Purpose,
@@ -1966,7 +2031,7 @@ impl SessionStore {
     /// Mark `challenge` (checked, expiring at `expires`) answered, or refuse if it already
     /// is. Called only once a ceremony has SUCCEEDED — a passkey signed it, or an invite
     /// enrolled it — so a caller without either cannot grow the answered set.
-    pub fn answer_challenge(
+    fn answer_challenge(
         &self,
         challenge: &str,
         expires: u64,
@@ -2048,6 +2113,10 @@ impl SessionStore {
     /// proof, every scope; without, what the host's
     /// [`ScopePolicy::keeps_without_proof`](crate::ScopePolicy::keeps_without_proof) keeps, and
     /// the rest held back, which the host turns into its unproven markers.
+    ///
+    /// ★ A host calls this on EVERY request, with [`SessionStore::proven`]'s answer for it:
+    /// [`SessionStore::authenticate`] answers the scopes before this gate, and a host that
+    /// skips it lets a copied cookie write.
     pub fn gate(&self, scopes: Vec<String>, proven: bool) -> (Vec<String>, Vec<String>) {
         if proven {
             return (scopes, Vec::new());
@@ -2074,6 +2143,7 @@ impl SessionStore {
 mod tests {
     use super::*;
     use crate::common::gonk_host;
+    use crate::files::read_grants;
 
     fn session(credential: &str, issued: u64, expires: u64) -> Session {
         Session {
@@ -2262,6 +2332,48 @@ mod tests {
                 .to_string(),
             "that challenge was not issued here, or has already been answered"
         );
+    }
+
+    #[test]
+    fn the_proof_signs_method_target_time_and_nonce_with_the_bound_key() {
+        use p256::ecdsa::signature::Signer;
+        let secret = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let public =
+            URL_SAFE_NO_PAD.encode(secret.verifying_key().to_encoded_point(false).as_bytes());
+        let body = serde_json::json!({"proofKey": public});
+        assert_eq!(
+            proof_key_of(&body).unwrap().as_deref(),
+            Some(public.as_str())
+        );
+        assert_eq!(proof_key_of(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            proof_key_of(&serde_json::json!({"proofKey": "!"}))
+                .unwrap_err()
+                .to_string(),
+            "`proofKey` is not base64url"
+        );
+        assert_eq!(
+            proof_key_of(&serde_json::json!({"proofKey": "AAAA"}))
+                .unwrap_err()
+                .to_string(),
+            "`proofKey` is not a P-256 public key"
+        );
+        assert_eq!(
+            proof_key_of(&serde_json::json!({"proofKey": 1}))
+                .unwrap_err()
+                .to_string(),
+            "`proofKey` is not a string"
+        );
+        let message = proof_message("gonk-proof-1", "POST", "/k", 7, "n");
+        let sig: p256::ecdsa::Signature = secret.sign(message.as_bytes());
+        let sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        assert!(proof_verifies(&public, &message, &sig));
+        assert!(!proof_verifies(
+            &public,
+            &proof_message("gonk-proof-1", "POST", "/k", 8, "n"),
+            &sig
+        ));
+        assert!(!proof_verifies(&public, &message, "not-a-signature"));
     }
 
     /// A signed write is believed once: its nonce is spent, a replay and a stale timestamp

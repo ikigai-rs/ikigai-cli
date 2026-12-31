@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-**`ikigai-identity`, part 3 of 4: sessions, most of it** (ledger #5517). Copied without change
+**`ikigai-identity`, part 3 of 4: sessions** (ledger #5517). Copied without change
 from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 
 - `sessions.json` with its format 1 to 2 step and its one-time backup, and `sessions_unsaved`
@@ -16,14 +16,15 @@ from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 - `Site` with its cookies, and `Bounds::parse`, which names each key under the host's prefix.
 - The proof gate (`SessionStore::gate`) by a new required `ScopePolicy::keeps_without_proof`.
 
-`Host` gains `cookie_name`, `audit` (an `AuditSink`), `bounds` and `proof_domain`. `invite::redeem` and the
-`refuse_*` checks are now private to the crate: a host registers through `register`.
+`Host` gains `cookie_name`, `audit` (an `AuditSink`), `bounds` and `proof_domain`. `invite::redeem`
+and the `refuse_*` checks are now private to the crate: a host registers through `register`.
 
 One change is not a copy: a random draw that comes back all zeros is refused, for an invite
 code, a new person id, a challenge's seal key and nonce, and a session token.
 
-`SessionStore::open` runs the people migration first, as gonk does. Still `0.1.0-rc.1` and `publish = false`; nothing else in the workspace
-changes.
+`SessionStore::open` runs the people migration first, as gonk does. Open one per state
+directory: `sessions.json` has no lock. Still `0.1.0-rc.1` and `publish = false`; nothing else
+in the workspace changes.
 
 **`ikigai-identity`, part 2 of 4: people, passkeys and invites** (ledger #5516). Copied
 without change from `ikigai-gonk` at `4d5d4d6f`: people and passkeys in `clients.json` and the

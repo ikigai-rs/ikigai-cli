@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-identity"
-description = "A host's identity files as a library: the QUIC certificate map, grants, people, passkeys and invites, and their migrations, written atomically under per-file locks. Parts 1, 2 and half of 3 of the move of a host's people, passkeys, grants, sessions and invites out of one binary (ledger #5515, #5516, #5517)."
+description = "A host's identity files as a library: the QUIC certificate map, grants, people, passkeys and invites, and their migrations, written atomically under per-file locks. Parts 1 to 3 of the move of a host's people, passkeys, grants, sessions and invites out of one binary (ledger #5515, #5516, #5517)."
 # Its own version line, not the workspace's: the crate lands in four parts and is published
 # only after the last (ledger #5515). Until then nothing is published, so a release of the
 # workspace never carries a half-moved crate.

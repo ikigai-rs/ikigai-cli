@@ -10,7 +10,7 @@ use ikigai_identity::files::{pretty, read_object};
 use ikigai_identity::invite::{invite_grant, redeem};
 use ikigai_identity::passkeys_log::{grant_changes, LogClass, BY_OWNER};
 use ikigai_identity::people::{migrate_people, parse_people, read_passkeys};
-use ikigai_identity::{operator, GrantName, Host, IdentityError, Which};
+use ikigai_identity::{operator, GrantName, Host, IdentityError, SessionStore, Which};
 use serde_json::{json, Value};
 
 const READ: [&str; 3] = [
@@ -153,10 +153,9 @@ fn a_hand_edited_old_entry_never_overwrites_its_person() {
 }
 
 /// ★ Ledger #4305: a passkey's grants are its person's, so two passkeys naming one person
-/// hold one list. (gonk's test goes on to the face's labels, `Passkeys::labels`, which do not
-/// move in this part.)
+/// hold one list and are known by one label.
 #[test]
-fn two_passkeys_of_one_person_share_its_grants() {
+fn two_passkeys_of_one_person_share_its_grants_and_label() {
     let dir = tempfile::tempdir().unwrap();
     let host = gonk_host(dir.path());
     old_clients(&host);
@@ -177,6 +176,14 @@ fn two_passkeys_of_one_person_share_its_grants() {
         [host.passkey_iri("bGFwdG9w"), host.passkey_iri("cGhvbmU")]
     );
     assert!(operator::former_principals(&host, &host.passkey_iri("cGhvbmU")).is_empty());
+    let labels = SessionStore::open(host.clone(), 0).labels();
+    assert_eq!(labels[&laptop.person], "laptop");
+    assert_eq!(labels[&host.passkey_iri("bGFwdG9w")], "laptop");
+    assert_eq!(
+        labels[&host.passkey_iri("cGhvbmU")],
+        "laptop",
+        "a principal recorded before people"
+    );
 }
 
 #[test]

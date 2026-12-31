@@ -4,13 +4,14 @@
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use common::{gonk_host, owned};
 use ikigai_identity::{
-    operator, GrantName, Host, IdentityError, Purpose, Random, SessionStore, SignedIn, Site,
+    operator, AuditRecord, AuditSink, GrantName, Host, IdentityError, Purpose, Random,
+    SessionStore, SignedIn, Site,
 };
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -544,4 +545,306 @@ fn the_readers_answer_from_the_file_and_open_gives_old_passkeys_people() {
         store.invite_grant("made-up").unwrap_err(),
         IdentityError::InviteInvalid
     );
+}
+
+/// `body` with `fields` set.
+fn with(body: Vec<u8>, fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    for (name, value) in fields {
+        body[*name] = (*value).into();
+    }
+    body.to_string().into_bytes()
+}
+
+/// `device` enrolled by `invite` and signed in: its token.
+fn signed_in(store: &SessionStore, site: &Site, device: &Authenticator, invite: &str) -> String {
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    let body = device.register_body(site, &c, invite, Some("mine"));
+    store.register(site, &body, 100).unwrap();
+    let c = store.challenge(Purpose::Login, 100).unwrap();
+    let body = device.login_body(site, &c, 1);
+    store.login(site, &body, 100).unwrap().0
+}
+
+/// An invite for the grant `annotator`, which nobody holds yet.
+fn annotator(host: &Host) -> String {
+    operator::invite(
+        host,
+        &GrantName::new("annotator").unwrap(),
+        &owned(&["urn:cap:ledger:comment:default"]),
+        false,
+        30,
+        100,
+    )
+    .unwrap()
+}
+
+/// Whether the grant `annotator` is in `clients.json`.
+fn annotates(host: &Host) -> bool {
+    std::fs::read_to_string(host.clients_json())
+        .unwrap()
+        .contains("annotator")
+}
+
+/// Every line, and at a `widened` one whether `clients.json` had the wider grant already.
+struct Lines(Host, Mutex<Vec<String>>, Mutex<Vec<bool>>);
+
+impl AuditSink for Lines {
+    fn record(&self, r: &AuditRecord<'_>) {
+        if r.why == Some("widened") {
+            self.2.lock().unwrap().push(annotates(&self.0));
+        }
+        self.1.lock().unwrap().push(format!("{r:?}"));
+    }
+}
+
+/// gonk's ledger #3413: every old session has ended before the wider grant is written, so none
+/// of them ever reads it. And no token, invite code or challenge is in a line or in a file of
+/// the state directory: only its SHA-256.
+#[test]
+fn old_sessions_end_before_the_wider_grant_and_no_secret_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = gonk_host(dir.path());
+    let lines = Arc::new(Lines(host.clone(), Mutex::default(), Mutex::default()));
+    host.audit = Some(lines.clone());
+    let (host, store, site, invite) = setup(host);
+    let device = Authenticator::new(0x11);
+    let token = signed_in(&store, &site, &device, &invite);
+    let more = annotator(&host);
+    let c = store.challenge(Purpose::AddGrant, 101).unwrap();
+    let body = with(
+        device.login_body(&site, &c, 2),
+        &[("session", &token), ("invite", &more)],
+    );
+    let (fresh, _, _) = store
+        .add_grant(&site, &body, SignedIn::Principal(None), 101)
+        .unwrap();
+    assert_eq!(*lines.2.lock().unwrap(), [false], "ended, then widened");
+    assert!(annotates(&host));
+
+    let mut written = lines.1.lock().unwrap().join("\n");
+    for entry in std::fs::read_dir(host.dir()).unwrap() {
+        written += &std::fs::read_to_string(entry.unwrap().path()).unwrap();
+    }
+    for secret in [&token, &fresh, &invite, &more, &c] {
+        assert!(!written.contains(secret.as_str()), "{written}");
+    }
+    let hash = |s: &str| ikigai_identity::sessions::session_id(s);
+    assert!(written.contains(&hash(&fresh)) && written.contains(&hash(&more)));
+}
+
+/// A widening that `passkeys.log` cannot record is undone and refused.
+#[test]
+fn a_widening_that_cannot_be_recorded_is_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let token = signed_in(&store, &site, &device, &invite);
+    let more = annotator(&host);
+    std::fs::create_dir(host.passkeys_log()).unwrap();
+    let c = store.challenge(Purpose::AddGrant, 101).unwrap();
+    let body = with(
+        device.login_body(&site, &c, 2),
+        &[("session", &token), ("invite", &more)],
+    );
+    let refusal = store
+        .add_grant(&site, &body, SignedIn::Principal(None), 101)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.starts_with("grant `annotator` was NOT added: its line could not be written to ")
+            && refusal.ends_with("The invite was spent; ask for a new one, and sign in again"),
+        "{refusal}"
+    );
+    assert!(!annotates(&host), "undone");
+}
+
+/// Everything that can refuse a registration does so before its invite is spent.
+#[test]
+fn a_refused_registration_leaves_the_invite_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    signed_in(&store, &site, &device, &invite);
+    let more = annotator(&host);
+    let long = "A".repeat(500);
+    let get = Authenticator::client_data("webauthn.get", &site.origin, "x");
+    for (fields, says) in [
+        (vec![], "this credential is already enrolled"),
+        (
+            vec![("id", "b3RoZXI"), ("label", "mine")],
+            "another passkey is already labeled `mine`",
+        ),
+        (
+            vec![("id", long.as_str())],
+            "is too long to name its holder",
+        ),
+        (
+            vec![("id", "b3RoZXI"), ("publicKey", "AAAA")],
+            "this server verifies ES256 (P-256) passkeys only",
+        ),
+        (
+            vec![("clientDataJSON", get.as_str())],
+            "clientDataJSON is not a `webauthn.create` ceremony",
+        ),
+        (vec![("challenge", "AAAA")], "was not issued here"),
+    ] {
+        let c = store.challenge(Purpose::Register, 101).unwrap();
+        let body = with(device.register_body(&site, &c, &more, None), &fields);
+        let refusal = store.register(&site, &body, 101).unwrap_err().to_string();
+        assert!(refusal.contains(says), "{refusal}");
+        assert_eq!(store.invite_grant(&more).unwrap(), "annotator", "{says}");
+    }
+}
+
+/// gonk's ledger #4305: an invite made for a person enrolls a second passkey of that person,
+/// with that person's grants, and never widens a signed-in one.
+#[test]
+fn a_persons_invite_enrolls_another_passkey_of_that_person_and_widens_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let token = signed_in(&store, &site, &device, &invite);
+    let me = store.authenticate(&token, 101).unwrap().enrolled.person;
+    let (code, person, _) = operator::invite_person(&host, "mine", 30, 100).unwrap();
+    assert_eq!(person.to_string(), me);
+    let refused = store.add_grant_preview(SignedIn::Token(&token), &code, 101);
+    assert_eq!(
+        refused.unwrap_err(),
+        IdentityError::InviteEnrollsPerson { person: me.clone() }
+    );
+    let c = store.challenge(Purpose::AddGrant, 101).unwrap();
+    let body = with(
+        device.login_body(&site, &c, 2),
+        &[("session", &token), ("invite", &code)],
+    );
+    let refused = store.add_grant(&site, &body, SignedIn::Principal(None), 101);
+    assert_eq!(
+        refused.unwrap_err(),
+        IdentityError::InviteEnrollsPerson { person: me.clone() }
+    );
+    let phone = Authenticator::new(0x22);
+    let c = store.challenge(Purpose::Register, 101).unwrap();
+    let body = with(
+        phone.register_body(&site, &c, &code, Some("phone")),
+        &[("id", "cGhvbmU")],
+    );
+    let enrolled = store.register(&site, &body, 101).unwrap();
+    assert_eq!(enrolled.person, me);
+    assert_eq!(enrolled.grants, ["writer"]);
+    let people: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(host.clients_json()).unwrap()).unwrap();
+    assert_eq!(people["people"].as_object().unwrap().len(), 1);
+}
+
+/// gonk's ledger #3816: a re-assertion takes only an answer by the passkey the session signed
+/// in with; and a sign-in takes only a counter that moved on, by a verified user, at its site.
+#[test]
+fn an_answer_by_another_passkey_or_an_old_or_unverified_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let token = signed_in(&store, &site, &device, &invite);
+    let (code, _, _) = operator::invite_person(&host, "mine", 30, 100).unwrap();
+    let phone = Authenticator::new(0x22);
+    let c = store.challenge(Purpose::Register, 101).unwrap();
+    let body = with(
+        phone.register_body(&site, &c, &code, Some("phone")),
+        &[("id", "cGhvbmU")],
+    );
+    store.register(&site, &body, 101).unwrap();
+
+    let nobody = SignedIn::Principal(None);
+    let (_, c) = store
+        .reassert_options(Some(&token), None, nobody, 102)
+        .unwrap();
+    let body = with(
+        phone.login_body(&site, &c, 1),
+        &[("id", "cGhvbmU"), ("session", &token)],
+    );
+    assert_eq!(
+        store
+            .reassert(&site, &body, nobody, 102)
+            .unwrap_err()
+            .to_string(),
+        "the passkey that answered is not the one you are signed in with (`mine`)"
+    );
+    assert!(store.authenticate(&token, 102).is_some());
+
+    let public = Site::public(&host, "https://box.example.net");
+    let c = store.challenge(Purpose::Login, 102).unwrap();
+    let refusal = store
+        .login(&public, &device.login_body(&public, &c, 2), 102)
+        .unwrap_err();
+    assert!(
+        matches!(refusal, IdentityError::OtherSite { .. }),
+        "{refusal}"
+    );
+    let login = |count| {
+        let c = store.challenge(Purpose::Login, 102).unwrap();
+        store.login(&site, &device.login_body(&site, &c, count), 102)
+    };
+    assert!(login(5).is_ok());
+    assert!(login(5).unwrap_err().to_string().contains("refused ("));
+    assert!(login(6).is_ok());
+}
+
+/// gonk's ledger #1824: a sign-in is recorded either way; a refused one names the credential it
+/// claimed and nobody.
+#[test]
+fn a_refused_sign_in_is_recorded_and_names_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = gonk_host(dir.path());
+    let lines = Arc::new(Lines(host.clone(), Mutex::default(), Mutex::default()));
+    host.audit = Some(lines.clone());
+    let (_host, store, site, invite) = setup(host);
+    let device = Authenticator::new(0x11);
+    signed_in(&store, &site, &device, &invite);
+    let c = store.challenge(Purpose::Login, 101).unwrap();
+    let forged = Authenticator::new(0x22).login_body(&site, &c, 2);
+    assert!(store.login(&site, &forged, 101).is_err());
+    let lines = lines.1.lock().unwrap();
+    let [good, bad] = &lines[..] else {
+        panic!("{lines:?}")
+    };
+    assert!(good.contains("class: Login, op: \"login\", door: \"http\", outcome: \"ok\""));
+    assert!(good.contains("principal: Some(\"urn:iki:gonk:person:id:"));
+    assert!(
+        bad.contains("outcome: \"denied\", principal: None"),
+        "{bad}"
+    );
+    assert!(bad.contains(&format!("passkey: Some({CRED:?}), sessions: 0")));
+}
+
+/// A full table refuses the next sign-in, and says so.
+#[test]
+fn a_sign_in_past_the_bound_on_open_sessions_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    signed_in(&store, &site, &device, &invite);
+    let full = ikigai_identity::sessions::MAX_PENDING;
+    let sessions: serde_json::Map<String, serde_json::Value> = (0..full)
+        .map(|n| {
+            let session = serde_json::json!({"principal": host.passkey_iri(&format!("p{n}")),
+                "grants": ["writer"], "issued": 100, "last_seen": 100, "expires": 9000,
+                "proof_key": null});
+            (
+                ikigai_identity::sessions::session_id(&n.to_string()),
+                session,
+            )
+        })
+        .collect();
+    let doc = serde_json::json!({"format": 2, "log_seen": 0, "sessions": sessions});
+    std::fs::write(host.sessions_json(), doc.to_string()).unwrap();
+    let store = SessionStore::open(host, 101);
+    let c = store.challenge(Purpose::Login, 101).unwrap();
+    let refusal = store
+        .login(&site, &device.login_body(&site, &c, 2), 101)
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!("{full} sessions are already open")
+    );
+    assert_eq!(store.len(), full);
 }

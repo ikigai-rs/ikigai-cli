@@ -11,12 +11,12 @@
 //! is the host's that it was moved from. With that host's values in [`Host`], every
 //! [`IdentityError`] renders today's sentence byte for byte.
 //!
-//! This is part 2 of 4. Part 1 moved the files, certificates and grants; part 2 the people
+//! This is part 3 of 4. Part 1 moved the files, certificates and grants; part 2 the people
 //! and passkeys in `clients.json` and their migration ([`people`]), `passkeys.log`
 //! ([`passkeys_log`]), invites ([`invite`]) and the operator's passkey commands
-//! ([`operator`]). Part 3 so far moves the session table, `sessions.json` and its format step,
-//! sealed challenges and the session proof ([`sessions`]); the ceremonies, `authenticate` and the
-//! sign-outs follow, and add fields to [`Host`].
+//! ([`operator`]). Part 3 moves the sessions: the ceremonies, `authenticate`, the sign-outs, the
+//! session proof and `sessions.json` ([`sessions`]), the site a ceremony runs at and its cookies
+//! ([`site`]), and a session's bounds ([`bounds`]).
 
 #![forbid(unsafe_code)]
 
@@ -149,6 +149,9 @@ pub trait ScopePolicy: Send + Sync {
     /// [`SessionStore::gate`]). gonk's rule is [`bounds::kept_without_proof`] plus its own
     /// fixed reads, spelled with `read` LAST (`urn:cap:gonk:layers:read`). Required: a host
     /// states its own reads here or holds them back.
+    ///
+    /// ★ The library checks no answer: `true` for a scope that writes lets a copied session
+    /// cookie write, and `true` for everything turns the proof off.
     fn keeps_without_proof(&self, scope: &str) -> bool;
 }
 

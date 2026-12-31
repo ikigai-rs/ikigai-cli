@@ -7,13 +7,13 @@ mod common;
 use std::sync::Arc;
 
 use common::{gonk_host, owned};
-use ikigai_identity::sessions::{proof_key_of, proof_message, proof_verifies, session_id};
+use ikigai_identity::sessions::session_id;
 use ikigai_identity::{GrantName, IdentityError, Random, SessionStore};
 
 const CREDENTIAL: &str = "Y3JlZA";
 
 /// Upgrade from older versions: each `sessions.json` shape an older gonk wrote (format 1 with
-/// `grants`, and before #3388 with one `grant`) loads keyless, is backed up once and is
+/// `grants`, and before ledger #3388 with one `grant`) loads keyless, is backed up once and is
 /// rewritten as format 2; a second start changes nothing.
 #[test]
 fn every_older_sessions_json_migrates_once_with_a_backup() {
@@ -144,49 +144,6 @@ fn a_log_offset_past_the_log_is_read_from_the_start() {
     assert_eq!(SessionStore::open(host, 10).log_seen(), line.len() as u64);
 }
 
-#[test]
-fn the_proof_signs_method_target_time_and_nonce_with_the_bound_key() {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-    use p256::ecdsa::signature::Signer;
-    let secret = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
-    let public = URL_SAFE_NO_PAD.encode(secret.verifying_key().to_encoded_point(false).as_bytes());
-    let body = serde_json::json!({"proofKey": public});
-    assert_eq!(
-        proof_key_of(&body).unwrap().as_deref(),
-        Some(public.as_str())
-    );
-    assert_eq!(proof_key_of(&serde_json::json!({})).unwrap(), None);
-    assert_eq!(
-        proof_key_of(&serde_json::json!({"proofKey": "!"}))
-            .unwrap_err()
-            .to_string(),
-        "`proofKey` is not base64url"
-    );
-    assert_eq!(
-        proof_key_of(&serde_json::json!({"proofKey": "AAAA"}))
-            .unwrap_err()
-            .to_string(),
-        "`proofKey` is not a P-256 public key"
-    );
-    assert_eq!(
-        proof_key_of(&serde_json::json!({"proofKey": 1}))
-            .unwrap_err()
-            .to_string(),
-        "`proofKey` is not a string"
-    );
-    let message = proof_message("gonk-proof-1", "POST", "/k", 7, "n");
-    let sig: p256::ecdsa::Signature = secret.sign(message.as_bytes());
-    let sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
-    assert!(proof_verifies(&public, &message, &sig));
-    assert!(!proof_verifies(
-        &public,
-        &proof_message("gonk-proof-1", "POST", "/k", 8, "n"),
-        &sig
-    ));
-    assert!(!proof_verifies(&public, &message, "not-a-signature"));
-}
-
 /// A source that answers `Ok` and leaves the buffer as it came: all zeros.
 struct Zeros;
 
@@ -218,6 +175,14 @@ fn an_invite_code_of_all_zeros_is_refused() {
     .unwrap_err();
     assert_eq!(err, IdentityError::Random(ZERO_REFUSAL.into()));
     assert_eq!(err.to_string(), ZERO_REFUSAL);
+    assert!(!host.invites_json().exists());
+
+    // A person's invite is another draw.
+    let people = r#"{"people": {"P": {"grants": ["writer"], "label": "P"}}, "passkeys": {
+        "one": {"person": "urn:iki:gonk:person:id:P", "public_key": "k"}}}"#;
+    std::fs::write(host.clients_json(), people).unwrap();
+    let err = ikigai_identity::operator::invite_person(&host, "P", 30, 1).unwrap_err();
+    assert_eq!(err, IdentityError::Random(ZERO_REFUSAL.into()));
     assert!(!host.invites_json().exists());
 }
 
