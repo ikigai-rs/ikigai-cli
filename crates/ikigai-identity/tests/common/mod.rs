@@ -22,7 +22,7 @@ impl ScopePolicy for TestPolicy {
             if scope == "urn:cap:store:read" {
                 return Err(format!("grant `{grant}` names the broad `{scope}`"));
             }
-            if let Some(new) = self.respelling(scope) {
+            if let Some((_, new)) = RETIRED_EXEC.iter().find(|(old, _)| old == scope) {
                 return Err(format!(
                     "grant `{grant}` names `{scope}`, retired: use `{new}` instead"
                 ));

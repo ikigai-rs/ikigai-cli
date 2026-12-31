@@ -9,12 +9,14 @@ use crate::files::{
 };
 use crate::{GrantName, Host, IdentityError};
 
-/// What writing a scope list under an existing grant name would change (ledger #1712).
+/// What writing a scope list under a grant name would do to the grant already there.
 ///
-/// A grant writer used to refuse an existing grant with different scopes without saying
-/// which, and a forced rewrite printed nothing about what it dropped. So every rewrite of an
-/// existing grant is described in both directions — a refusal names what it WOULD remove and
-/// add, and a forced write prints what it DID.
+/// ★ **A silent narrowing of authority is the same class of defect as a silent widening, and
+/// arguably worse**, because nothing fails until someone clicks a button (ledger #435). A
+/// forced invite used to rewrite a hand-widened grant back to what its flags could express
+/// and say nothing about what it dropped. So every rewrite of an existing grant is described
+/// in both directions — a refusal names what it WOULD remove and add, and a forced write
+/// prints what it DID.
 ///
 /// Compared as SETS: a reordering is no change, so it is neither refused nor reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

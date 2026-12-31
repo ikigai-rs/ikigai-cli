@@ -92,19 +92,10 @@ pub trait ScopePolicy: Send + Sync {
     fn refuse(&self, grant: &GrantName, scopes: &[String]) -> Result<(), String>;
 
     /// Every retired spelling and the one that replaced it, `(retired, new)`, which
-    /// [`migration::respell_grants`] rewrites. None by default.
-    fn respellings(&self) -> Vec<(String, String)> {
-        Vec::new()
-    }
-
-    /// The spelling that replaced `scope`, if `scope` is one [`respellings`](Self::respellings)
-    /// names.
-    fn respelling(&self, scope: &str) -> Option<String> {
-        self.respellings()
-            .into_iter()
-            .find(|(old, _)| old == scope)
-            .map(|(_, new)| new)
-    }
+    /// [`migration::respell_grants`] rewrites; an empty list for a host that retired none.
+    /// Required, and the only place a host states them: a host that left it out would keep
+    /// its old spellings and hear nothing.
+    fn respellings(&self) -> Vec<(String, String)>;
 }
 
 /// A grant's name: a key of `grants.json`. [`GrantName::new`] admits lowercase letters,

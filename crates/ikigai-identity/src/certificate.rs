@@ -47,6 +47,14 @@ impl Enrolment {
         !self.clients.is_empty()
     }
 
+    /// Every enrolled fingerprint, normalized, with the grant its own entry names (`None`: it
+    /// names none, and is served under the default), in fingerprint order: what a host lists.
+    pub fn clients(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.clients
+            .iter()
+            .map(|(fingerprint, grant)| (fingerprint.as_str(), grant.as_deref()))
+    }
+
     /// The explicitly configured default, if any: the grant an enrolled entry that names none
     /// is served under. Absence is never a default.
     pub fn default_grant(&self) -> Option<&str> {
