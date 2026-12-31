@@ -20,8 +20,12 @@ use sha2::Sha256;
 use crate::bounds::split_past_write;
 use crate::files::{fill_random, pretty, sha256_hex, write_private};
 use crate::files::{read_grants, scopes_for_grant};
-use crate::invite::{invite_grant, invite_person_of, redeem, refuse_other_rp, refuse_taken_label};
+use crate::invite::{
+    invite_grant, invite_person_of, redeem, refuse_held, refuse_other_rp, refuse_person_invite,
+    refuse_taken_label,
+};
 use crate::operator::resolve_person;
+use crate::passkeys_log::record_with;
 use crate::passkeys_log::{encoded, LogClass};
 use crate::people::{new_person_id, read_passkeys, write_passkey, Passkey};
 use crate::site::Site;
@@ -1369,6 +1373,183 @@ impl SessionStore {
             return Err(refused("clientDataJSON answers a different challenge"));
         }
         Ok(())
+    }
+
+    /// What redeeming `invite` while signed in as `signed_in` would add, spending nothing:
+    /// the grant, and the credential id of the passkey that session signs in with (so the
+    /// page can ask the authenticator for that passkey only).
+    pub fn add_grant_preview(
+        &self,
+        signed_in: SignedIn<'_>,
+        invite: &str,
+        now: u64,
+    ) -> Result<(String, String), IdentityError> {
+        let who = self.signed_in(signed_in, now).ok_or_else(|| {
+            refused(
+                "you are not signed in — sign in first, or create a new passkey with the invite",
+            )
+        })?;
+        refuse_person_invite(&self.host, invite)?;
+        let grant = invite_grant(&self.host, invite)?;
+        refuse_held(&who.enrolled, &grant)?;
+        Ok((grant, who.enrolled.credential_id))
+    }
+
+    /// Redeem an invite while signed in by ADDING its grant to the signed-in PERSON (ledger
+    /// #3388, #4305), instead of enrolling a new passkey, at `site`, the listener the
+    /// assertion ran at. The body: `{session?, invite, challenge, id, authenticatorData,
+    /// clientDataJSON, signature}`, the last five a FRESH `navigator.credentials.get` answer to
+    /// an [`Purpose::AddGrant`] challenge; a body with no `session` is signed in as `door`
+    /// says. Returns a new session token (the only copy), the identity as it is now, and the
+    /// grant added.
+    ///
+    /// ★ **A session alone is not enough.** The assertion must be signed, with user
+    /// verification, by a passkey of the same PERSON as the one the session signs in with.
+    ///
+    /// ★ **The person widens, and only the person.** The grant is appended to the PERSON's
+    /// list in `clients.json`; no grant in `grants.json` is edited.
+    ///
+    /// ★ **The sessions are ended and re-established**: every session of every passkey of the
+    /// person is DELETED before the wider grant is written (ledger #3413), and one new session
+    /// is opened from the fresh assertion.
+    ///
+    /// Every widening appends a grant-added line to `passkeys.log` under the clients lock with
+    /// the change: if the line cannot be written the change is undone and refused.
+    pub fn add_grant(
+        &self,
+        site: &Site,
+        body: &[u8],
+        door: SignedIn<'_>,
+        now: u64,
+    ) -> Result<(String, Authenticated, String), IdentityError> {
+        let answer = self.widen(site, body, door, now);
+        let claimed = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string));
+        self.audit(
+            AuditClass::Login,
+            AuditLine {
+                op: "add-grant",
+                door: "http",
+                outcome: if answer.is_ok() { "ok" } else { "denied" },
+                credential: claimed.as_deref(),
+                authenticated: answer.is_ok(),
+                sessions: usize::from(answer.is_ok()),
+                why: None,
+            },
+        );
+        answer
+    }
+
+    fn widen(
+        &self,
+        site: &Site,
+        body: &[u8],
+        door: SignedIn<'_>,
+        now: u64,
+    ) -> Result<(String, Authenticated, String), IdentityError> {
+        let v: Value =
+            serde_json::from_slice(body).map_err(|e| refused(format!("not JSON: {e}")))?;
+        let text = |name: &str| {
+            v.get(name)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| refused(format!("`{name}` is missing")))
+        };
+        let token = text("session").ok();
+        let invite = text("invite")?;
+        let signed_in = match token.as_deref() {
+            Some(token) => SignedIn::Token(token.trim()),
+            None => door,
+        };
+        let who = self.signed_in(signed_in, now).ok_or_else(|| {
+            refused(
+                "you are not signed in — sign in first, or create a new passkey with the invite",
+            )
+        })?;
+        let verified = self.verify_assertion(site, &v, Purpose::AddGrant, now)?;
+        // ★ The same PERSON (ledger #4305): a grant is added to the person, so any of its
+        // passkeys may answer for it, whichever of them the session was opened with.
+        if verified.enrolled.person != who.enrolled.person {
+            return Err(refused(format!(
+                "the passkey that answered is not a passkey of the person you are signed in as \
+                 (`{}`); the invite is still good",
+                who.enrolled.label
+            )));
+        }
+        let lock = self.host.lock_clients()?;
+        let mut current = read_passkeys(&self.host)?
+            .remove(&verified.enrolled.credential_id)
+            .filter(|now| now.public_key == verified.enrolled.public_key)
+            .ok_or_else(|| refused("this passkey is not enrolled on this server"))?;
+        // Everything that could refuse comes before the invite is spent: a grant already held
+        // or one that does not resolve must not burn a single-use code.
+        refuse_person_invite(&self.host, &invite)?;
+        let grant = invite_grant(&self.host, &invite)?;
+        refuse_held(&current, &grant)?;
+        scopes_for_grant(&self.host, &read_grants(&self.host.grants_json())?, &grant)?;
+        // Answered before the invite is spent, so a replayed answer cannot burn it; only the
+        // signed-in passkey's own verified answer gets here ([`MAX_PENDING`]).
+        self.answer_challenge(&verified.challenge, verified.expires, now)?;
+        let redeemed = redeem(&self.host, &invite, now)?;
+        // ★ Every old session ends BEFORE the wider grant is written: a request re-reads
+        // `clients.json` and then finds its session gone, so no session but the fresh one below
+        // ever reads the wider grant, even while the line is written or the change undone
+        // (ledger #3413).
+        // ★ And every session of every OTHER passkey of this person (ledger #4305): the grant
+        // is the person's, so each of them would read it.
+        let mut credentials = self.credentials_of(&current.person);
+        if !credentials.contains(&current.credential_id) {
+            credentials.push(current.credential_id.clone());
+        }
+        for credential in &credentials {
+            let ended = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| IdentityError::StatePoisoned)?;
+                let ended = state.end_sessions(credential);
+                self.save(&mut state);
+                ended
+            };
+            self.audit(
+                AuditClass::Logout,
+                AuditLine {
+                    op: "session",
+                    door: "http",
+                    outcome: "ok",
+                    credential: Some(credential),
+                    authenticated: true,
+                    sessions: ended,
+                    why: Some("widened"),
+                },
+            );
+        }
+        let before = current.clone();
+        current.grants.push(redeemed.clone());
+        current.sign_count = current.sign_count.max(verified.count);
+        write_passkey(&self.host, &lock, &current)?;
+        let now_ms = now.saturating_mul(1000);
+        let extra = format!(
+            " added={} invite=sha256:{}",
+            encoded(&redeemed),
+            sha256_hex(invite.as_bytes())
+        );
+        if let Err(e) = record_with(&self.host, LogClass::GrantAdded, &current, now_ms, &extra) {
+            // ★ No widening goes unrecorded: undone, under the same lock. The invite is spent.
+            write_passkey(&self.host, &lock, &before)?;
+            return Err(refused(format!(
+                "grant `{redeemed}` was NOT added: its line could not be written to {}: {e}. \
+                 The invite was spent; ask for a new one, and sign in again",
+                self.host.passkeys_log().display()
+            )));
+        }
+        drop(lock);
+        let proof_key = serde_json::from_slice::<Value>(body)
+            .map_err(|e| refused(format!("not JSON: {e}")))
+            .and_then(|v| proof_key_of(&v))?;
+        let (token, identity) = self.open_session(current, "add-grant", proof_key, now)?;
+        Ok((token, identity, redeemed))
     }
 
     /// The session a re-assertion replaces, as its key in the table (the SHA-256 of its

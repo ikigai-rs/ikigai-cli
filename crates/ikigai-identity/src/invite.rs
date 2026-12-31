@@ -81,8 +81,6 @@ pub fn invite_grant(host: &Host, code: &str) -> Result<String, IdentityError> {
 
 /// Refuse redeeming a person's invite ([`crate::operator::invite_person`]) to widen a
 /// signed-in passkey: it enrolls a new passkey of that person, and widens nobody.
-// Called by `add_grant`, which moves in the rest of part 3 (ledger #5517); tested meanwhile.
-#[allow(dead_code)]
 pub(crate) fn refuse_person_invite(host: &Host, code: &str) -> Result<(), IdentityError> {
     match invite_person_of(host, code)? {
         Some(iri) => Err(IdentityError::InviteEnrollsPerson { person: iri }),
@@ -107,8 +105,6 @@ pub(crate) fn refuse_other_rp(enrolled: &Passkey, site_rp_id: &str) -> Result<()
 
 /// Refuse adding `grant` to a passkey that already holds it: nothing would change, and the
 /// invite is better kept for someone it would widen.
-// Called by `add_grant`, which moves in the rest of part 3 (ledger #5517); tested meanwhile.
-#[allow(dead_code)]
 pub(crate) fn refuse_held(enrolled: &Passkey, grant: &str) -> Result<(), IdentityError> {
     if enrolled.grants.iter().any(|g| g == grant) {
         return Err(IdentityError::InviteGrantHeld {

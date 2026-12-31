@@ -359,3 +359,144 @@ fn a_reassertion_never_guesses_between_two_sessions() {
         "that session is not one of your live sessions"
     );
 }
+
+/// gonk's ledger #3388 and #4305: an invite redeemed while signed in widens the PERSON, ends
+/// every old session first, opens one new session, and is logged by its hash only. A
+/// passkey of another person is refused, and the invite stays good.
+#[test]
+fn an_invite_redeemed_while_signed_in_widens_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    store
+        .register(&site, &device.register_body(&site, &c, &invite, None), 101)
+        .unwrap();
+    let c = store.challenge(Purpose::Login, 200).unwrap();
+    let (token, _) = store
+        .login(&site, &device.login_body(&site, &c, 1), 200)
+        .unwrap();
+    let c = store.challenge(Purpose::Login, 200).unwrap();
+    let (other, _) = store
+        .login(&site, &device.login_body(&site, &c, 2), 200)
+        .unwrap();
+    let more = operator::invite(
+        &host,
+        &GrantName::new("annotator").unwrap(),
+        &owned(&["urn:cap:ledger:comment:default"]),
+        false,
+        30,
+        200,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .add_grant_preview(SignedIn::Token(&token), &more, 201)
+            .unwrap(),
+        ("annotator".to_string(), CRED.to_string())
+    );
+
+    let c = store.challenge(Purpose::AddGrant, 202).unwrap();
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&device.login_body(&site, &c, 3)).unwrap();
+    body["session"] = token.clone().into();
+    body["invite"] = more.clone().into();
+    let (fresh, who, added) = store
+        .add_grant(
+            &site,
+            body.to_string().as_bytes(),
+            SignedIn::Principal(None),
+            203,
+        )
+        .unwrap();
+    assert_eq!(added, "annotator");
+    assert_eq!(who.enrolled.grants, ["writer", "annotator"]);
+    assert!(who
+        .scopes
+        .contains(&"urn:cap:ledger:comment:default".to_string()));
+    assert!(
+        store.authenticate(&token, 204).is_none(),
+        "the old session ended"
+    );
+    assert!(
+        store.authenticate(&other, 204).is_none(),
+        "every old session ended"
+    );
+    assert!(store.authenticate(&fresh, 204).is_some());
+    let log = std::fs::read_to_string(host.passkeys_log()).unwrap();
+    assert!(log.contains("gonk:PasskeyGrantAdded"), "{log}");
+    assert!(log.contains(" added=annotator invite=sha256:"), "{log}");
+    assert!(!log.contains(&more), "the code itself is never written");
+    // The invite is spent.
+    assert_eq!(
+        store
+            .add_grant_preview(SignedIn::Token(&fresh), &more, 205)
+            .unwrap_err(),
+        IdentityError::InviteInvalid
+    );
+}
+
+#[test]
+fn a_passkey_of_another_person_cannot_widen_and_the_invite_stays_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store, site, invite) = setup(gonk_host(dir.path()));
+    let device = Authenticator::new(0x11);
+    let c = store.challenge(Purpose::Register, 100).unwrap();
+    store
+        .register(
+            &site,
+            &device.register_body(&site, &c, &invite, Some("mine")),
+            101,
+        )
+        .unwrap();
+    let c = store.challenge(Purpose::Login, 200).unwrap();
+    let (token, _) = store
+        .login(&site, &device.login_body(&site, &c, 1), 200)
+        .unwrap();
+    // Another person's passkey, enrolled straight into the file under its own person.
+    let stranger = Authenticator::new(0x22);
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(host.clients_json()).unwrap()).unwrap();
+    doc["passkeys"]["c3RyYW5nZXI"] = serde_json::json!({
+        "grants": ["writer"], "label": "theirs", "public_key": stranger.spki()
+    });
+    std::fs::write(host.clients_json(), doc.to_string()).unwrap();
+    let more = operator::invite(
+        &host,
+        &GrantName::new("annotator").unwrap(),
+        &owned(&["urn:cap:ledger:comment:default"]),
+        false,
+        30,
+        200,
+    )
+    .unwrap();
+    let c = store.challenge(Purpose::AddGrant, 202).unwrap();
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&stranger.login_body(&site, &c, 1)).unwrap();
+    body["id"] = "c3RyYW5nZXI".into();
+    // Re-sign is not needed: the id only selects the enrolled key the signature is checked by.
+    body["session"] = token.clone().into();
+    body["invite"] = more.clone().into();
+    assert_eq!(
+        store
+            .add_grant(
+                &site,
+                body.to_string().as_bytes(),
+                SignedIn::Principal(None),
+                203
+            )
+            .unwrap_err()
+            .to_string(),
+        "the passkey that answered is not a passkey of the person you are signed in as \
+         (`mine`); the invite is still good"
+    );
+    assert!(store.authenticate(&token, 204).is_some(), "nothing ended");
+    assert_eq!(
+        store
+            .add_grant_preview(SignedIn::Token(&token), &more, 205)
+            .unwrap()
+            .0,
+        "annotator",
+        "the invite is still good"
+    );
+}
