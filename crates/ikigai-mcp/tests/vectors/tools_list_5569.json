@@ -1,0 +1,526 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "tools": [
+      {
+        "name": "secret__source",
+        "description": "",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "upper__source",
+        "description": "the local upper",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "upper-efe94fb1__source",
+        "description": "the peer's upper [a different contract for `upper` than the tool `upper__source`; served at urn:repo:upper/{text}]",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "locale": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-actions__source",
+        "description": "Given the RDF classes of the entities you have, list the endpoints whose required typed inputs are all satisfied — \"what can I do with these?\". One endpoint IRI per line; pipe into a `..` map to act on each.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "types": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "present RDF class IRIs, comma- or space-separated"
+            },
+            "verb": {
+              "type": "string",
+              "enum": [
+                "source",
+                "sink",
+                "exists",
+                "delete"
+              ],
+              "description": "only actions answering this verb"
+            },
+            "want": {
+              "type": "string",
+              "description": "only actions that can produce this media type"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-aliases__source",
+        "description": "The installed logical-rewrite table as a resource: which logical names are rewritten, to what, and — the part that matters when something is mysteriously not resolving — how often each rule has fired, and how often it fired onto a name nothing was bound to. Needs no tracer installed.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-cache__source",
+        "description": "What the representation cache holds: a count (and how many of those are stale), then one line per entry — the IRI it was resolved from, whether a read would be served from it (`live`) or it is resident but stale (`cut` by a golden thread, or `expired`), its representation type and size, how many golden threads it depends on (cut any of them and the entry recomputes), and the resolution chain it was computed in. A cut is lazy: a stale entry stays resident until a read evicts it, and this readout marks it rather than evicting it. The Turtle face states the same entries as ik:CacheEntry nodes, each hanging from its ik:GoldenThread nodes by name and naming the ik:Chain it was computed in.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-cached__source",
+        "description": "Whether a read of `target` by the ASKER would be served from the cache right now — under the asker's own capability and in the asker's own resolution chain, the same key the read would use — without issuing it: `true` or `false`. Read-only: it resolves nothing, evicts nothing and counts no hit. Live, so never cached. Probes an argument-free request; a read with arguments is a different entry and is not addressable here.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "description": "the IRI whose cached read to probe"
+            },
+            "verb": {
+              "type": "string",
+              "enum": [
+                "source",
+                "exists"
+              ],
+              "description": "the verb of the probed read",
+              "default": "source"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-catalog__source",
+        "description": "Every bound endpoint's self-description as one Turtle graph — the kernel made queryable about itself with SPARQL, and renderable to HTML by transreption. Says what EXISTS, for a caller with inspect authority; `urn:kernel:actions` is the capability-scoped answer to what you MAY DO. An endpoint is named by its description id (urn:ikigai:endpoint:{id}), not by the IRI it is bound at, so searching this graph for a resolvable IRI finds an endpoint only when its id happens to contain that IRI; the doors are in `urn:kernel:actions` (each match IRI carries its pattern) and `urn:kernel:topology` (ik:pattern). Each distinct description is rendered once; when different descriptions share an id, their contracts stay separate and the shared endpoint node carries an rdfs:comment saying its own triples are their union.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/turtle"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-constraint__source",
+        "description": "Where the constraint is right now: the resources that consumed the most *uncached* compute over the recent window, heaviest first. Cache hits are excluded — they cost nothing — so the leader is the bottleneck (Goldratt step one). A resolution that failed spent capacity too: it counts as uncached, ranks with computed time, and is shown as failed. Both faces state the window's span on the kernel's clock. The Turtle face states the ik:ConstraintWindow and each listed target as an ik:ConstraintTarget in rank order. With `over=start`, the totals since the kernel started instead: every row, one per endpoint and target shape (each captured template value replaced by its variable's name, never the value), with computed, stored, failed and cached counts, uncached and failed milliseconds, and a count per reason an answer was not stored; the kernel's start time and total resolutions; at most 256 rows, then one (other) row. Every count only grows, so two readings subtract. The Turtle face states an ik:ConstraintTotals.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            },
+            "over": {
+              "type": "string",
+              "enum": [
+                "window",
+                "start"
+              ],
+              "description": "span: the recent window, or since the kernel started",
+              "default": "window"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-cut__sink",
+        "description": "Invalidate every cached representation depending on a golden thread, by resolving rather than through a special method — so an endpoint, a filesystem watcher or a remote peer all invalidate the same way. Name the thread in `thread`, or sink it as content (`sink urn:kernel:cut <thread>`); exactly one of the two, and a blank one counts as neither. A name the kernel's alias table renames cuts its canonical thread too, as a request to it would resolve there.\nGive exactly one of `content`, `thread`. A piped value fills `content`.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "thread": {
+              "type": "string",
+              "description": "the golden thread to cut; `urn:kernel:bindings` is the well-known one meaning the binding set changed, and recomputes every self-description face"
+            },
+            "content": {
+              "type": "string",
+              "description": "the thread as sunk content — the `sink urn:kernel:cut <thread>` form"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "idempotentHint": false
+        }
+      },
+      {
+        "name": "kernel-dependents__source",
+        "description": "The cached entries hanging from one golden thread that a read would be served from right now — exactly what cutting it would make stale, so the next read of each recomputes it. One line per entry, as `urn:kernel:cache` prints it, after how many times the thread has been cut. An entry already stale (cut by another thread, or expired) is not listed: it recomputes whatever happens to this one. Read-only — it evicts nothing and counts no hit — and live, so never cached.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "thread": {
+              "type": "string",
+              "description": "the golden thread, by name: a resource's IRI (every cacheable read hangs from its own target), or `urn:kernel:bindings`"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [
+            "thread"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-explain__source",
+        "description": "A dry run of resolving `target` with `verb`, in the asker's chain, without invoking anything: the kernel's own rewrites that would fire and onto what; each member of the chain in the order it is consulted, and whether it would answer, decline, limit the name or be passed by (a member that reports no structure is marked opaque — what happens inside it cannot be shown); the endpoint that would answer, its grammar bindings and the door it is bound at; the capability scopes its declaration requires for that verb, and which of them the capability lacks (the scopes a real request would be Denied for); and what decides cacheability. Answered for the asker's capability, or for `scopes`, attenuated from it and never wider. Says WHAT each space did, not why it declined. Cacheable under `urn:kernel:bindings`, per capability and chain.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "description": "the IRI whose resolution to explain"
+            },
+            "verb": {
+              "type": "string",
+              "enum": [
+                "source",
+                "sink",
+                "exists",
+                "delete",
+                "meta"
+              ],
+              "description": "the verb of the explained request",
+              "default": "source"
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "answer for a capability attenuated from the asker's to these scopes (comma- or space-separated); a scope the asker does not hold is refused"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-scheduler__source",
+        "description": "The host scheduler as the kernel sees it — backend, threads, live task counts. A kernel with no scheduler injected reports the runtime-free single-threaded default. The Turtle face states it as one ik:Scheduler, its known rows as typed properties and any other row as an ik:Reading.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-threads__source",
+        "description": "The golden threads that have been cut and their current generations — a cached representation is valid only while every thread it depends on still stands at the generation it was stored under. The Turtle face states each as an ik:GoldenThread with its ik:cutCount.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-topology__source",
+        "description": "The arrangement resolution walks, as one Turtle graph: the chain this request is resolved in (its corridors innermost first, then the root unless severed), entered at the ik:Chain node urn:ikigai:chain:root for the empty chain and urn:ikigai:chain:{fingerprint} (sixteen hex digits) otherwise, each space as an ik:Fallback (ordered ik:layers), ik:Mount (ik:prefix, ik:space), ik:Limit (ik:family, ik:matchKind), ik:EndpointSpace (ik:pattern, and ordered ik:doors naming each door's endpoint), ik:Alias (ik:rewrites, ik:maxHops), ik:Level, ik:Rewrite or ik:OpaqueSpace, named by its own IRI or skolemized. What the catalog lists flat, this states as structure — so whether a family is reachable without passing a limiter is a path query, not a request.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/turtle"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-uncached__source",
+        "description": "The last few resources the kernel computed and did NOT cache, most recent first: the IRI, how many times it has been computed uncached, the reason (the endpoint declared no caching or a mounted peer's cuts do not reach this kernel; a named dependency, refusal or failure made it volatile; a volatile piped input; a deadline with no clock or already past; a cut while it computed; the cache policy), and the chain it was computed in. Needs no tracer installed. `target=` keeps only that name's rows, so a caller asking about one name never parses the list to find it.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "description": "keep only this IRI's rows: as asked, and under the name the kernel's rewrite table resolves it as"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-validate__source",
+        "description": "Stage four of the selection funnel: check a proposed invocation against the action's declared contract BEFORE firing it — required inputs present, one_of respected, XSD scalars plausible, input groups and dependencies held, no unknown arguments, and the ambient capability satisfying the action's requires. The answer is a SHACL validation report: violations are data, and sh:resultPath joins each one back to the catalog's input node.\nGive exactly one of `action`, `endpoint`.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "description": "the action: a match IRI from urn:kernel:actions (urn:ikigai:match:<verb>:<door>), a contract IRI (urn:ikigai:contract:<id>:<verb>:b3:<hex>), or the older catalog action IRI (urn:ikigai:endpoint:<id>:action:<verb>)"
+            },
+            "endpoint": {
+              "type": "string",
+              "description": "alternative: the bound endpoint IRI, with verb="
+            },
+            "verb": {
+              "type": "string",
+              "enum": [
+                "source",
+                "sink",
+                "exists",
+                "delete"
+              ],
+              "description": "the verb, when addressing by endpoint="
+            },
+            "args": {
+              "type": "string",
+              "description": "the proposed arguments: key=value pairs joined with & (or newlines)"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/turtle"
+            }
+          },
+          "required": [],
+          "additionalProperties": false,
+          "dependentRequired": {
+            "endpoint": [
+              "verb"
+            ]
+          }
+        }
+      },
+      {
+        "name": "tree__source",
+        "description": "",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "path within the root"
+            },
+            "repo": {
+              "type": "string",
+              "enum": [
+                "alpha",
+                "beta"
+              ],
+              "description": "which repo this call addresses — one tool fronts every bound repo"
+            }
+          },
+          "required": [
+            "repo"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "family00__source",
+        "description": "read one member of the family",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "the member"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "family01__source",
+        "description": "read one member of the family",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "the member"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "family02__source",
+        "description": "read one member of the family",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "the member"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      }
+    ]
+  }
+}

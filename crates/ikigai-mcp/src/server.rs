@@ -13,7 +13,7 @@
 //! the manifold the model sees and the calls it can make never exceed the grant.
 
 use futures::executor::block_on;
-use ikigai_core::{ActionQuery, ArgRef, Capability, Iri, Kernel, Request, Verb};
+use ikigai_core::{ArgRef, Capability, Iri, Kernel, Request, Verb};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -414,9 +414,9 @@ fn tools_list(kernel: &Kernel, capability: &Capability, filter: &ToolFilter) -> 
             continue;
         }
         // `endpoint` may be an exact IRI or a URI-template pattern
-        // (`urn:demo:echo/{message}`) — `describe_pattern` covers both, so
-        // template-bound endpoints project as tools too.
-        let Some(description) = kernel.describe_pattern(&rows[0].endpoint) else {
+        // (`urn:demo:echo/{message}`) — [`describe_row`] covers both, so template-bound
+        // endpoints project as tools too, without listing the space again.
+        let Some(description) = describe_row(kernel, &rows[0]) else {
             continue;
         };
         let Some(action) = description
@@ -445,6 +445,45 @@ fn tools_list(kernel: &Kernel, capability: &Capability, filter: &ToolFilter) -> 
         tools.push(tool);
     }
     json!({ "tools": tools })
+}
+
+/// The value every template variable is given to describe a template-bound row: the one
+/// core's walk (`describe_entry`) probes with, so the probe reaches the door the walk did.
+const PROBE: &str = "probe";
+
+/// The typed contract behind one manifold row, WITHOUT listing the space (ledger #5569).
+///
+/// `Kernel::describe_pattern` finds a template's entry by listing the whole space again, and
+/// a mounted host answers each listing with its whole directory: one more listing per
+/// templated tool, 35 s for one mount of 2,304 names. The walk that selected the row has
+/// already listed; what it then did to describe the entry is a `Meta` probe of the pattern
+/// with every variable set to [`PROBE`], and this repeats exactly that probe (an exact IRI
+/// is probed as it is, as `describe_pattern` does). The answer is accepted only when it is
+/// the contract the walk found: the same id, and the row's verb under the row's
+/// content-addressed contract. Anything else, a space that changed under us, is `None`,
+/// the answer `describe_pattern` gives a row that no longer resolves.
+fn describe_row(
+    kernel: &Kernel,
+    row: &ikigai_core::ActionMatch,
+) -> Option<ikigai_core::Description> {
+    let iri = match Iri::parse(&row.endpoint) {
+        Ok(iri) => iri,
+        Err(_) => {
+            let template = ikigai_core::UriTemplate::parse(&row.endpoint).ok()?;
+            let mut bindings = ikigai_core::Bindings::new();
+            for var in template.variables() {
+                bindings.insert(var, PROBE);
+            }
+            Iri::parse(template.expand(&bindings)?).ok()?
+        }
+    };
+    let description = kernel.describe(&iri)?;
+    let same = description.id == row.id
+        && description
+            .action_specs()
+            .iter()
+            .any(|a| a.verb == row.verb && a.contract_iri(&row.id) == row.action);
+    same.then_some(description)
 }
 
 /// One projected tool: the name a client calls, and the manifold rows behind it.
@@ -596,14 +635,24 @@ fn tools_call(
 
     // Re-select under the grant: the tool must still be an allowed action, and
     // this yields its resolvable endpoint IRI + catalog action IRI.
-    let query = ikigai_core::ActionQuery {
-        capability: Some(capability),
-        ..Default::default()
-    };
+    //
+    // ONE walk of the space per call (ledger #5569): a mounted host answers every listing
+    // with its whole directory, so the manifold is selected once, unrestricted, and the
+    // grant is applied to its rows here, by the check the funnel itself applies
+    // ([`Capability::satisfies`] on every scope the row requires). That is the same set
+    // `select_actions` under the capability gives, in the same order: the funnel's other
+    // filters and its ranking do not read the capability, and two entries sharing a
+    // pattern are described by one probe, so they require the same scopes.
+    let manifold = kernel.select_actions(&ikigai_core::ActionQuery::default());
+    let granted =
+        |m: &ikigai_core::ActionMatch| m.requires.iter().all(|scope| capability.satisfies(scope));
     // Regroup exactly as `tools/list` projected (see [`tool_groups`]): the name picks ONE
     // group — one contract, all of its rows (one tool may front many bound rows, see
     // [`crate::collapse`]).
-    let groups = tool_groups(kernel.select_actions(&query), false);
+    let groups = tool_groups(
+        manifold.iter().filter(|m| granted(m)).cloned().collect(),
+        false,
+    );
     let Some(group) = groups.into_iter().find(|g| g.name == name) else {
         // Absence has two causes and the distinction IS the diagnosis: re-select
         // without the capability filter to tell them apart. Rows that exist
@@ -623,12 +672,7 @@ fn tools_call(
         // both answers reveal the same thing. Affordance = authorization means a
         // denial should ideally be unreachable; this is a diagnosis for a caller we
         // trust, not a hint for one we don't.
-        let offered = tool_groups(
-            kernel.select_actions(&ikigai_core::ActionQuery::default()),
-            false,
-        )
-        .iter()
-        .any(|g| g.name == name);
+        let offered = tool_groups(manifold, false).iter().any(|g| g.name == name);
         return tool_error(if offered {
             format!("tool `{name}` is not available under this capability")
         } else {
@@ -655,7 +699,7 @@ fn tools_call(
 
     // Exact IRI or URI-template pattern alike — the contract comes back either
     // way; the substituted target is IRI-checked below, after binding args land.
-    let Some(description) = kernel.describe_pattern(&rows[0].endpoint) else {
+    let Some(description) = describe_row(kernel, &rows[0]) else {
         return tool_error(format!(
             "endpoint `{}` no longer resolves",
             rows[0].endpoint
@@ -881,7 +925,7 @@ fn tools_call(
     };
     let evidence =
         if version != LEGACY_PROTOCOL_VERSION && answer.bytes.len() <= MAX_TOOL_RESULT_BYTES {
-            tool_evidence(kernel, capability, &target_iri, &answer)
+            tool_evidence(kernel, capability, &manifold, &target_iri, &answer)
         } else {
             None
         };
@@ -901,9 +945,12 @@ fn tools_call(
 /// Maximum number of readable provenance IRIs returned with one tool answer.
 const MAX_EVIDENCE_IRIS: usize = 32;
 
+/// `manifold` is the call's own unrestricted selection: the grant is applied to it here, so
+/// the evidence costs no second walk of the space (ledger #5569).
 fn tool_evidence(
     kernel: &Kernel,
     capability: &Capability,
+    manifold: &[ikigai_core::ActionMatch],
     target: &Iri,
     answer: &ikigai_core::Representation,
 ) -> Option<Value> {
@@ -926,17 +973,14 @@ fn tool_evidence(
     // Source offer in the caller's current manifold. A template offer cannot
     // authorize an instance, and a scoped family grant is only a dispatch
     // floor (the endpoint can still reject a particular path or host).
-    let readable: HashSet<_> = kernel
-        .select_actions(&ActionQuery {
-            capability: Some(capability),
-            verb: Some(Verb::Source),
-            ..Default::default()
-        })
-        .into_iter()
+    let readable: HashSet<&str> = manifold
+        .iter()
+        .filter(|row| row.verb == Verb::Source)
+        .filter(|row| row.requires.iter().all(|scope| capability.satisfies(scope)))
         .filter(|row| {
             capability.is_root() || row.requires.iter().all(|scope| !scope.ends_with('*'))
         })
-        .map(|row| row.endpoint)
+        .map(|row| row.endpoint.as_str())
         .collect();
     let mut evidence = Vec::new();
     let mut truncated = false;
@@ -2170,7 +2214,7 @@ mod tests {
     }
 
     /// A template-bound endpoint (`urn:demo:echo/{message}`) has no exact IRI —
-    /// its manifold row carries the pattern. `describe_pattern` still yields the
+    /// its manifold row carries the pattern. [`describe_row`] still yields the
     /// contract, so it projects as a tool whose binding arg sits in the input
     /// schema; a call substitutes the arg into the IRI and resolves.
     #[test]
@@ -3394,5 +3438,364 @@ mod principal_tests {
             .with_principal("urn:example:agent")
             .unwrap();
         assert_eq!(answer(&agent), "urn:example:agent|urn:example:agent");
+    }
+}
+
+/// ledger #5569: a mounted host is listed once per `tools/list` and at most once per
+/// `tools/call`, however many tools stand behind it.
+#[cfg(test)]
+mod listing_5569 {
+    use super::*;
+    use ikigai_core::{
+        ActionSpec, ArgSpec, Description, Endpoint, EndpointSpace, Exact, Fallback, FnEndpoint,
+        ReprType, Representation, Resolution, Scope, Space, SpaceEntry, UriTemplate,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A mounted host as the kernel sees it: a space whose whole-directory request
+    /// (`entries`) is counted, and may be slow, like a peer behind a socket.
+    struct Peer {
+        inner: EndpointSpace,
+        listings: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+
+    impl Space for Peer {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            self.inner.resolve(request, scope)
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            self.listings.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.inner.entries()
+        }
+    }
+
+    fn door(id: &'static str, description: Description) -> Arc<dyn Endpoint> {
+        Arc::new(
+            FnEndpoint::new(id, |inv| {
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    inv.request.target.as_str().as_bytes().to_vec(),
+                ))
+            })
+            .with_description(description),
+        )
+    }
+
+    /// `templated` template-bound tools behind the mount, beside one id bound many ways
+    /// (`tree`, per root, concrete and templated), a second contract under a local id
+    /// (`upper`), and a scoped tool (`secret`) for the capability refusal.
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
+    fn mounted(templated: usize, delay: Duration) -> (Kernel, Arc<AtomicUsize>) {
+        let mut peer = EndpointSpace::new();
+        for i in 0..templated {
+            let id: &'static str = Box::leak(format!("family{i:02}").into_boxed_str());
+            peer = peer.bind_arc(
+                UriTemplate::parse(format!("urn:repo:family{i:02}/{{path}}")).unwrap(),
+                door(
+                    id,
+                    Description::new(id).action(
+                        ActionSpec::new(Verb::Source)
+                            .summary("read one member of the family")
+                            .input(ArgSpec::new("path").binding().summary("the member")),
+                    ),
+                ),
+            );
+        }
+        let tree = door(
+            "tree",
+            Description::new("tree").verb(Verb::Source).input(
+                ArgSpec::new("path")
+                    .binding()
+                    .optional()
+                    .summary("path within the root"),
+            ),
+        );
+        for root in ["alpha", "beta"] {
+            peer = peer
+                .bind_arc(
+                    Exact::new(format!("urn:repo:{root}:tree")),
+                    Arc::clone(&tree),
+                )
+                .bind_arc(
+                    UriTemplate::parse(format!("urn:repo:{root}:tree:{{path}}")).unwrap(),
+                    Arc::clone(&tree),
+                );
+        }
+        peer = peer.bind_arc(
+            UriTemplate::parse("urn:repo:upper/{text}").unwrap(),
+            door(
+                "upper",
+                Description::new("upper").action(
+                    ActionSpec::new(Verb::Source)
+                        .summary("the peer's upper")
+                        .input(ArgSpec::new("text").binding())
+                        .input(ArgSpec::new("locale").optional()),
+                ),
+            ),
+        );
+        let local = EndpointSpace::new()
+            .bind_arc(
+                Exact::new("urn:demo:upper"),
+                door(
+                    "upper",
+                    Description::new("upper").action(
+                        ActionSpec::new(Verb::Source)
+                            .summary("the local upper")
+                            .input(ArgSpec::new("text")),
+                    ),
+                ),
+            )
+            .bind_arc(
+                UriTemplate::parse("urn:demo:secret/{name}").unwrap(),
+                door(
+                    "secret",
+                    Description::new("secret").action(
+                        ActionSpec::new(Verb::Source)
+                            .requires("urn:cap:demo:secret")
+                            .input(ArgSpec::new("name").binding()),
+                    ),
+                ),
+            );
+        let listings = Arc::new(AtomicUsize::new(0));
+        let peer = Peer {
+            inner: peer,
+            listings: Arc::clone(&listings),
+            delay,
+        };
+        let root = Fallback::new(vec![Arc::new(local), Arc::new(peer)]);
+        (Kernel::new(Arc::new(root)), listings)
+    }
+
+    fn list(k: &Kernel, cap: &Capability) -> Value {
+        handle(
+            k,
+            cap,
+            &ToolFilter::default(),
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .unwrap()
+    }
+
+    fn call(k: &Kernel, cap: &Capability, name: &str, args: Value) -> Value {
+        handle(
+            k,
+            cap,
+            &ToolFilter::default(),
+            &json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        )
+        .unwrap()["result"]
+            .clone()
+    }
+
+    #[test]
+    fn tools_list_lists_a_mounted_host_once() {
+        for templated in [1, 20] {
+            let (k, listings) = mounted(templated, Duration::ZERO);
+            let tools = list(&k, &Capability::root());
+            let families = tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["name"].as_str().unwrap().starts_with("family"))
+                .count();
+            assert_eq!(families, templated, "{tools}");
+            assert_eq!(
+                listings.load(Ordering::SeqCst),
+                1,
+                "one tools/list with {templated} templated tools behind the mount"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_call_lists_a_mounted_host_at_most_once() {
+        let cases: [(&str, Value, &Capability, &str); 5] = [
+            // A templated row behind the mount, routed and answered.
+            (
+                "family00__source",
+                json!({ "path": "x" }),
+                &Capability::root(),
+                "urn:repo:family00/x",
+            ),
+            // One id bound many ways, routed by its selector.
+            (
+                "tree__source",
+                json!({ "repo": "beta", "path": "src" }),
+                &Capability::root(),
+                "urn:repo:beta:tree:src",
+            ),
+            // The second contract under one id.
+            (
+                "upper-",
+                json!({ "text": "hi" }),
+                &Capability::root(),
+                "urn:repo:upper/hi",
+            ),
+            // Withheld by the grant: today's sentence.
+            (
+                "secret__source",
+                json!({ "name": "x" }),
+                &Capability::scoped(["urn:cap:demo:read"]),
+                "tool `secret__source` is not available under this capability",
+            ),
+            // Gone from the manifold: today's sentence.
+            (
+                "nowhere__source",
+                json!({}),
+                &Capability::root(),
+                "tool `nowhere__source` is not in the manifold — no bound endpoint answers \
+                 to it (a mounted peer may be unreachable, or the tool list is stale)",
+            ),
+        ];
+        let (k, _) = mounted(3, Duration::ZERO);
+        let names: Vec<String> = list(&k, &Capability::root())["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for (name, args, cap, expected) in cases {
+            // The peer's `upper` is named by its digest: find it as listed.
+            let name = names
+                .iter()
+                .find(|n| n.starts_with(name) && (name != "upper-" || n.ends_with("__source")))
+                .cloned()
+                .unwrap_or_else(|| name.to_string());
+            let (k, listings) = mounted(3, Duration::ZERO);
+            let result = call(&k, cap, &name, args);
+            assert_eq!(result["content"][0]["text"], expected, "{name}: {result}");
+            assert_eq!(
+                listings.load(Ordering::SeqCst),
+                1,
+                "one tools/call of `{name}` lists the mounted host once"
+            );
+        }
+    }
+
+    /// The whole `tools/list` answer, byte for byte, is the one the per-tool
+    /// `describe_pattern` projection gave before ledger #5569 (captured from main at
+    /// f985206 into `tests/vectors/tools_list_5569.json`).
+    #[test]
+    fn the_tool_list_is_unchanged() {
+        let (k, _) = mounted(3, Duration::ZERO);
+        let now = list(&k, &Capability::root());
+        let before: Value =
+            serde_json::from_str(include_str!("../tests/vectors/tools_list_5569.json")).unwrap();
+        if now != before {
+            panic!(
+                "tools/list changed:\n{}",
+                serde_json::to_string_pretty(&now).unwrap()
+            );
+        }
+    }
+
+    /// A door that changes its contract between the walk and the call: the walk's first
+    /// probe sees one contract, every later probe another.
+    struct Flip {
+        before: EndpointSpace,
+        after: EndpointSpace,
+        resolves: AtomicUsize,
+    }
+
+    impl Space for Flip {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            if self.resolves.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.before.resolve(request, scope)
+            } else {
+                self.after.resolve(request, scope)
+            }
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            self.before.entries()
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
+    fn flipping() -> Kernel {
+        let bind = |summary: &'static str, extra: Option<&'static str>| {
+            let mut action = ActionSpec::new(Verb::Source)
+                .summary(summary)
+                .input(ArgSpec::new("x").binding());
+            if let Some(extra) = extra {
+                action = action.input(ArgSpec::new(extra).optional());
+            }
+            EndpointSpace::new().bind_arc(
+                UriTemplate::parse("urn:flip/{x}").unwrap(),
+                door("flip", Description::new("flip").action(action)),
+            )
+        };
+        Kernel::new(Arc::new(Flip {
+            before: bind("before", None),
+            after: bind("after", Some("more")),
+            resolves: AtomicUsize::new(0),
+        }))
+    }
+
+    /// The description a row is projected and called with is the contract the walk found:
+    /// a probe that answers another contract is not taken for it.
+    #[test]
+    fn a_row_is_described_only_by_the_contract_the_walk_found() {
+        let (k, listings) = mounted(1, Duration::ZERO);
+        let rows = k.select_actions(&ikigai_core::ActionQuery::default());
+        let row = rows.iter().find(|m| m.id == "family00").unwrap();
+        listings.store(0, Ordering::SeqCst);
+        let description = describe_row(&k, row).expect("the walk's contract");
+        assert_eq!(description.id, "family00");
+        assert_eq!(
+            listings.load(Ordering::SeqCst),
+            0,
+            "describing lists nothing"
+        );
+        let mut other = row.clone();
+        other.action = ActionSpec::new(Verb::Source).contract_iri("family00");
+        assert!(describe_row(&k, &other).is_none(), "another contract");
+        let mut other = row.clone();
+        other.id = "family01".to_string();
+        assert!(describe_row(&k, &other).is_none(), "another id");
+    }
+
+    /// A door whose contract changed after the walk is refused with today's sentence,
+    /// never called under a contract the walk did not select.
+    #[test]
+    fn a_call_to_a_door_that_changed_since_the_walk_is_refused() {
+        let k = flipping();
+        let result = call(&k, &Capability::root(), "flip__source", json!({ "x": "a" }));
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(
+            result["content"][0]["text"],
+            "endpoint `urn:flip/{x}` no longer resolves"
+        );
+    }
+
+    /// The measurement in the pull request: a peer that takes 200 ms to list, one
+    /// `tools/list` with 20 templated tools behind it and one `tools/call`.
+    /// `cargo test -p ikigai-mcp --lib listing_5569::timing -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check: 200 ms per listing"]
+    #[allow(clippy::disallowed_methods)] // native only: a test's wall-clock measurement, never run on wasm
+    fn timing() {
+        let (k, listings) = mounted(20, Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        list(&k, &Capability::root());
+        let listed = (started.elapsed(), listings.swap(0, Ordering::SeqCst));
+        let started = std::time::Instant::now();
+        let result = call(
+            &k,
+            &Capability::root(),
+            "family07__source",
+            json!({ "path": "x" }),
+        );
+        let called = (started.elapsed(), listings.load(Ordering::SeqCst));
+        assert_eq!(result["isError"], false, "{result}");
+        println!(
+            "tools/list: {:?} ({} listings); tools/call: {:?} ({} listings)",
+            listed.0, listed.1, called.0, called.1
+        );
     }
 }
