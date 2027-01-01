@@ -19,7 +19,15 @@ registered. `urn:time:jobs` shows a wall-clock job's rule, zone and next run wit
 as text and as Turtle (`ik:at` or `ik:cron`, `ik:zone`, `ik:missed`, `ik:nextRunAt`); existing
 lines and triples do not change. A wall-clock job runs under the permissions of whoever
 scheduled it, as every job does. Jobs still live in memory only: a host that restarts has lost
-them. `every=` and `after=` behave exactly as before.
+them. `every=` and `after=` behave exactly as before. Every match of a rule is placed and the
+earliest placed instant runs, so no run is lost where the clock skips (`*/15 2 * * *` runs four
+times on New York's spring change). A time outside 1970 to 9999 is refused. A clock set back
+by three hours or more is taken to have been wrong, and a run may then happen again.
+`missed=skip` judges the latest due run, and a skip is said beside the last output. The cron
+rule is the five standard fields (croner's `L`, `W`, `#`, `?` and `+` are refused), at most
+256 bytes. `urn:host:health` no longer calls a weekday cron job stale at night. The API is
+additive: `Schedule` is unchanged, and a wall-clock job is registered with
+`JobRegistry::schedule_wall_clock`.
 
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
