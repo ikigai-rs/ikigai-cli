@@ -2121,7 +2121,14 @@ fn closed_behind(
         Some(deadline) => CLOSE_GRACE.min(deadline.until.saturating_duration_since(now())),
         None => CLOSE_GRACE,
     };
-    if wait.is_zero() || stream.set_read_timeout(Some(wait)).is_err() {
+    if wait.is_zero() {
+        return Behind::Spent;
+    }
+    // macOS refuses to set a timeout on a socket whose other end has closed (EINVAL), which is
+    // the very case looked for. Without the timeout the read must not block: a close is
+    // seen at once, and anything else is not certain.
+    let timed = stream.set_read_timeout(Some(wait)).is_ok();
+    if !timed && stream.set_nonblocking(true).is_err() {
         return Behind::Spent;
     }
     let mut byte = [0u8; 1];
@@ -2130,7 +2137,7 @@ fn closed_behind(
             Ok(0) => break Behind::Closed,
             Ok(_) => break Behind::Spent,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if missed_a_deadline(&error) => break Behind::Open,
+            Err(error) if timed && missed_a_deadline(&error) => break Behind::Open,
             Err(_) => break Behind::Spent,
         }
     };
