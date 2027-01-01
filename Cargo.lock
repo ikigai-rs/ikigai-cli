@@ -58,12 +58,10 @@ dependencies = [
  "bech32 0.9.1",
  "chacha20poly1305 0.10.1",
  "cookie-factory",
- "futures",
  "hmac 0.12.1",
  "i18n-embed 0.15.4",
  "i18n-embed-fl 0.9.4",
  "lazy_static",
- "memchr",
  "nom 7.1.3",
  "pin-project",
  "rand 0.8.8",
@@ -87,11 +85,13 @@ dependencies = [
  "chacha20poly1305 0.11.0",
  "cipher 0.5.3",
  "cookie-factory",
+ "futures",
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "hpke",
  "i18n-embed 0.16.0",
  "i18n-embed-fl 0.10.1",
+ "memchr",
  "ml-kem",
  "nom 8.0.0",
  "p256 0.14.0",
@@ -3590,7 +3590,7 @@ dependencies = [
  "ikigai-diagram",
  "ikigai-discovery",
  "ikigai-email",
- "ikigai-encrypt 0.6.0",
+ "ikigai-encrypt 0.7.1",
  "ikigai-engine",
  "ikigai-fn",
  "ikigai-fs",
@@ -3652,29 +3652,29 @@ checksum = "3607597d526d0a6e1a1b4caa45bc42a89d0aee063c39b099b1aa5b1b4ae8862e"
 dependencies = [
  "age 0.11.5",
  "age-core 0.11.0",
- "async-trait",
  "bech32 0.9.1",
- "futures",
- "ikigai-core",
  "x25519-dalek 2.0.1",
 ]
 
 [[package]]
 name = "ikigai-encrypt"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d88aaa8a0d73d30b1bb22c560456f01003bb3ddafed91139997e35e668e07874"
+checksum = "a9d7f24c302a91328cb1987360f4be493ebda8a33f8605b987831dd2c5a876b4"
 dependencies = [
  "age 0.13.0",
  "age-core 0.13.0",
+ "async-trait",
+ "futures",
+ "ikigai-core",
  "x25519-dalek 3.0.0",
 ]
 
 [[package]]
 name = "ikigai-engine"
-version = "0.8.1"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96aa05c8bf410578c4d6ba82b6774d85fd89f796dec1d579f7b672e5b7f17eaa"
+checksum = "8d236f9b1f3dfd5798f59ef157802ea441c18f8e75145d673fc3efd2f53500b5"
 dependencies = [
  "chrono",
  "futures",
@@ -3831,22 +3831,25 @@ dependencies = [
 
 [[package]]
 name = "ikigai-jsonld"
-version = "0.6.0"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e07a7958f07ecc454ef3cc3ff47475dc3d2792b52df806e7e22a8210e7e3c665"
+checksum = "87845028902b2354900058def3fae102b4a7aa3c4c6c5d396f7486c147cbf436"
 dependencies = [
  "async-trait",
  "contextual",
  "futures",
+ "getrandom 0.4.3",
  "ikigai-core",
  "json-ld",
+ "oxrdf",
+ "serde_json",
 ]
 
 [[package]]
 name = "ikigai-layers"
-version = "0.14.2"
+version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6783b7d0bbc652689d95ca1f6f29a48ce88c47217a0a449a452e8717119cf635"
+checksum = "45d7b08cc8c0e0d2a5870fa78f66e88fc099fe4900cf2718a78ba8f2cf8885f2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3856,7 +3859,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hmac 0.12.1",
  "ikigai-core",
- "ikigai-encrypt 0.7.0",
+ "ikigai-encrypt 0.7.1",
  "ikigai-fn",
  "ikigai-intray",
  "ikigai-jsonld",
@@ -3875,6 +3878,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
  "toml 0.8.23",
 ]
 
@@ -4032,14 +4036,15 @@ dependencies = [
 
 [[package]]
 name = "ikigai-rdf"
-version = "0.7.0"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f8e6a61d5269202f265ee7f2bd3acdefa971082135e7014d2721814e86ac3d5"
+checksum = "679a1e5e334934abc42e1f56e379593c58c2a58af3f72f47deba5dfafcd84b55"
 dependencies = [
  "async-trait",
  "futures-util",
  "getrandom 0.3.4",
  "ikigai-core",
+ "ikigai-jsonld",
  "oxrdf",
  "oxrdfio",
  "oxttl",
@@ -4049,9 +4054,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-reason"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bd13035b8cbfe36f2e5b8bb8d370c90d4b46cc3ae802e4024bdca3c6d5c246b"
+checksum = "09b1852b4d5679f03795b9323f1b1f410c056e756f73a3c8605fcd1cb9fcd13c"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",
@@ -4076,9 +4081,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-resolve"
-version = "0.8.1"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21a29f3ea53d99adbe96c7dc3c18992e2d36ad49d315af75e3c598493ab17b1"
+checksum = "485bf643a09f768ba6fbb4aa0c9d887a6d21bd776ceb7e83f8a55fe670c85b5c"
 dependencies = [
  "async-trait",
  "futures",
@@ -4200,12 +4205,13 @@ dependencies = [
 
 [[package]]
 name = "ikigai-sparql"
-version = "0.7.1"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17aa32d402425c728347f518a0cfd5e79ac50200f2ef0dc4351435ea63acba85"
+checksum = "78675ff7dcdb72ee386b8a5da7914d7305c12664bb10e83b297d2c3552e9b583"
 dependencies = [
  "async-trait",
  "ikigai-core",
+ "ikigai-jsonld",
  "ikigai-rdf",
  "ikigai-vocab",
  "oxigraph",
