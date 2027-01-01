@@ -152,8 +152,8 @@ fn a_slow_read_through_a_mount_does_not_hold_a_read_of_another_name() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A run with 1 s left that finds every connection busy gets `Timeout` within 1 s and a
-/// margin, saying the connections were busy and that nothing was sent. The pool is the
+/// A run with 1 s left that finds every connection busy gets `Timeout` within 1 s, the
+/// [`RUN_GRACE`] and a margin, saying the connections were busy and that nothing was sent. The pool is the
 /// default 16, each held by a slow call.
 #[test]
 fn a_run_with_one_second_left_that_finds_the_pool_full_times_out_in_time() {
@@ -185,7 +185,7 @@ fn a_run_with_one_second_left_that_finds_the_pool_full_times_out_in_time() {
     assert!(matches!(refused, Error::Timeout(_)), "{refused:?}");
     assert!(refused.is_transient(), "{refused:?}");
     assert!(
-        took >= Duration::from_millis(900) && took < Duration::from_secs(1) + MARGIN,
+        took >= Duration::from_millis(900) && took < Duration::from_secs(1) + RUN_GRACE + MARGIN,
         "refused after {took:?}: the run's 1 s, not the slow calls' {slow_for:?}"
     );
     let said = refused.to_string();
@@ -253,7 +253,8 @@ fn the_wait_for_a_connection_is_bounded_by_the_call_deadline() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A run with 1 s left whose peer is silent gets `Timeout` within 1 s and a margin, not at the
+/// A run with 1 s left whose peer is silent gets `Timeout` within 1 s, the [`RUN_GRACE`] and a
+/// margin, not at the
 /// connection's 300 s: the run's time left bounds the exchange's I/O.
 #[test]
 fn a_run_with_one_second_left_whose_peer_is_silent_times_out_in_time() {
@@ -273,7 +274,7 @@ fn a_run_with_one_second_left_whose_peer_is_silent_times_out_in_time() {
     let took = start.elapsed();
     assert!(matches!(refused, Error::Timeout(_)), "{refused:?}");
     assert!(
-        took >= Duration::from_millis(900) && took < Duration::from_secs(1) + MARGIN,
+        took >= Duration::from_millis(900) && took < Duration::from_secs(1) + RUN_GRACE + MARGIN,
         "refused after {took:?}, not at {DEFAULT_TIMEOUT:?}"
     );
     let said = refused.to_string();
@@ -292,21 +293,38 @@ fn a_run_with_one_second_left_whose_peer_is_silent_times_out_in_time() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A run whose time is already gone is refused before anything is sent.
+/// A run whose time is already gone still reaches the peer, which is told so and answers
+/// (as `crates/ikigai-cli/tests/prefer_run_context.rs` pins through a door); a silent peer
+/// costs such a run only [`RUN_GRACE`].
 #[test]
-fn a_run_with_no_time_left_sends_nothing() {
-    let path = socket("spent");
-    let calls = older_peer(&path, PROTOCOL_VERSION, Some(Duration::ZERO));
-    let client = connect(&path).unwrap();
+fn a_run_with_no_time_left_is_answered_by_the_peer_or_costs_only_the_grace() {
     let spent = RunContext {
         retries: None,
         time_left: Some(Duration::ZERO),
     };
+    let path = socket("spent");
+    let calls = older_peer(&path, PROTOCOL_VERSION, Some(Duration::ZERO));
+    let client = connect(&path).unwrap();
+    let (answer, _) = client
+        .issue_as_in_run(source("urn:test:anything"), &Capability::root(), &spent)
+        .expect("the peer answers a spent run");
+    assert_eq!(answer.bytes, b"from an older peer");
+    assert_eq!(
+        calls.recv_timeout(Duration::from_secs(5)),
+        Ok((PROTOCOL_VERSION, "IssueWith"))
+    );
+    let _ = std::fs::remove_file(&path);
+
+    let path = socket("spent-silent");
+    let _calls = older_peer(&path, PROTOCOL_VERSION, None);
+    let client = connect(&path).unwrap();
+    let start = now();
     let refused = client
         .issue_as_in_run(source("urn:test:anything"), &Capability::root(), &spent)
-        .expect_err("no time left");
+        .expect_err("a silent peer does not answer");
+    let took = start.elapsed();
     assert!(matches!(refused, Error::Timeout(_)), "{refused:?}");
-    assert!(calls.recv_timeout(Duration::from_millis(300)).is_err());
+    assert!(took < RUN_GRACE + MARGIN, "{took:?}");
     let _ = std::fs::remove_file(&path);
 }
 
@@ -369,7 +387,7 @@ fn older_peers_answer_on_every_pooled_connection() {
         let took = start.elapsed();
         assert!(matches!(refused, Error::Timeout(_)), "{refused:?}");
         assert!(
-            took < Duration::from_secs(1) + MARGIN,
+            took < Duration::from_secs(1) + RUN_GRACE + MARGIN,
             "v{version}: the run's time left bounds the call locally, in {took:?}"
         );
         let _ = std::fs::remove_file(&path);

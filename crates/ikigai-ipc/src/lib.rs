@@ -1002,6 +1002,11 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// deep federation raises `describe.timeout` at the outermost kernel.
 pub const DEFAULT_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long past a run's time left a call through this transport still waits: room for the
+/// peer's answer at that instant (it is sent the same time left) to cross back. See the
+/// private `Deadline::for_call`.
+pub const RUN_GRACE: Duration = Duration::from_millis(250);
+
 /// Connect to a kernel server listening on `path`, with the default I/O timeout.
 pub fn connect(path: &Path) -> io::Result<IpcResolver> {
     connect_as(path, HelloMode::Verbatim)
@@ -1359,22 +1364,46 @@ impl Deadline {
     /// The deadline of one call: the smaller of its own `bound` (the call or describe
     /// deadline) and `run_left`, the time the caller's run has left (ledger #5603). The run's
     /// time bounds the wait for a connection and every read and write, so a run that has 1 s
-    /// left is answered within 1 s even when the peer is silent or every connection is busy.
-    /// `None` when there is neither.
+    /// left is answered within about 1 s even when the peer is silent or every connection is
+    /// busy. `None` when there is neither.
+    ///
+    /// ★ The run's side gets [`RUN_GRACE`] on top, never past the call's own bound. The peer
+    /// is sent the same time left (`IssueWith`) and answers at it, with its own typed
+    /// `timeout` or with what it had; a local bound at exactly that instant would cut that
+    /// answer off in transit and report a bare cancel instead. So a spent run still reaches
+    /// the peer and is answered by it, as it was before the pool
+    /// (`crates/ikigai-cli/tests/prefer_run_context.rs`), and a silent peer costs the run's
+    /// time left and the grace, not the call deadline.
     fn for_call(
         bound: Option<Duration>,
         run_left: Option<Duration>,
         describing: bool,
     ) -> Option<Self> {
-        let (bound, by_run) = match (bound, run_left) {
-            (Some(bound), Some(left)) if left < bound => (left, true),
-            (Some(bound), _) => (bound, false),
-            (None, Some(left)) => (left, true),
-            (None, None) => return None,
-        };
-        let mut deadline = Deadline::new(bound, describing);
-        deadline.by_run = by_run;
-        Some(deadline)
+        match (bound, run_left) {
+            (Some(bound), Some(left)) if left < bound => Some(Deadline::for_run(
+                left,
+                left.saturating_add(RUN_GRACE).min(bound),
+                describing,
+            )),
+            (Some(bound), _) => Some(Deadline::new(bound, describing)),
+            (None, Some(left)) => Some(Deadline::for_run(
+                left,
+                left.saturating_add(RUN_GRACE),
+                describing,
+            )),
+            (None, None) => None,
+        }
+    }
+
+    /// A deadline set by a run with `left`, ending `patience` from now.
+    fn for_run(left: Duration, patience: Duration, describing: bool) -> Self {
+        Deadline {
+            until: now() + patience,
+            bound: left,
+            describing,
+            by_run: true,
+            capped: std::cell::Cell::new(false),
+        }
     }
 
     /// The timeout the next blocking operation runs under: the smaller of `standing` and the

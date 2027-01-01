@@ -10,11 +10,13 @@ a pool of up to 16 connections (`DEFAULT_CONNECTIONS`, set with
 `IpcResolver::with_connections`; the host config's `mount.connections` is build item 3). A call
 that finds all of them busy waits for one, no longer than its call deadline and its run's time
 left, and then gets a transient `timeout` that says the connections were busy and nothing was
-sent. The run's time left now also bounds the dial and every read and write of the exchange, so a
-run with 1 s left whose peer is silent gets `timeout` after 1 s, not 300 s. The same holds for
+sent. The run's time left now also bounds the dial and every read and write of the exchange,
+with a 250 ms grace (`RUN_GRACE`) so the peer's own answer at that instant still comes back. A run
+with 1 s left whose peer is silent gets `timeout` after about 1.25 s, not 300 s, and a spent run
+is still sent and answered by the peer, as before. The same holds for
 the wait, the dial and the head of a streamed call. No wire change: each connection says its own
 hello, so v7 and v8 peers are met at their own version on every connection. Additive to
-ikigai-ipc's API (`DEFAULT_CONNECTIONS`, `with_connections`, `connections`).
+ikigai-ipc's API (`DEFAULT_CONNECTIONS`, `RUN_GRACE`, `with_connections`, `connections`).
 
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
