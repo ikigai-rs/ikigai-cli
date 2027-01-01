@@ -835,3 +835,74 @@ fn a_streamed_call_with_the_longest_time_left_does_not_panic() {
     assert_eq!(body, b"fast");
     let _ = std::fs::remove_file(&path);
 }
+
+/// A reply over the frame size limit leaves the stream mid-frame: its connection is closed,
+/// not given back to the pool.
+#[test]
+fn a_reply_over_the_size_limit_closes_its_connection() {
+    let path = socket("oversize");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            let mut s = &stream;
+            let _ = read_frame(&mut s);
+            let answer = Hello {
+                version: PROTOCOL_VERSION,
+                mode: HelloMode::Verbatim,
+            };
+            let _ = write_hello(&mut s, &answer);
+            let _ = read_frame(&mut s);
+            // A length past `MAX_FRAME`, and nothing after it.
+            let _ = io::Write::write_all(&mut s, &u32::MAX.to_be_bytes());
+            held.push(stream);
+        }
+    });
+    let client = connect(&path).unwrap();
+    assert_eq!(client.pool.counts(), (1, 1), "the dialed connection, idle");
+    client
+        .issue_as_within(
+            source("urn:test:anything"),
+            &Capability::root(),
+            Duration::from_secs(5),
+        )
+        .expect_err("a reply over the size limit is refused");
+    assert_eq!(
+        client.pool.counts(),
+        (0, 0),
+        "(idle, taken): closed, place freed"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A panic in the caller's upload reader closes the connection the call held.
+#[test]
+fn a_panic_in_the_upload_reader_closes_its_connection() {
+    struct Panics;
+    impl io::Read for Panics {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("the caller's upload reader panics");
+        }
+    }
+    let path = socket("upload-panic");
+    serve_capped(&path, Duration::ZERO, MAX_CONNECTIONS);
+    let client = connect(&path).unwrap();
+    assert_eq!(client.pool.counts(), (1, 1), "the dialed connection, idle");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut body = Panics;
+        let _ = client.issue_streamed(
+            source("urn:test:fast"),
+            &Capability::root(),
+            &RunContext::default(),
+            Some(Upload::content(&mut body)),
+        );
+    }));
+    assert!(panicked.is_err(), "the reader's panic reaches the caller");
+    assert_eq!(
+        client.pool.counts(),
+        (0, 0),
+        "(idle, taken): closed, place freed"
+    );
+    let _ = std::fs::remove_file(&path);
+}
