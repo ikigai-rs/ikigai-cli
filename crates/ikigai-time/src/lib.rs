@@ -15,7 +15,7 @@
 //!
 //! The job registry surfaces through three resources the host mounts:
 //! - `source urn:time:schedule target=<iri> every=<dur>` (or `after=<dur>` for a
-//!   one-shot, `method=<verb>` to pick the verb, `timeout=<dur>` to override the
+//!   one-shot, `at=`/`cron=` with `zone=` for a local time (below), `method=<verb>` to pick the verb, `timeout=<dur>` to override the
 //!   one-minute awake-time deadline) — registers a job, returns its id;
 //! - `source urn:time:cancel id=<n>` — stops a job (or `id=all` for every
 //!   non-persistent job, or `target=<iri>` for every job firing that resource);
@@ -23,9 +23,32 @@
 //!   output), which the Control page composes alongside the scheduler and cache;
 //!   `as=text/turtle` states it as a graph, each job a node with its next run due.
 //!
-//! `every=`/`after=` take a simple duration today (`500ms`, `1s`, `10s`, `1m`, `2h`).
-//! [`Schedule`] is an enum so a cron-expression variant can slot in later (parsed by
-//! a wasm-friendly crate) without changing the registry or the resources.
+//! `every=`/`after=` take a simple duration (`500ms`, `1s`, `10s`, `1m`, `2h`).
+//!
+//! ## Wall-clock jobs: `at=` and `cron=` (ledger #4518)
+//!
+//! Beside `every=` and `after=`, `urn:time:schedule` takes two ways to say when at a LOCAL
+//! time in a named IANA zone; exactly one of the four is given, and none or two is refused
+//! by name:
+//! - `at=2027-02-01T09:00 zone=America/New_York` runs once. An `at=` with its own offset or
+//!   `Z` (`2027-02-01T09:00-05:00`) needs no zone. One already past when it is registered is
+//!   refused, with the time the host believes it is.
+//! - `cron=0 9 * * 1-5 zone=America/New_York` runs by the five standard cron fields, read by
+//!   the [`croner`] crate. A rule with no run in [`CRON_HORIZON_YEARS`] (`0 0 31 2 *`) is
+//!   refused when it is registered.
+//!
+//! Each run is a local time placed in its zone by ikigai-tz's
+//! [`resolve_local`](ikigai_tz::expand::resolve_local): a time the clock skips runs at the
+//! instant that names (02:30 on a New York spring-forward day runs at 03:30 EDT), and a time
+//! that happens twice runs ONCE, the first time. The next run is worked out from the wall
+//! clock each time, never by adding a day. The timer polls every [`WALL_CLOCK_POLL`] rather
+//! than sleeping until the run, so a clock set back or forward while a job waits still runs
+//! it at its local time, once. `missed=run` runs a run missed while the machine slept (noticed
+//! more than [`MISSED_GRACE`] late) once on waking, however many were missed; `missed=skip`
+//! waits for the next. The default is `skip` for `cron=` and `run` for `at=`.
+//!
+//! **Jobs live in memory.** A host that restarts has lost every job, wall-clock ones
+//! included; a "missed" run is one missed while the host was running but asleep.
 //!
 //! ## Authority
 //!
@@ -63,6 +86,10 @@ use ikigai_core::{
     FnEndpoint, Invocation, Iri, ReprType, Representation, Request, Time, Verb,
 };
 use ikigai_resolve::Resolver;
+
+mod wall;
+use wall::{to_time, to_utc};
+pub use wall::{Missed, WallClock, CRON_HORIZON_YEARS, MISSED_GRACE, WALL_CLOCK_POLL};
 
 /// Register a job on `urn:time:schedule`. The job itself fires under the scheduler's own
 /// capability; this token gates only the act of adding a timer to the host.
@@ -116,20 +143,27 @@ const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 /// wire carries; the summary carries the grammar (conformance PENDING #14/#15).
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 
-/// When a job fires. Today only a fixed interval; a `Cron(..)` variant (parsed by a
-/// wasm-friendly cron crate) is the planned extension — the registry only needs the
-/// next interval, so adding it won't disturb anything here.
+/// When a job fires: a fixed interval (`every=`/`after=`), or a local wall time in a zone
+/// (`at=` once, `cron=` by rule; see [`WallClock`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Schedule {
-    /// Fire every `Duration`.
+    /// Fire every `Duration` (or once after it, for a one-shot).
     Every(Duration),
+    /// Fire at a local wall time, placed in its zone afresh for every run (ledger #4518).
+    /// Its `recurring` is the rule's own: an `at=` runs once and a `cron=` recurs, whatever
+    /// the caller passes.
+    WallClock(WallClock),
 }
 
 impl Schedule {
-    /// The delay until the next (or only) fire.
+    /// The interval the timer backend is started with: the delay until the next (or only)
+    /// fire of an [`Every`](Schedule::Every), and [`WALL_CLOCK_POLL`] for a
+    /// [`WallClock`](Schedule::WallClock) job, whose timer wakes to compare the wall clock
+    /// with the run it waits for.
     pub fn interval(&self) -> Duration {
         match self {
             Schedule::Every(d) => *d,
+            Schedule::WallClock(_) => WALL_CLOCK_POLL,
         }
     }
 }
@@ -239,15 +273,16 @@ fn fmt_duration(d: Duration) -> String {
 
 /// A handle to a running timer; calling [`TimerHandle::cancel`] (or dropping it)
 /// stops future ticks.
+#[derive(Clone)]
 pub struct TimerHandle {
-    cancel: Box<dyn Fn() + Send + Sync>,
+    cancel: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl TimerHandle {
     /// Build a handle from a cancel closure.
     pub fn new(cancel: impl Fn() + Send + Sync + 'static) -> Self {
         TimerHandle {
-            cancel: Box::new(cancel),
+            cancel: Arc::new(cancel),
         }
     }
 
@@ -315,6 +350,10 @@ struct JobRecord {
     capability: Capability,
     runs: u64,
     last_output: String,
+    /// A wall-clock job's next run, worked out from the wall clock when it was scheduled and
+    /// again at each run; `None` once it has nothing left to run (an `at=` that ran or was
+    /// skipped). Always `None` for an `every=`/`after=` job.
+    due: Option<Time>,
     /// When this job was scheduled, on the same injected [`Clock`] as `last_run`: what a job
     /// that has not run yet is due from.
     scheduled_at: Time,
@@ -606,6 +645,16 @@ impl JobRegistry {
         }
         // Stamp before locking, as `fire` does: the clock is host-injected code.
         let scheduled_at = self.clock.now();
+        // A wall-clock job's first run is placed now, from the wall clock; one with no run
+        // ahead of it (an `at=` already past, a `cron=` rule that never runs) is refused.
+        let (due, recurring) = match &schedule {
+            Schedule::Every(_) => (None, recurring),
+            Schedule::WallClock(wall) => match wall.next_after(to_utc(scheduled_at)) {
+                Some(first) => (Some(to_time(first)), !wall.is_once()),
+                None => return Err(no_run_ahead(wall, scheduled_at)),
+            },
+        };
+        let wall_clock = due.is_some();
         // Reserve an id and grab the backend handle under a *short* lock, then release
         // it before calling into the backend. `start()` runs injected code that ticks
         // out of band, and every tick re-acquires this same lock in `fire()`; holding
@@ -625,13 +674,19 @@ impl JobRegistry {
         // outcome. `fire` reads the job's target, verb and authority from its RECORD under a
         // short lock and resolves with the lock released, so a slow resolve never holds it.
         let reg = self.clone();
-        let on_tick: Arc<dyn Fn() + Send + Sync> = Arc::new(move || reg.fire(id));
+        let on_tick: Arc<dyn Fn() + Send + Sync> = if wall_clock {
+            Arc::new(move || reg.wall_tick(id))
+        } else {
+            Arc::new(move || reg.fire(id))
+        };
 
         // Start the timer with the lock released. A tick that somehow fires before we
         // insert the record below finds no job and is dropped (benign — it has no recorded
         // authority to fire under); real backends wait a full interval first, so this
         // window never matters in practice.
-        let handle = backend.start(schedule.interval(), recurring, on_tick);
+        // A wall-clock job's timer POLLS (recurring, at `WALL_CLOCK_POLL`) even for a once-only
+        // `at=`: its tick decides from the wall clock whether the run is due.
+        let handle = backend.start(schedule.interval(), recurring || wall_clock, on_tick);
 
         self.inner.lock().expect("time registry lock").jobs.insert(
             id,
@@ -646,6 +701,7 @@ impl JobRegistry {
                 capability,
                 runs: 0,
                 last_output: String::new(),
+                due,
                 scheduled_at,
                 last_run: None,
                 asleep_at_last_run: None,
@@ -772,6 +828,50 @@ impl JobRegistry {
             handle.cancel();
         }
         handles.len()
+    }
+
+    /// One poll of a wall-clock job's timer. Nothing happens until the wall clock reaches the
+    /// run it waits for, so a clock that is set back or forward while it waits still runs it
+    /// at its local time. At the run, the NEXT run is worked out from the wall clock (never by
+    /// adding a day), strictly after both this run and now, so a run happens once however
+    /// the clock moves afterwards.
+    ///
+    /// A run noticed more than [`MISSED_GRACE`] late was missed (the machine slept, or the
+    /// host was not running): `missed=run` runs it once, however many were missed, and
+    /// `missed=skip` records the skip and waits for the next.
+    fn wall_tick(&self, id: u64) {
+        // The clock is host code: read it before locking, as `fire` does.
+        let now = self.clock.now();
+        let (run, finished) = {
+            let mut inner = self.inner.lock().expect("time registry lock");
+            let Some(job) = inner.jobs.get_mut(&id) else {
+                return;
+            };
+            let (Schedule::WallClock(wall), Some(due)) = (&job.schedule, job.due) else {
+                return;
+            };
+            if now < due {
+                return;
+            }
+            let late = Duration::from_millis(now.as_millis() - due.as_millis());
+            let run = late <= MISSED_GRACE || wall.missed() == Missed::Run;
+            let next = wall.next_after(to_utc(now.max(due)));
+            if !run {
+                job.last_output = format!(
+                    "skipped the run due {}: missed while this host was not running (missed=skip)",
+                    wall.show(to_utc(due))
+                );
+            }
+            job.due = next.map(to_time);
+            (run, next.is_none().then(|| job.handle.clone()))
+        };
+        if run {
+            self.fire(id);
+        }
+        // Nothing left to run: stop polling. Host code, so with the lock released.
+        if let Some(handle) = finished {
+            handle.cancel();
+        }
     }
 
     /// Fire one tick of a job: resolve its request and fold the outcome into the
@@ -955,6 +1055,17 @@ impl JobRegistry {
         elapsed.saturating_sub(discount)
     }
 
+    /// A wall-clock job's next run, or `None` for a job with none ahead (or an
+    /// `every=`/`after=` job, or no such job).
+    pub fn next_run(&self, id: u64) -> Option<Time> {
+        self.inner
+            .lock()
+            .expect("time registry lock")
+            .jobs
+            .get(&id)
+            .and_then(|job| job.due)
+    }
+
     /// A machine-readable snapshot of every job's liveness, for a health report.
     ///
     /// Deliberately reports FACTS, not a verdict: how often the job is meant to run, how
@@ -987,7 +1098,11 @@ impl JobRegistry {
                 JobHealth {
                     id: job.id,
                     target: job.target.clone(),
-                    interval: job.schedule.interval(),
+                    interval: match (&job.schedule, job.due) {
+                        (Schedule::WallClock(wall), Some(due)) => wall.cadence_from(to_utc(due)),
+                        (Schedule::WallClock(_), None) => Duration::ZERO,
+                        (Schedule::Every(d), _) => *d,
+                    },
                     recurring: job.recurring,
                     persistent: job.persistent,
                     runs: job.runs,
@@ -1015,16 +1130,36 @@ impl JobRegistry {
         for job in inner.jobs.values() {
             let when = if job.recurring { "every" } else { "after" };
             let tag = if job.persistent { "  (persistent)" } else { "" };
-            s.push_str(&format!(
-                "  #{}  {} {}  {} {}  runs {}{}\n",
-                job.id,
-                verb_label(job.verb),
-                job.target,
-                when,
-                fmt_duration(job.schedule.interval()),
-                job.runs,
-                tag,
-            ));
+            if let Schedule::WallClock(wall) = &job.schedule {
+                let next = job
+                    .due
+                    .map(|due| wall.show(to_utc(due)))
+                    .unwrap_or_else(|| "none".to_string());
+                s.push_str(&format!(
+                    "  #{}  {} {}  {} {}{}  next {}  missed={}  runs {}{}\n",
+                    job.id,
+                    verb_label(job.verb),
+                    job.target,
+                    wall.kind(),
+                    wall.rule(),
+                    wall.zone_suffix(),
+                    next,
+                    wall.missed().label(),
+                    job.runs,
+                    tag,
+                ));
+            } else {
+                s.push_str(&format!(
+                    "  #{}  {} {}  {} {}  runs {}{}\n",
+                    job.id,
+                    verb_label(job.verb),
+                    job.target,
+                    when,
+                    fmt_duration(job.schedule.interval()),
+                    job.runs,
+                    tag,
+                ));
+            }
             // Never run: no line, as before — nothing to show or to withhold.
             if !job.last_output.is_empty() {
                 let last = if covers(caller, &job.capability) {
@@ -1073,15 +1208,34 @@ impl JobRegistry {
                 "\n<{JOB_NODE}{id}> a ik:Job ;\n    \
                  ik:jobId \"{id}\"^^xsd:nonNegativeInteger ;\n    \
                  ik:verb \"{verb}\" ;\n    \
-                 ik:jobTarget <{target}> ;\n    \
-                 ik:interval \"{interval}\"^^xsd:duration ;\n    \
-                 ik:recurring \"{recurring}\"^^xsd:boolean ;\n    \
-                 ik:persistent \"{persistent}\"^^xsd:boolean ;\n    \
-                 ik:runs \"{runs}\"^^xsd:nonNegativeInteger",
+                 ik:jobTarget <{target}> ;\n    ",
                 id = job.id,
                 verb = verb_name(job.verb),
                 target = escape_iri_fragment(&job.target),
-                interval = xsd_duration(interval),
+            ));
+            // A wall-clock job states its rule, zone and `missed=` policy in place of a fixed
+            // interval; an `every=`/`after=` job's triples are exactly as before.
+            match &job.schedule {
+                Schedule::Every(_) => out.push_str(&format!(
+                    "ik:interval \"{}\"^^xsd:duration ;\n    ",
+                    xsd_duration(interval)
+                )),
+                Schedule::WallClock(wall) => {
+                    out.push_str(&format!(
+                        "ik:{} \"{}\" ;\n    ",
+                        wall.kind(),
+                        turtle_literal(wall.rule())
+                    ));
+                    if let Some(zone) = wall.zone() {
+                        out.push_str(&format!("ik:zone \"{}\" ;\n    ", zone.name()));
+                    }
+                    out.push_str(&format!("ik:missed \"{}\" ;\n    ", wall.missed().label()));
+                }
+            }
+            out.push_str(&format!(
+                "ik:recurring \"{recurring}\"^^xsd:boolean ;\n    \
+                 ik:persistent \"{persistent}\"^^xsd:boolean ;\n    \
+                 ik:runs \"{runs}\"^^xsd:nonNegativeInteger",
                 recurring = job.recurring,
                 persistent = job.persistent,
                 runs = job.runs,
@@ -1092,7 +1246,15 @@ impl JobRegistry {
                     xsd_date_time(at)
                 ));
             }
-            if job.recurring || job.runs == 0 {
+            if let Schedule::WallClock(wall) = &job.schedule {
+                // The next run as the job's zone reads it, with its offset.
+                if let Some(due) = job.due {
+                    out.push_str(&format!(
+                        " ;\n    ik:nextRunAt \"{}\"^^xsd:dateTime",
+                        wall.show(to_utc(due))
+                    ));
+                }
+            } else if job.recurring || job.runs == 0 {
                 let from = job.last_run.unwrap_or(job.scheduled_at);
                 let millis = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
                 out.push_str(&format!(
@@ -1185,6 +1347,28 @@ fn turtle_literal(text: &str) -> String {
     out
 }
 
+/// Why a wall-clock schedule has no run ahead of `now`, in a sentence that states the time
+/// the host believes it is: an `at=` already past, or a `cron=` rule that never runs.
+fn no_run_ahead(wall: &WallClock, now: Time) -> String {
+    let now = wall.show(to_utc(now));
+    if wall.is_once() {
+        let at = wall
+            .next_after(chrono::DateTime::<chrono::Utc>::MIN_UTC)
+            .map(|at| format!(" ({})", wall.show(at)))
+            .unwrap_or_default();
+        format!(
+            "at={}{at} is already past: this host's clock reads {now}",
+            wall.rule()
+        )
+    } else {
+        format!(
+            "cron={} has no run in the {CRON_HORIZON_YEARS} years from {now} (a date that \
+             never comes, such as 31 February?)",
+            wall.rule()
+        )
+    }
+}
+
 /// What a kernel-facing cancel of one job id did.
 enum CancelOutcome {
     Cancelled,
@@ -1250,16 +1434,68 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                 let target = inv.inline_str("target")?;
                 let every = optional_duration(inv, "every", parse_schedule)?;
                 let after = optional_duration(inv, "after", parse_schedule)?;
+                let at = inv.optional_str("at")?;
+                let cron = inv.optional_str("cron")?;
+                let zone = inv.optional_str("zone")?;
+                let missed = inv.optional_str("missed")?;
+                // Exactly one of the four ways to say when; none or two is refused by name.
+                let given: Vec<&str> = [
+                    ("every", every.is_some()),
+                    ("after", after.is_some()),
+                    ("at", at.is_some()),
+                    ("cron", cron.is_some()),
+                ]
+                .into_iter()
+                .filter_map(|(name, present)| present.then_some(name))
+                .collect();
+                if given.len() > 1 {
+                    return Err(Error::InvalidArgument {
+                        name: given[1].to_string(),
+                        detail: format!(
+                            "give exactly one of every=, after=, at= or cron=; this call gave {}",
+                            given.iter().map(|n| format!("{n}=")).collect::<Vec<_>>().join(" and ")
+                        ),
+                    });
+                }
+                if every.is_some() || after.is_some() {
+                    for (name, value) in [("zone", zone), ("missed", missed)] {
+                        if value.is_some() {
+                            return Err(Error::InvalidArgument {
+                                name: name.to_string(),
+                                detail: format!(
+                                    "{name}= applies to at= and cron= only, not to every= or after="
+                                ),
+                            });
+                        }
+                    }
+                }
                 let (schedule, recurring) = if let Some(every) = every {
                     (every, true)
                 } else if let Some(after) = after {
                     (after, false)
+                } else if let Some(at) = at {
+                    (Schedule::WallClock(WallClock::at(at, zone, missed)?), false)
+                } else if let Some(cron) = cron {
+                    (Schedule::WallClock(WallClock::cron(cron, zone, missed)?), true)
                 } else {
                     return Err(Error::Endpoint(
-                        "urn:time:schedule needs every=<dur> (recurring) or after=<dur> (one-shot), e.g. every=1s"
+                        "urn:time:schedule needs one of every=<dur> (recurring), after=<dur> \
+                         (one-shot), at=<time> with zone=<zone> (once) or cron=<five fields> \
+                         with zone=<zone>, e.g. every=1s"
                             .to_string(),
                     ));
                 };
+                // A wall-clock schedule with no run ahead is a malformed time or rule, refused
+                // by its name, with the time this host believes it is.
+                if let Schedule::WallClock(wall) = &schedule {
+                    let now = schedule_reg.clock.now();
+                    if wall.next_after(to_utc(now)).is_none() {
+                        return Err(Error::InvalidArgument {
+                            name: wall.kind().to_string(),
+                            detail: no_run_ahead(wall, now),
+                        });
+                    }
+                }
                 let timeout = optional_duration(inv, "timeout", parse_duration)?
                     .unwrap_or(DEFAULT_JOB_TIMEOUT);
                 let verb = inv.optional_str("method")?
@@ -1274,6 +1510,10 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                         detail: format!("expected a resource IRI: {e}"),
                     })?;
                 let interval = schedule.interval();
+                let wall = match &schedule {
+                    Schedule::WallClock(wall) => Some(wall.clone()),
+                    Schedule::Every(_) => None,
+                };
                 // The job fires under THIS invocation's capability — the caller's own, as the
                 // kernel handed it here — clamped to the registry's ceiling at every tick.
                 let id = schedule_reg
@@ -1286,6 +1526,20 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                         timeout,
                     )
                     .map_err(Error::Endpoint)?;
+                if let Some(wall) = wall {
+                    let next = schedule_reg
+                        .next_run(id)
+                        .map(|due| wall.show(to_utc(due)))
+                        .unwrap_or_else(|| "none".to_string());
+                    return Ok(text(format!(
+                        "scheduled job #{id}: {} {target} {} {}{}, next {next}, missed={}\n",
+                        verb_label(verb),
+                        wall.kind(),
+                        wall.rule(),
+                        wall.zone_suffix(),
+                        wall.missed().label(),
+                    )));
+                }
                 let when = if recurring { "every" } else { "after" };
                 Ok(text(format!(
                     "scheduled job #{id}: {} {target} {when} {}\n",
@@ -1298,9 +1552,15 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                     .title("Schedule a timed request")
                     .summary(
                         "Register a job that fires a resource-request on a timer, under the \
-                         caller's own capability. every=<dur> recurs; after=<dur> is one-shot; \
-                         method=<verb> picks the verb. timeout=<dur> bounds each attempt \
-                         in awake time (default 1m on native hosts).",
+                         caller's own capability. Exactly one of: every=<dur> recurs; \
+                         after=<dur> is one-shot; at=<time> runs once at a local time in \
+                         zone=<IANA zone>; cron=<five fields> runs by rule in zone=. A time \
+                         the clock skips runs at the instant after the gap; a time that \
+                         happens twice runs once, the first time. missed=run|skip says what a \
+                         run missed while the host slept does (default skip for cron=, run \
+                         for at=). method=<verb> picks the verb. timeout=<dur> bounds each \
+                         attempt in awake time (default 1m on native hosts). Jobs live in \
+                         memory only: a host that restarts has lost them.",
                     )
                     .verb(Verb::Source)
                     .requires(CAP_SCHEDULE)
@@ -1317,6 +1577,31 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                         ArgSpec::new("after")
                             .summary("one-shot delay, e.g. 5s")
                             .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("at")
+                            .summary("once, at a local time: 2027-02-01T09:00 with zone=, or with its own offset (2027-02-01T09:00-05:00, ...Z); a time already past is refused")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("cron")
+                            .summary("the five standard cron fields, e.g. 0 9 * * 1-5, in zone=; a rule that never runs is refused")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("zone")
+                            .summary("the IANA zone at= and cron= are local to, e.g. America/New_York")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("missed")
+                            .summary("a run missed while the host slept: run (once on waking) or skip (wait for the next); default skip for cron=, run for at=")
+                            .class(XSD_STRING)
+                            .one_of(["run", "skip"])
                             .optional(),
                     )
                     .input(
@@ -1441,7 +1726,8 @@ pub fn space(registry: JobRegistry) -> EndpointSpace {
                 Description::new("time-jobs")
                     .title("Scheduled timed jobs")
                     .summary(
-                        "The live list of time-transport jobs: target, interval, runs, and last \
+                        "The live list of time-transport jobs: target, interval (for an at= or \
+                         cron= job, its rule, zone and next run with its offset), runs, and last \
                          output where the caller's capability covers the job's. The Turtle face \
                          states the list as one ik:JobList and each job as an ik:Job node \
                          (urn:ikigai:time:job:{id}) with its target, interval, run count, and \
@@ -2973,5 +3259,424 @@ mod tests {
             turtle_literal(r#"x" ; ik:evil "y\"#),
             r#"x\" ; ik:evil \"y\\"#
         );
+    }
+
+    // ── Wall-clock jobs: at= and cron= in a zone (ledger #4518) ──
+    //
+    // Driven on the injected clock (`FixedClock`) and the injected timer (`ManualBackend`):
+    // the test moves the clock and delivers the timer's polls itself, and nothing sleeps.
+
+    /// Milliseconds since the epoch for a UTC wall time.
+    fn ms(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> u64 {
+        use chrono::TimeZone;
+        chrono::Utc
+            .with_ymd_and_hms(y, mo, d, h, mi, s)
+            .unwrap()
+            .timestamp_millis() as u64
+    }
+
+    /// A registry on a clock the test sets, a manual timer, and a kernel with `urn:x`.
+    fn wall_fixture(
+        start: u64,
+    ) -> (
+        Arc<AtomicU64>,
+        Arc<ManualBackend>,
+        JobRegistry,
+        Arc<ikigai_core::Kernel>,
+        Arc<AtomicU64>,
+    ) {
+        let millis = Arc::new(AtomicU64::new(start));
+        let backend = Arc::new(ManualBackend::default());
+        let reg = JobRegistry::new(backend.clone(), Arc::new(FixedClock(Arc::clone(&millis))));
+        let entered = Arc::new(AtomicU64::new(0));
+        let kernel = kernel_with_time(&reg, Arc::clone(&entered));
+        (millis, backend, reg, kernel, entered)
+    }
+
+    fn refusal(result: std::result::Result<String, Error>) -> (String, String) {
+        match result {
+            Err(Error::InvalidArgument { name, detail }) => (name, detail),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    /// ★ A clock set forward or back while a job waits: it still runs at 09:00 local, once,
+    /// and the run after it is the next weekday's 09:00, placed from the wall clock.
+    #[test]
+    fn a_cron_job_runs_at_its_local_time_once_however_the_clock_moves() {
+        // Monday 4 January 2027, 08:00 EST.
+        let (millis, backend, reg, kernel, entered) = wall_fixture(ms(2027, 1, 4, 13, 0, 0));
+        let reply = call(
+            &kernel,
+            "urn:time:schedule",
+            &[
+                ("target", "urn:x"),
+                ("cron", "0 9 * * 1-5"),
+                ("zone", "America/New_York"),
+                ("method", "sink"),
+            ],
+            &Capability::root(),
+        )
+        .expect("scheduled");
+        assert_eq!(
+            reply,
+            "scheduled job #1: sink urn:x cron 0 9 * * 1-5 in America/New_York, \
+             next 2027-01-04T09:00:00-05:00, missed=skip\n"
+        );
+        let poll = |at: u64| {
+            millis.store(at, Ordering::SeqCst);
+            backend.fire_all(1);
+            entered.load(Ordering::SeqCst)
+        };
+        assert_eq!(poll(ms(2027, 1, 4, 13, 0, 1)), 0, "08:00: not yet");
+        assert_eq!(poll(ms(2027, 1, 4, 13, 30, 0)), 0, "set forward to 08:30");
+        assert_eq!(poll(ms(2027, 1, 4, 12, 30, 0)), 0, "set back to 07:30");
+        assert_eq!(poll(ms(2027, 1, 4, 14, 0, 0)), 1, "09:00: runs");
+        assert_eq!(poll(ms(2027, 1, 4, 14, 0, 1)), 1, "once");
+        assert_eq!(
+            poll(ms(2027, 1, 4, 13, 59, 0)),
+            1,
+            "set back to 08:59: not again"
+        );
+        assert_eq!(
+            poll(ms(2027, 1, 4, 14, 0, 30)),
+            1,
+            "09:00:30 again: still once"
+        );
+        assert_eq!(
+            reg.next_run(1),
+            Some(Time::from_millis(ms(2027, 1, 5, 14, 0, 0))),
+            "the next run is Tuesday's 09:00"
+        );
+        assert_eq!(poll(ms(2027, 1, 5, 14, 0, 0)), 2, "Tuesday 09:00 runs");
+    }
+
+    /// A cron job's next run across New York's spring-forward is 09:00 EDT, 23 hours after
+    /// 09:00 EST: worked out from the wall clock, not by adding a day.
+    #[test]
+    fn a_cron_job_keeps_its_local_time_across_a_clock_change() {
+        let (millis, backend, reg, kernel, entered) = wall_fixture(ms(2027, 3, 13, 13, 0, 0));
+        call(
+            &kernel,
+            "urn:time:schedule",
+            &[
+                ("target", "urn:x"),
+                ("cron", "0 9 * * *"),
+                ("zone", "America/New_York"),
+                ("method", "sink"),
+            ],
+            &Capability::root(),
+        )
+        .unwrap();
+        millis.store(ms(2027, 3, 13, 14, 0, 0), Ordering::SeqCst);
+        backend.fire_all(1);
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reg.next_run(1),
+            Some(Time::from_millis(ms(2027, 3, 14, 13, 0, 0)))
+        );
+    }
+
+    /// An at= in a spring-forward gap runs at the instant ikigai-tz names; one in a fall-back
+    /// overlap runs once, the first time.
+    #[test]
+    fn an_at_job_in_a_gap_or_an_overlap_runs_once() {
+        let (millis, backend, reg, kernel, entered) = wall_fixture(ms(2027, 3, 1, 0, 0, 0));
+        let reply = call(
+            &kernel,
+            "urn:time:schedule",
+            &[
+                ("target", "urn:x"),
+                ("at", "2027-03-14T02:30"),
+                ("zone", "America/New_York"),
+                ("method", "sink"),
+            ],
+            &Capability::root(),
+        )
+        .unwrap();
+        assert!(reply.contains("next 2027-03-14T03:30:00-04:00"), "{reply}");
+        millis.store(ms(2027, 3, 14, 7, 30, 0), Ordering::SeqCst);
+        backend.fire_all(3);
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        assert_eq!(reg.next_run(1), None, "nothing left to run");
+
+        let reply = call(
+            &kernel,
+            "urn:time:schedule",
+            &[
+                ("target", "urn:x"),
+                ("at", "2027-11-07T01:30"),
+                ("zone", "America/New_York"),
+                ("method", "sink"),
+            ],
+            &Capability::root(),
+        )
+        .unwrap();
+        assert!(reply.contains("next 2027-11-07T01:30:00-04:00"), "{reply}");
+        for at in [ms(2027, 11, 7, 5, 30, 0), ms(2027, 11, 7, 6, 30, 0)] {
+            millis.store(at, Ordering::SeqCst);
+            backend.fire_all(1);
+        }
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            2,
+            "the overlap's 01:30 ran once"
+        );
+    }
+
+    /// Runs missed while the machine slept: a cron job skips them by default and waits for
+    /// the next; with missed=run it runs ONCE on waking however many were missed. An at=
+    /// runs on waking by default, and missed=skip skips it.
+    #[test]
+    fn missed_runs_are_run_once_or_skipped_as_asked() {
+        type Args = &'static [(&'static str, &'static str)];
+        let cases: [(Args, u64, &str); 4] = [
+            (
+                &[("cron", "0 9 * * *")],
+                0,
+                "skipped the run due 2027-01-04T09:00:00-05:00",
+            ),
+            (&[("cron", "0 9 * * *"), ("missed", "run")], 1, "written"),
+            (&[("at", "2027-01-04T09:00")], 1, "written"),
+            (
+                &[("at", "2027-01-04T09:00"), ("missed", "skip")],
+                0,
+                "skipped",
+            ),
+        ];
+        for (args, runs, output) in cases {
+            let (millis, backend, reg, kernel, entered) = wall_fixture(ms(2027, 1, 4, 13, 0, 0));
+            let mut all = vec![
+                ("target", "urn:x"),
+                ("zone", "America/New_York"),
+                ("method", "sink"),
+            ];
+            all.extend_from_slice(args);
+            call(&kernel, "urn:time:schedule", &all, &Capability::root()).unwrap();
+            // The machine slept through three 09:00s and wakes on Thursday at 10:00.
+            millis.store(ms(2027, 1, 7, 15, 0, 0), Ordering::SeqCst);
+            backend.fire_all(3);
+            assert_eq!(entered.load(Ordering::SeqCst), runs, "{args:?}");
+            let health = reg.health();
+            assert!(
+                health[0].last_output.contains(output),
+                "{args:?}: {health:?}"
+            );
+            let next = reg.next_run(1);
+            if args[0].0 == "cron" {
+                assert_eq!(
+                    next,
+                    Some(Time::from_millis(ms(2027, 1, 8, 14, 0, 0))),
+                    "{args:?}: waits for Friday's 09:00"
+                );
+            } else {
+                assert_eq!(next, None, "{args:?}");
+            }
+        }
+    }
+
+    /// An at= already past is refused with the time the host believes it is; an impossible
+    /// cron rule is refused when it is registered. Neither registers a job.
+    #[test]
+    fn a_past_at_and_an_impossible_cron_are_refused_at_registration() {
+        let (_millis, _backend, reg, kernel, _entered) = wall_fixture(ms(2027, 1, 4, 13, 0, 0));
+        let (name, detail) = refusal(call(
+            &kernel,
+            "urn:time:schedule",
+            &[
+                ("target", "urn:x"),
+                ("at", "2027-01-04T07:00"),
+                ("zone", "America/New_York"),
+            ],
+            &Capability::root(),
+        ));
+        assert_eq!(name, "at");
+        assert!(
+            detail.contains("already past: this host's clock reads 2027-01-04T08:00:00-05:00"),
+            "{detail}"
+        );
+        let (name, detail) = refusal(call(
+            &kernel,
+            "urn:time:schedule",
+            &[("target", "urn:x"), ("cron", "0 0 31 2 *"), ("zone", "UTC")],
+            &Capability::root(),
+        ));
+        assert_eq!(name, "cron");
+        assert!(detail.contains("no run in the 10 years"), "{detail}");
+        assert!(reg.health().is_empty());
+        // The host API refuses them too.
+        let never = WallClock::cron("0 0 31 2 *", Some("UTC"), None).unwrap();
+        assert!(reg
+            .schedule(
+                "urn:x".into(),
+                Verb::Source,
+                Schedule::WallClock(never),
+                true,
+                Capability::root()
+            )
+            .is_err());
+    }
+
+    /// Exactly one of every=, after=, at= and cron=: none, or two, is refused by name, and
+    /// zone=/missed= do not apply to every=/after=.
+    #[test]
+    fn exactly_one_way_to_say_when() {
+        let (_millis, _backend, reg, kernel, _entered) = wall_fixture(ms(2027, 1, 4, 13, 0, 0));
+        let none = call(
+            &kernel,
+            "urn:time:schedule",
+            &[("target", "urn:x")],
+            &Capability::root(),
+        );
+        assert!(
+            matches!(&none, Err(Error::Endpoint(m)) if m.contains("every=") && m.contains("after=") && m.contains("at=") && m.contains("cron=")),
+            "{none:?}"
+        );
+        for (args, second) in [
+            (&[("every", "1s"), ("after", "1s")][..], "after"),
+            (&[("every", "1s"), ("at", "2027-02-01T09:00Z")][..], "at"),
+            (
+                &[("at", "2027-02-01T09:00Z"), ("cron", "0 9 * * *")][..],
+                "cron",
+            ),
+            (&[("after", "1s"), ("cron", "0 9 * * *")][..], "cron"),
+        ] {
+            let mut all = vec![("target", "urn:x"), ("zone", "UTC")];
+            all.extend_from_slice(args);
+            let (name, detail) = refusal(call(
+                &kernel,
+                "urn:time:schedule",
+                &all,
+                &Capability::root(),
+            ));
+            assert_eq!(name, second, "{args:?}");
+            assert!(detail.contains("exactly one of"), "{detail}");
+        }
+        for extra in [("zone", "UTC"), ("missed", "run")] {
+            let (name, _) = refusal(call(
+                &kernel,
+                "urn:time:schedule",
+                &[("target", "urn:x"), ("every", "1s"), extra],
+                &Capability::root(),
+            ));
+            assert_eq!(name, extra.0);
+        }
+        assert!(reg.health().is_empty(), "nothing registered");
+    }
+
+    /// `urn:time:jobs` shows a wall-clock job's rule, zone and next run with its offset, as
+    /// text and as Turtle; an every= job's line and triples are unchanged beside it.
+    #[test]
+    fn the_job_list_shows_rule_zone_and_next_run_with_offset() {
+        let (_millis, _backend, _reg, kernel, _entered) = wall_fixture(ms(2027, 1, 4, 13, 0, 0));
+        for args in [
+            &[("every", "1s")][..],
+            &[("cron", "0 9 * * 1-5"), ("zone", "America/New_York")][..],
+            &[("at", "2027-02-01T09:00"), ("zone", "America/Santiago")][..],
+            &[("at", "2027-02-01T14:00Z")][..],
+        ] {
+            let mut all = vec![("target", "urn:x")];
+            all.extend_from_slice(args);
+            call(&kernel, "urn:time:schedule", &all, &Capability::root()).unwrap();
+        }
+        let (_, text) = jobs_face(&kernel, &[], &Capability::root());
+        assert!(
+            text.contains("  #1  source urn:x  every 1s  runs 0\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  #2  source urn:x  cron 0 9 * * 1-5 in America/New_York  \
+                 next 2027-01-04T09:00:00-05:00  missed=skip  runs 0\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  #3  source urn:x  at 2027-02-01T09:00 in America/Santiago  \
+                 next 2027-02-01T09:00:00-03:00  missed=run  runs 0\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  #4  source urn:x  at 2027-02-01T14:00Z  next 2027-02-01T14:00:00+00:00  missed=run  runs 0\n"),
+            "{text}"
+        );
+
+        let (_, ttl) = jobs_face(&kernel, &[("as", "text/turtle")], &Capability::root());
+        assert!(
+            ttl.contains(
+                "<urn:ikigai:time:job:1> a ik:Job ;\n    \
+                 ik:jobId \"1\"^^xsd:nonNegativeInteger ;\n    \
+                 ik:verb \"Source\" ;\n    \
+                 ik:jobTarget <urn:x> ;\n    \
+                 ik:interval \"PT1S\"^^xsd:duration ;\n    \
+                 ik:recurring \"true\"^^xsd:boolean ;\n    \
+                 ik:persistent \"false\"^^xsd:boolean ;\n    \
+                 ik:runs \"0\"^^xsd:nonNegativeInteger ;\n    \
+                 ik:nextRunAt \"2027-01-04T13:00:01Z\"^^xsd:dateTime ."
+            ),
+            "{ttl}"
+        );
+        assert!(
+            ttl.contains(
+                "<urn:ikigai:time:job:2> a ik:Job ;\n    \
+                 ik:jobId \"2\"^^xsd:nonNegativeInteger ;\n    \
+                 ik:verb \"Source\" ;\n    \
+                 ik:jobTarget <urn:x> ;\n    \
+                 ik:cron \"0 9 * * 1-5\" ;\n    \
+                 ik:zone \"America/New_York\" ;\n    \
+                 ik:missed \"skip\" ;\n    \
+                 ik:recurring \"true\"^^xsd:boolean ;\n    \
+                 ik:persistent \"false\"^^xsd:boolean ;\n    \
+                 ik:runs \"0\"^^xsd:nonNegativeInteger ;\n    \
+                 ik:nextRunAt \"2027-01-04T09:00:00-05:00\"^^xsd:dateTime ."
+            ),
+            "{ttl}"
+        );
+        assert!(
+            ttl.contains(
+                "ik:at \"2027-02-01T09:00\" ;\n    \
+                 ik:zone \"America/Santiago\" ;\n    \
+                 ik:missed \"run\" ;\n    \
+                 ik:recurring \"false\"^^xsd:boolean"
+            ),
+            "{ttl}"
+        );
+    }
+
+    /// ★ Ledger #79 for the two new kinds: an at= or cron= job scheduled by a caller that
+    /// cannot Sink `urn:x` is DENIED when it runs (the endpoint never entered), and the same
+    /// job scheduled by a holder of that authority runs.
+    #[test]
+    fn a_wall_clock_job_runs_under_the_scheduler_capability_not_root() {
+        let holder = Capability::scoped([
+            "urn:cap:time:schedule",
+            "urn:cap:time:read",
+            "urn:cap:x:write",
+        ]);
+        for when in [
+            &[("at", "2027-01-04T09:00"), ("zone", "America/New_York")][..],
+            &[("cron", "0 9 * * *"), ("zone", "America/New_York")][..],
+        ] {
+            for (capability, expect_entered) in [(attenuated(), 0), (holder.clone(), 1)] {
+                let (millis, backend, reg, kernel, entered) =
+                    wall_fixture(ms(2027, 1, 4, 13, 0, 0));
+                let mut all = vec![("target", "urn:x"), ("method", "sink")];
+                all.extend_from_slice(when);
+                call(&kernel, "urn:time:schedule", &all, &capability)
+                    .expect("scheduling is within the caller's authority");
+                millis.store(ms(2027, 1, 4, 14, 0, 0), Ordering::SeqCst);
+                backend.fire_all(1);
+                assert_eq!(entered.load(Ordering::SeqCst), expect_entered, "{when:?}");
+                let health = reg.health();
+                assert_eq!(health[0].runs, 1, "{when:?}");
+                if expect_entered == 0 {
+                    assert!(health[0].last_output.contains("denied"), "{health:?}");
+                } else {
+                    assert_eq!(health[0].last_output, "written");
+                }
+            }
+        }
     }
 }
