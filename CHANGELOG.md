@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**Grouped inputs in generated Lisp aliases** (ledger #5737). Scheme and Emacs Lisp aliases
+now take a group's piped member after its required inputs. Pass `#f` in Scheme or `nil` in
+Emacs Lisp for that slot, followed by another group member's name and value, to choose the
+other member. The generated comments and docstrings explain this calling form.
+
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new
