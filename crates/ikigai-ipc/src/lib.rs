@@ -614,6 +614,10 @@ impl Limits {
 
     /// Close a connection silent for `timeout` between calls. Panics on zero, which a socket
     /// cannot take as a timeout.
+    ///
+    /// Keep it at 250 ms or more: a mount takes a connection closed sooner than that after a
+    /// "limit of connections" refusal as this door's own refusal, and may send the call again
+    /// (ledger #5603).
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         assert!(
             !timeout.is_zero(),
@@ -2110,8 +2114,13 @@ enum Behind {
 
 /// Whether the peer closed `stream` behind a refusal as full, waiting no longer than
 /// [`CLOSE_GRACE`] or what is left of `deadline` (ledger #5603, third round). Anything but a
-/// clean close is not certain, and a call is sent again only when it is certain that the
-/// peer's own door refused it: a Sink or a Delete must never run twice.
+/// clean close is not taken for the peer's own door, and the call is not sent again: a Sink or
+/// a Delete must not run twice.
+///
+/// ⚠ A close is strong evidence, not proof. Every ikigai server keeps a connection open after
+/// it answers, so none that ran the call closes this soon. A proxy that closes after each
+/// answer, or a server with an idle limit under [`CLOSE_GRACE`], would look like a full door.
+/// Only a mark on the wire for the door's own refusal would settle it.
 fn closed_behind(
     stream: &UnixStream,
     standing: Option<Duration>,

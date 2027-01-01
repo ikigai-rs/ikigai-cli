@@ -1025,8 +1025,9 @@ fn is_full_door(error: &Error) -> bool {
 
 /// The reproduced case: A mounts B, B's endpoint records the call and then reads from C, whose
 /// door is full, and passes C's refusal back. A has another call in flight, so this one goes
-/// on a fresh connection. B must run it once, and A must answer with the refusal.
-fn a_refusal_passed_on_is_not_sent_again(name: &str, request: Request) {
+/// on a fresh connection. B must run it once, and A must answer with the refusal. With
+/// `redialed`, the fresh connection is the one dialed after a dead idle one.
+fn a_refusal_passed_on_is_not_sent_again(name: &str, request: Request, redialed: bool) {
     let c = socket(&format!("{name}-c"));
     serve_capped(&c, Duration::ZERO, 1);
     let _holds_cs_one_place = connect(&c).unwrap();
@@ -1045,6 +1046,10 @@ fn a_refusal_passed_on_is_not_sent_again(name: &str, request: Request) {
         thread::spawn(move || a.issue_as(source("urn:test:slow"), &Capability::root()))
     };
     thread::sleep(Duration::from_millis(100));
+    if redialed {
+        // Its other end is gone, as after the peer's idle limit.
+        a.pool.put_idle_unheard(vec![link()]);
+    }
     let refused = a
         .issue_as_within(request, &Capability::root(), Duration::from_secs(5))
         .expect_err("C's refusal is the answer");
@@ -1059,17 +1064,23 @@ fn a_refusal_passed_on_is_not_sent_again(name: &str, request: Request) {
     let _ = std::fs::remove_file(&c);
 }
 
-/// ★ A write never runs twice: a refusal as full that the peer passed on from further away
-/// is not the peer's own door, and the write is not sent again.
+/// ★ A write runs once: a refusal as full that the peer passed on from further away, keeping
+/// the connection open, is not the peer's own door, and the write is not sent again.
 #[test]
 fn a_write_refused_further_on_runs_once() {
-    a_refusal_passed_on_is_not_sent_again("passed-write", write_record());
+    a_refusal_passed_on_is_not_sent_again("passed-write", write_record(), false);
+}
+
+/// The same when the idle connection it was lent is dead and the call goes on a redialed one.
+#[test]
+fn a_write_refused_further_on_after_a_redial_runs_once() {
+    a_refusal_passed_on_is_not_sent_again("redialed-write", write_record(), true);
 }
 
 /// The same for a read: not certain that nothing ran, so not sent again either.
 #[test]
 fn a_read_refused_further_on_runs_once() {
-    a_refusal_passed_on_is_not_sent_again("passed-read", read_record());
+    a_refusal_passed_on_is_not_sent_again("passed-read", read_record(), false);
 }
 
 /// The peer's OWN full door is still waited out: B has 2 places, one held by another client

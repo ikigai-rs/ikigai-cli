@@ -22,10 +22,11 @@ After a busy moment a mount keeps at most two connections idle (beyond one for e
 waiting for a connection), so it no longer fills the peer's door for the door's 600-second idle
 limit; and a plain call whose fresh connection the peer's own full door refuses waits, within
 its deadline, for one of the mount's own connections to come back instead of failing. It is
-sent again only when the peer closed the connection behind the refusal, which its own door
-does and a peer passing on a refusal from a host further away does not: such a refusal is the
-answer, so a write or a read that ran on the peer never runs twice. A streamed call at a full
-door is refused rather than waiting. The peer is told the run's time left as it is
+sent again only when the peer closes that connection within 250 ms of the refusal. Its own door
+does; an ikigai server that ran the call and passes on a refusal from a host further away keeps
+the connection open, and then the refusal is the answer. (A proxy, or a server with an idle
+limit under 250 ms, that ran the call and then closed the connection could still see it
+twice.) A streamed call at a full door is refused rather than waiting. The peer is told the run's time left as it is
 when the call is sent, not when it began waiting, on a redial too; a streamed call's wait is
 bounded by the call deadline as a plain call's is, and `time_left: Some(Duration::MAX)` no
 longer panics it. Only a completed exchange returns a connection to the pool: a panic in the
