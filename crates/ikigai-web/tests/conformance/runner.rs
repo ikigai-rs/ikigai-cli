@@ -12,6 +12,32 @@ struct Suite {
     cases: Vec<Case>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Deviations {
+    version: u32,
+    deviations: Vec<Deviation>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Deviation {
+    id: String,
+    rule: String,
+    behavior: String,
+    reason: String,
+}
+
+fn outcome(actual: &str, declared: Option<&Deviation>) -> Result<(), String> {
+    match declared {
+        None if actual.is_empty() => Ok(()),
+        None => Err(format!("undeclared departure: {actual}")),
+        Some(d) if actual.is_empty() => Err(format!("stale deviation (declared {})", d.behavior)),
+        Some(d) if actual == d.behavior => Ok(()),
+        Some(d) => Err(format!("declared {}, got {actual}", d.behavior)),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
@@ -126,23 +152,40 @@ fn matches_header(name: &str, values: &[&str], expected: &str) -> bool {
     }
 }
 
-/// A finding pins the exact divergence. A fix, a different failure or a removed case fails CI.
+/// Declarations pin exact differences; stale or changed deviations fail the run.
 pub async fn run(
     addr: SocketAddr,
     cors_addr: SocketAddr,
     counters: impl Fn() -> (usize, usize),
-    findings: &[(&str, &str, &str)],
+    declarations: &str,
 ) {
     let data = include_str!("cases.json");
     assert!(data.is_ascii() && !data.contains('\r'));
     let suite: Suite = serde_json::from_str(data).unwrap();
     assert_eq!(suite.version, 2);
     assert!(!suite.cases.is_empty());
+    assert!(declarations.is_ascii() && !declarations.contains('\r'));
+    let deviations: Deviations =
+        serde_json::from_str(declarations).expect("invalid deviations JSON");
+    assert_eq!(
+        deviations.version, suite.version,
+        "stale deviations version"
+    );
     let mut known = BTreeMap::new();
-    for &(id, mismatch, reason) in findings {
-        assert!(!reason.is_empty() && !mismatch.is_empty());
-        assert!(known.insert(id, (mismatch, reason)).is_none());
+    for deviation in deviations.deviations {
+        assert!(
+            !deviation.id.trim().is_empty()
+                && !deviation.rule.trim().is_empty()
+                && !deviation.behavior.trim().is_empty()
+                && !deviation.reason.trim().is_empty()
+        );
+        assert!(!deviation.reason.contains('\n') && !deviation.reason.contains('\r'));
+        assert!(
+            known.insert(deviation.id.clone(), deviation).is_none(),
+            "duplicate deviation"
+        );
     }
+    let mut reported = Vec::new();
     let mut seen = BTreeSet::new();
     let mut tags = Tags::new();
     let mut failures = Vec::new();
@@ -197,19 +240,33 @@ pub async fn run(
             assert_eq!(calls, expected, "{id}: write-only endpoint invocations");
         }
         let actual = differences.join(", ");
-        match known.remove(id.as_str()) {
-            Some((expected, reason)) if actual == expected => eprintln!("XFAIL {id}: {reason}"),
-            Some((expected, _)) if actual.is_empty() => {
-                failures.push(format!("{id}: unexpected pass (was {expected})"))
-            }
-            None if actual.is_empty() => (),
-            _ => failures.push(format!(
-                "{id} ({}): expected {} {:?} {:?}, got {actual}",
+        let declared = known.remove(id.as_str());
+        if let Some(d) = &declared {
+            assert_eq!(
+                d.rule, case.spec,
+                "{id}: deviation rule does not match case"
+            );
+            reported.push(format!("{id} ({}): {} -- {}", d.rule, d.behavior, d.reason));
+        }
+        if let Err(problem) = outcome(&actual, declared.as_ref()) {
+            failures.push(format!(
+                "{id} ({}): {problem}; rule expects {} {:?} {:?}",
                 case.spec, case.status, case.required, case.body
-            )),
+            ));
         }
     }
-    assert!(known.is_empty(), "unknown findings: {known:?}");
+    for (id, d) in &known {
+        reported.push(format!(
+            "{id} ({}): {} -- {} (unknown case)",
+            d.rule, d.behavior, d.reason
+        ));
+        failures.push(format!("{id}: stale deviation references an unknown case"));
+    }
+    eprintln!(
+        "Declared deviations ({}):\n{}",
+        reported.len(),
+        reported.join("\n")
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -250,4 +307,37 @@ pub async fn race(addr: SocketAddr) {
         assert_eq!(status(&response), 200, "round {round}: {response}");
         assert_eq!(split(&response).1, expected, "round {round}: stored state");
     }
+}
+
+#[test]
+fn deviations_are_data_beside_the_adapter() {
+    let data = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/conformance/deviations.json"
+    ))
+    .unwrap();
+    assert!(data.is_ascii() && !data.contains('\r'));
+    let value: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(value["version"], 2);
+    assert!(value["deviations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["rule"].as_str().is_some_and(|s| !s.is_empty())));
+}
+
+#[test]
+fn deviation_outcomes() {
+    let d = Deviation {
+        id: "case".into(),
+        rule: "rule".into(),
+        behavior: "status 200".into(),
+        reason: "reason".into(),
+    };
+    assert!(outcome("status 200", None)
+        .unwrap_err()
+        .contains("undeclared"));
+    assert!(outcome("status 200", Some(&d)).is_ok());
+    assert!(outcome("status 201", Some(&d)).is_err());
+    assert!(outcome("", Some(&d)).unwrap_err().contains("stale"));
 }

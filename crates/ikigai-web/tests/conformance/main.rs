@@ -169,35 +169,8 @@ async fn web_lib() {
         addr,
         cors_addr,
         || (writes.load(Ordering::SeqCst), calls.load(Ordering::SeqCst)),
-        FINDINGS,
+        include_str!("deviations.json"),
     )
     .await;
     runner::race(addr).await;
 }
-
-// Only web-lib's adapter knows about these. The cases still state the shared rule.
-const MERGE_ONLY: &str = r#"Accept-Patch ["application/merge-patch+json"]"#;
-const UNSUPPORTED: &str = r#"status 415, Content-Type ["text/plain; charset=utf-8"], body "no patch strategy for this Content-Type""#;
-const JSON_PATCH: &str = "the door supports Merge Patch only, not JSON Patch";
-const SPARQL: &str = "the patch registry has no SPARQL Update strategy";
-const FINDINGS: &[(&str, &str, &str)] = &[
-    (
-        "specific",
-        r#"Content-Type ["text/plain"], body "one""#,
-        "at equal quality the earlier wildcard wins over the specific type",
-    ),
-    (
-        "problem",
-        r#"Content-Type ["text/plain; charset=utf-8"], body "retry after 1500 ms: quota reached""#,
-        "the door negotiates plain text and HTML errors only",
-    ),
-    ("json-options", MERGE_ONLY, JSON_PATCH),
-    ("unknown-patch", MERGE_ONLY, JSON_PATCH),
-    ("failed-test", "status 415", JSON_PATCH),
-    ("missing-path", "status 415", JSON_PATCH),
-    ("replace", UNSUPPORTED, JSON_PATCH),
-    ("after-replace", r#"body "{\"value\":\"two\"}""#, JSON_PATCH),
-    ("graph-options", MERGE_ONLY, SPARQL),
-    ("insert", UNSUPPORTED, SPARQL),
-    ("after-insert", r#"body """#, SPARQL),
-];
