@@ -8,7 +8,8 @@ the call, or the read of its body, ends with `OverBudget` and a message that nam
 "the streamed answer is larger than the N-byte limit the caller set; the stream was canceled".
 The call's stream is canceled, so the producer stops. The answer is never held whole to find
 out. A first frame longer than the limit plus 64 KiB for its head is refused from its length
-prefix, before anything is allocated. Before, a collected reply frame of up to 64 MiB was
+prefix, before anything is allocated; a traced call's gets 8 MiB more, for the spans beside
+the answer. Before, a collected reply frame of up to 64 MiB was
 allocated and read whole. A streamed body is counted one chunk (at most 256 KiB) at a time.
 Against a peer older than wire v10 the collected message is still read under that peer's
 64 MiB bound, then refused. `issue_streamed` is unchanged. The same report said `connect_with`

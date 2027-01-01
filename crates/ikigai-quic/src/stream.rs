@@ -42,6 +42,11 @@ pub const MAX_UPLOAD: usize = ikigai_core::DEFAULT_STREAM_MEMORY as usize;
 /// limit and this room is refused from its length prefix.
 const HEAD_ALLOWANCE: usize = 64 * 1024;
 
+/// Room for the spans of a TRACED call, which its collected reply carries in the same frame as
+/// the answer: without it a long trace would refuse an answer inside the caller's limit, and
+/// say the answer was too large.
+const TRACE_ALLOWANCE: usize = 8 * 1024 * 1024;
+
 /// A streamed answer ran past the byte limit its caller set ([`QuicResolver::issue_streamed_within`]).
 /// Carried inside an `io::Error` so a [`Read`] can report it, and typed as `OverBudget` by
 /// [`read_error`].
@@ -79,12 +84,14 @@ fn within(answer: QuicStreamed<'_>, limit: Option<u64>) -> Result<QuicStreamed<'
 }
 
 /// The frame cap for a caller's `limit`: a chunk is never larger than [`MAX_CHUNK`], so this
-/// only ever tightens the first frame, which may be a whole collected reply.
-fn frame_cap(limit: Option<u64>) -> Option<(usize, u64)> {
+/// only ever tightens the first frame, which may be a whole collected reply, with the spans of
+/// a `traced` call beside it.
+fn frame_cap(limit: Option<u64>, traced: bool) -> Option<(usize, u64)> {
+    let room = HEAD_ALLOWANCE + if traced { TRACE_ALLOWANCE } else { 0 };
     limit.map(|limit| {
         let cap = usize::try_from(limit)
             .unwrap_or(usize::MAX)
-            .saturating_add(HEAD_ALLOWANCE);
+            .saturating_add(room);
         (cap, limit)
     })
 }
@@ -715,7 +722,7 @@ impl Read for QuicStreamed<'_> {
         let deadline = self.resolver.call_timeout;
         let runtime = self.resolver.runtime();
         let limit = self.limit;
-        let cap = frame_cap(limit);
+        let cap = frame_cap(limit, false);
         match &mut self.source {
             Source::Buffered(cursor) => cursor.read(buf),
             Source::Stream {
@@ -904,6 +911,11 @@ impl QuicResolver {
     /// a chunk (at most [`MAX_CHUNK`]) at a time. Against a peer older than v10 the collected
     /// answer is read under that peer's one-message bound, as before, and then refused.
     ///
+    /// When a tracer is installed the reply is collected and carries the call's spans, so its
+    /// frame gets 8 MiB more room; the answer in it is still held to `max_bytes`.
+    ///
+    /// The limit is on what comes back. A write refused this way may already have happened.
+    ///
     /// # Errors
     ///
     /// As [`issue_streamed`](Self::issue_streamed), and `OverBudget` past `max_bytes`.
@@ -958,7 +970,7 @@ impl QuicResolver {
         let head_frame = encode_call_frame(&CallFrame::Head(head)).map_err(quic_error)?;
         write_frame(&mut opening, &head_frame).map_err(quic_error)?;
         let first = self
-            .exchange_head(opening, upload, frame_cap(limit))
+            .exchange_head(opening, upload, frame_cap(limit, tracer.is_some()))
             .map_err(read_error)?;
         let (payload, recv) = first;
         match decode_reply_frame(&payload) {
@@ -1938,11 +1950,22 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Serve ONE streamed call the way a peer holding a huge collected answer starts to: the
-    /// length prefix and tag of a `Resolved` reply frame of `announced` bytes, then nothing
-    /// more, the stream held open. A reader that commits to the frame waits on it (and has
-    /// allocated it); one under a smaller limit refuses it from the prefix.
-    fn serve_announcing(server_id: &Identity, client_id: &Identity, announced: u32) -> SocketAddr {
+    /// The length prefix and tag of a `Resolved` reply frame of `announced` bytes, and nothing
+    /// more: how a peer holding a huge collected answer starts. A reader that commits to the
+    /// frame waits on it (and has allocated it); one under a smaller limit refuses it.
+    fn announcing(announced: u32) -> Vec<u8> {
+        let resolved = encode_reply_frame(&ReplyFrame::Reply(Reply::Resolved(
+            Representation::new(ReprType::new("application/octet-stream"), vec![1]),
+            CacheStatus::Uncacheable,
+        )))
+        .unwrap();
+        let mut prefix = announced.to_be_bytes().to_vec();
+        prefix.push(resolved[0]);
+        prefix
+    }
+
+    /// Answer every streamed call with `reply`'s bytes as they are, and hold the stream open.
+    fn serve_bytes(server_id: &Identity, client_id: &Identity, reply: Vec<u8>) -> SocketAddr {
         let pems = std::slice::from_ref(&client_id.cert_pem);
         let cfg = server_config_accepting(server_id, pems, DEFAULT_IDLE_TIMEOUT, alpn_protocols())
             .unwrap();
@@ -1951,25 +1974,18 @@ mod tests {
             .block_on(async { quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()) })
             .unwrap();
         let addr = endpoint.local_addr().unwrap();
-        let resolved = encode_reply_frame(&ReplyFrame::Reply(Reply::Resolved(
-            Representation::new(ReprType::new("application/octet-stream"), vec![1]),
-            CacheStatus::Uncacheable,
-        )))
-        .unwrap();
-        let mut prefix = announced.to_be_bytes().to_vec();
-        prefix.push(resolved[0]);
         thread::spawn(move || {
             rt.block_on(async move {
                 while let Some(incoming) = endpoint.accept().await {
                     let Ok(connection) = incoming.await else {
                         continue;
                     };
-                    let prefix = prefix.clone();
+                    let reply = reply.clone();
                     tokio::spawn(async move {
                         let mut held = Vec::new();
                         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                             let _ = recv.read_to_end(MAX_MESSAGE).await;
-                            let _ = send.write_all(&prefix).await;
+                            let _ = send.write_all(&reply).await;
                             held.push((send, recv));
                         }
                     });
@@ -1991,7 +2007,7 @@ mod tests {
         const ANNOUNCED: u32 = 32 * 1024 * 1024;
         const LIMIT: u64 = 1024 * 1024;
         let (server_id, client_id) = pair();
-        let addr = serve_announcing(&server_id, &client_id, ANNOUNCED);
+        let addr = serve_bytes(&server_id, &client_id, announcing(ANNOUNCED));
         let (unbounded, bounded, elapsed) = within(Duration::from_secs(30), move || {
             let client = connect(addr, &client_id, &server_id.cert_pem)
                 .unwrap()
@@ -2030,6 +2046,60 @@ mod tests {
             elapsed < DEADLINE,
             "refused from the prefix, not after waiting: {elapsed:?}"
         );
+    }
+
+    /// A traced call's reply carries its spans beside the answer. A long trace does not refuse
+    /// an answer inside the limit, and an answer past it is still refused.
+    #[test]
+    fn a_long_trace_does_not_refuse_an_answer_within_the_limit() {
+        let spans: Vec<ikigai_core::TraceEvent> = (0..5_000)
+            .map(|span| ikigai_core::TraceEvent {
+                target: format!("urn:test:part:id:{span}"),
+                thread: "worker".into(),
+                started: None,
+                ended: None,
+                cache_hit: false,
+                span,
+                parent: None,
+                capability: Some(vec!["urn:cap:test:read".into()]),
+                notes: Vec::new(),
+            })
+            .collect();
+        let reply = encode_reply_frame(&ReplyFrame::Reply(Reply::ResolvedTraced(
+            Representation::new(ReprType::new("text/plain"), b"short".to_vec()),
+            CacheStatus::Uncacheable,
+            spans,
+        )))
+        .unwrap();
+        assert!(reply.len() > HEAD_ALLOWANCE, "{} bytes", reply.len());
+        let (server_id, client_id) = pair();
+        let addr = serve_bytes(&server_id, &client_id, framed(&reply).unwrap());
+        let (fits, past, recorded) = within(Duration::from_secs(30), move || {
+            let client = connect(addr, &client_id, &server_id.cert_pem).unwrap();
+            let collector = Arc::new(SpanCollector::default());
+            client.set_tracer(collector.clone());
+            let ask = |limit| {
+                client
+                    .issue_streamed_within(
+                        read("urn:test:anything"),
+                        &Capability::root(),
+                        &RunContext::default(),
+                        None,
+                        limit,
+                    )
+                    .and_then(|answer| answer.collect(usize::MAX))
+                    .map(|(representation, _)| representation.bytes)
+            };
+            (ask(5), ask(4), collector.take().len())
+        });
+        assert_eq!(fits.unwrap(), b"short");
+        match past {
+            Err(Error::OverBudget { detail }) => {
+                assert!(detail.contains("4-byte limit"), "{detail}");
+            }
+            other => panic!("expected OverBudget naming the limit, got {other:?}"),
+        }
+        assert!(recorded >= 5_000, "{recorded} spans recorded");
     }
 
     /// A streamed body past the limit fails its read once the limit is passed, counted a
