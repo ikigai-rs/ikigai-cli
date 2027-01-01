@@ -9254,6 +9254,27 @@ mod tests {
         );
     }
 
+    /// A mounted kernel describes the same endpoint again under the same subject, so the
+    /// catalog holds its action and its group twice: one parameter, never `(prompt prompt)`.
+    #[test]
+    fn a_group_described_twice_gives_one_positional_argument() {
+        use ikigai_core::InputGroup;
+        let description = Description::new("group-test").verb(Verb::Source).action(
+            ActionSpec::new(Verb::Source)
+                .input(ArgSpec::new("prompt").optional())
+                .input(ArgSpec::new("messages").optional())
+                .group(InputGroup::exactly_one(["prompt", "messages"]).pipe("prompt")),
+        );
+        let once = ikigai_vocab::to_turtle(&description);
+        let described = catalog_descriptions(&format!("{once}\n{once}"));
+        let (_, actions, pipes) = described.get("group-test").expect("parsed");
+        assert_eq!(
+            *actions,
+            vec![("Source".to_string(), vec!["prompt".to_string()])]
+        );
+        assert_eq!(pipes.get("Source"), Some(&vec!["prompt".to_string()]));
+    }
+
     #[test]
     fn grouped_aliases_keep_required_order_and_allow_the_other_member() {
         use ikigai_core::{FnEndpoint, InputGroup};
