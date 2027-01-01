@@ -23,6 +23,13 @@ use crate::Link;
 /// ([`IpcResolver::with_connections`](crate::IpcResolver::with_connections)).
 pub const DEFAULT_CONNECTIONS: usize = 16;
 
+/// How many connections the pool keeps idle when nobody waits for one (ledger #5603, second
+/// round). Past it a connection given back is closed, so a busy moment does not go on filling
+/// the peer's door for its idle limit (600 s) afterwards. Measured before this bound: a door
+/// with 8 places behind 4 mounts, 4 slow reads each at once, refused 8 of 16 and went on
+/// refusing new clients after the burst, because every connection stayed idle.
+pub(crate) const MAX_IDLE: usize = 2;
+
 /// The connections, idle and lent.
 pub(crate) struct Pool {
     state: Mutex<State>,
@@ -36,12 +43,17 @@ struct State {
     idle: Vec<Link>,
     /// Places taken: connections lent out, idle, or being dialed. Never above `size`.
     taken: usize,
+    /// Calls waiting in [`Pool::lend`] or [`Pool::lend_established`]. While any wait, a
+    /// connection given back is kept for them whatever [`MAX_IDLE`] says.
+    waiting: usize,
 }
 
 /// Why no connection could be lent.
 pub(crate) enum Refused {
     /// The wait for a free connection reached the instant given.
     Timeout,
+    /// No other connection of this pool is out, so none will come back to wait for.
+    Alone,
 }
 
 impl Pool {
@@ -53,6 +65,7 @@ impl Pool {
             state: Mutex::new(State {
                 taken: idle.len(),
                 idle,
+                waiting: 0,
             }),
             freed: Condvar::new(),
             size,
@@ -88,31 +101,83 @@ impl Pool {
                     link: None,
                 });
             }
-            state = match until {
-                None => self.freed.wait(state).expect("ipc pool lock"),
-                Some(until) => {
-                    let left = until.saturating_duration_since(crate::now());
-                    if left.is_zero() {
-                        return Err(Refused::Timeout);
-                    }
-                    self.freed
-                        .wait_timeout(state, left)
-                        .expect("ipc pool lock")
-                        .0
-                }
-            };
+            state = self.wait(state, until)?;
         }
+    }
+
+    /// An ESTABLISHED connection, given back by another call, the first to come before
+    /// `until`: never an empty place. For a call whose fresh connection the peer refused
+    /// because its door was full (ledger #5603, second round): dialing again would only be
+    /// refused again, but a connection this pool already holds is one the peer has admitted.
+    /// [`Refused::Alone`] when no other connection of this pool is out to come back.
+    pub(crate) fn lend_established(&self, until: Option<Instant>) -> Result<Lease<'_>, Refused> {
+        let mut state = self.state.lock().expect("ipc pool lock");
+        loop {
+            if let Some(link) = state.idle.pop() {
+                return Ok(Lease {
+                    pool: self,
+                    link: Some(link),
+                });
+            }
+            if state.taken == 0 {
+                return Err(Refused::Alone);
+            }
+            state = self.wait(state, until)?;
+        }
+    }
+
+    /// Wait once for something to be given back, no later than `until`, counted as a waiter.
+    fn wait<'a>(
+        &'a self,
+        mut state: std::sync::MutexGuard<'a, State>,
+        until: Option<Instant>,
+    ) -> Result<std::sync::MutexGuard<'a, State>, Refused> {
+        let left = match until {
+            None => None,
+            Some(until) => {
+                let left = until.saturating_duration_since(crate::now());
+                if left.is_zero() {
+                    return Err(Refused::Timeout);
+                }
+                Some(left)
+            }
+        };
+        state.waiting += 1;
+        let mut state = match left {
+            None => self.freed.wait(state).expect("ipc pool lock"),
+            Some(left) => {
+                self.freed
+                    .wait_timeout(state, left)
+                    .expect("ipc pool lock")
+                    .0
+            }
+        };
+        state.waiting -= 1;
+        Ok(state)
     }
 
     fn give_back(&self, link: Option<Link>) {
         let mut state = self.state.lock().expect("ipc pool lock");
         match link {
-            Some(link) => state.idle.push(link),
+            // Kept for a waiter, or while few are idle. Otherwise closed, freeing its place,
+            // so the peer's door is not held after a burst (see `MAX_IDLE`).
+            Some(link) if state.waiting > 0 || state.idle.len() < MAX_IDLE => {
+                state.idle.push(link);
+            }
             // A spent or never-dialed connection frees its place; the next call dials afresh.
-            None => state.taken -= 1,
+            Some(_) | None => state.taken -= 1,
         }
         drop(state);
-        self.freed.notify_one();
+        // All, not one: a waiter in `lend_established` cannot use an empty place, and
+        // waking only it would leave a waiter in `lend` asleep beside a place it could use.
+        self.freed.notify_all();
+    }
+
+    /// How many connections are idle and how many places are taken, for a test.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let state = self.state.lock().expect("ipc pool lock");
+        (state.idle.len(), state.taken)
     }
 
     /// Run `look` over the idle connections, for a test that looks at what the pool keeps.
@@ -129,8 +194,10 @@ impl Pool {
 }
 
 /// One call's connection: `None` until it is dialed, and `None` again once the call spends
-/// it (a dead peer, or a missed deadline that leaves a reply in flight). Given back on drop:
-/// a live connection goes back idle, an empty place is freed.
+/// it (any exchange that did not complete: a dead peer, a missed deadline that leaves a reply
+/// in flight, a reply over the size limit). Given back on drop: a live connection goes back
+/// idle, an empty place is freed. A lease dropped by a panic (the caller's upload reader, say)
+/// closes its connection, whose exchange is in an unknown state.
 pub(crate) struct Lease<'a> {
     pool: &'a Pool,
     link: Option<Link>,
@@ -152,6 +219,8 @@ impl DerefMut for Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        self.pool.give_back(self.link.take());
+        let link = self.link.take();
+        self.pool
+            .give_back(link.filter(|_| !std::thread::panicking()));
     }
 }

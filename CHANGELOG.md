@@ -18,6 +18,22 @@ the wait, the dial and the head of a streamed call. No wire change: each connect
 hello, so v7 and v8 peers are met at their own version on every connection. Additive to
 ikigai-ipc's API (`DEFAULT_CONNECTIONS`, `RUN_GRACE`, `with_connections`, `connections`).
 
+After a busy moment a mount keeps at most two connections idle (when no call is waiting), so it
+no longer fills the peer's door for the door's 600-second idle limit; and a call whose fresh
+connection a full door refuses waits, within its deadline, for one of the mount's own
+connections to come back instead of failing. The peer is told the run's time left as it is
+when the call is sent, not when it began waiting, on a redial too; a streamed call's wait is
+bounded by the call deadline as a plain call's is, and `time_left: Some(Duration::MAX)` no
+longer panics it. Only a completed exchange returns a connection to the pool: a panic in the
+caller's upload reader or a reply over the size limit closes it. A `trace` through a mount
+records only its own call's spans, even while other calls through the same mount overlap it.
+
+⚠ **Two writes sent at once through one mount may now run at the same time on the peer.**
+Before, the mount's one connection put them one after the other. **Two hosts that mount each
+other are not yet covered:** without a bound on identical calls in flight (the next build item
+of the design, in ikigai-engine), a loop between them now makes many more calls before it ends
+than it did when each mount carried one call at a time.
+
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new

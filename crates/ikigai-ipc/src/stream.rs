@@ -495,14 +495,25 @@ impl IpcResolver {
         run: &RunContext,
         upload: Option<Upload<'_>>,
     ) -> Result<Streamed<'_>, Error> {
-        let tracer = self.tracer.lock().expect("tracer lock").clone();
+        let tracer = self.tracer();
         let trace = tracer.as_ref().map(|_| TraceContext {
             trace_id: 1,
             parent_span: None,
         });
-        // The run's time left bounds the wait for a connection, the dial, and the head's
-        // exchange (ledger #5603); the body after the head is read as the caller reads it.
-        let deadline = Deadline::for_call(None, run.time_left, false);
+        // The call deadline and the run's time left bound the wait for a connection, the
+        // dial, and the head's exchange (ledger #5603), as they bound a plain call; the body
+        // after the head is read as the caller reads it.
+        let deadline = Deadline::for_call(self.call_timeout, run.time_left, false);
+        // What is left of the run NOW: what the peer is told when the head is sent, and what
+        // a fallback to the collected exchange passes on (never the run's whole time again,
+        // nor the grace on top of it, which the collected exchange adds itself).
+        let run_now = || RunContext {
+            time_left: match &deadline {
+                Some(deadline) if run.time_left.is_some() => deadline.run_left(),
+                _ => run.time_left,
+            },
+            ..*run
+        };
         let missed = |error: io::Error| match &deadline {
             // A miss already worded (the wait for a connection) keeps its own sentence.
             Some(deadline) if !crate::is_worded_miss(&error) && deadline.missed_by(&error) => {
@@ -524,12 +535,7 @@ impl IpcResolver {
         if !streams(version) {
             drop(guard);
             // What is left of the run, not all of it again: the wait above spent some.
-            let run = &RunContext {
-                time_left: deadline
-                    .as_ref()
-                    .map(|deadline| deadline.until.saturating_duration_since(crate::now())),
-                ..*run
-            };
+            let run = &run_now();
             let request = match upload {
                 Some(upload) => {
                     let arg = upload.arg.clone();
@@ -552,7 +558,13 @@ impl IpcResolver {
             },
             body: upload.as_ref().map(Upload::head),
         };
-        let head_frame = encode_call_frame(&CallFrame::Head(head.clone())).map_err(read_error)?;
+        // Encoded as it is sent: with the run's time left at that instant.
+        let encode = |head: &CallHead| {
+            let mut head = head.clone();
+            head.with.time_left_ms = run_now().time_left_millis();
+            encode_call_frame(&CallFrame::Head(head)).map_err(read_error)
+        };
+        let head_frame = encode(&head)?;
         let mut written = write_head(
             &mut bounded(
                 &guard.as_ref().expect("just ensured").stream,
@@ -572,11 +584,11 @@ impl IpcResolver {
                 // It came back speaking an older version: the collected exchange it serves.
                 *guard = Some(link);
                 drop(guard);
-                return self.issue_streamed(head.request, capability, run, upload);
+                return self.issue_streamed(head.request, capability, &run_now(), upload);
             }
             written = write_head(
                 &mut bounded(&link.stream, self.timeout, deadline.as_ref()),
-                &head_frame,
+                &encode(&head)?,
             );
             *guard = Some(link);
         }
@@ -621,7 +633,16 @@ impl IpcResolver {
                 }
                 Ok(Streamed::buffered(representation, status))
             }
-            Ok(ReplyFrame::Reply(Reply::ErrorTyped(error))) => Err(error.into()),
+            Ok(ReplyFrame::Reply(reply @ Reply::ErrorTyped(_))) => {
+                if crate::refused_as_full(&reply) {
+                    // The door closes a connection it refused: do not keep it.
+                    *guard = None;
+                }
+                let Reply::ErrorTyped(error) = reply else {
+                    unreachable!("matched above")
+                };
+                Err(error.into())
+            }
             Ok(ReplyFrame::Reply(Reply::Error(message))) => Err(Error::Endpoint(message)),
             other => {
                 *guard = None;

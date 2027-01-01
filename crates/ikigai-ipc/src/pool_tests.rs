@@ -412,3 +412,426 @@ fn with_connections_keeps_the_dialed_connection_and_at_least_one_place() {
     assert_eq!(client.pool.with_idle(|idle| idle.len()), 1);
     let _ = std::fs::remove_file(&path);
 }
+
+// --- the second round (ledger #5603, 2027-01-01) ---------------------------------------------
+
+/// A kernel server on `path`, at most `cap` connections, with `urn:test:slow` (answers after
+/// `delay`), `urn:test:fast`, and `urn:test:left`, which answers the ms its run had left on
+/// arrival (`-` for none).
+#[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
+fn serve_capped(path: &Path, delay: Duration, cap: usize) {
+    let slow = FnEndpoint::new("slow", move |_: &ikigai_core::Invocation<'_>| {
+        thread::sleep(delay);
+        Ok(text("slow"))
+    });
+    let fast = FnEndpoint::new("fast", |_: &ikigai_core::Invocation<'_>| Ok(text("fast")));
+    let left = FnEndpoint::new("left", |inv: &ikigai_core::Invocation<'_>| {
+        let left = inv
+            .time_left()
+            .map(|left| left.as_millis().to_string())
+            .unwrap_or_else(|| "-".to_string());
+        Ok(text(&left))
+    });
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind(Exact::new("urn:test:slow"), slow)
+            .bind(Exact::new("urn:test:fast"), fast)
+            .bind(Exact::new("urn:test:left"), left),
+    ))
+    .with_clock(Arc::new(SystemClock));
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).unwrap();
+    let limits = Limits::default().with_max_connections(cap);
+    thread::spawn(move || serve_shared_on_with(Arc::new(kernel), listener, limits));
+}
+
+/// Run `n` calls of `iri` at once through `client`, each under `within`, and return them.
+fn at_once(
+    client: &Arc<IpcResolver>,
+    n: usize,
+    iri: &'static str,
+    within: Duration,
+) -> Vec<Result<(Representation, CacheStatus), Error>> {
+    let calls: Vec<_> = (0..n)
+        .map(|_| {
+            let client = Arc::clone(client);
+            thread::spawn(move || client.issue_as_within(source(iri), &Capability::root(), within))
+        })
+        .collect();
+    calls.into_iter().map(|call| call.join().unwrap()).collect()
+}
+
+/// ★ A busy moment does not fill the peer's door afterwards: with nobody waiting, a
+/// connection given back while two are already idle is closed and its place freed.
+#[test]
+fn a_burst_leaves_at_most_two_connections_idle() {
+    let path = socket("burst-idle");
+    serve_capped(&path, Duration::from_millis(300), MAX_CONNECTIONS);
+    let client = Arc::new(connect(&path).unwrap());
+    for answer in at_once(&client, 6, "urn:test:slow", Duration::from_secs(10)) {
+        assert_eq!(answer.expect("each call answers").0.bytes, b"slow");
+    }
+    assert_eq!(
+        client.pool.counts(),
+        (pool::MAX_IDLE, pool::MAX_IDLE),
+        "(idle, places taken) after the burst"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// ★ The measured case, scaled: a door with 8 places behind 4 mounts, each reading 4 slow
+/// names at once. A refused fresh connection waits for one its pool already holds, so every
+/// read is answered; and after the burst a new client is admitted.
+#[test]
+fn a_full_door_is_waited_out_on_the_pools_own_connections() {
+    let path = socket("full-door");
+    serve_capped(&path, Duration::from_millis(300), 8);
+    let mounts: Vec<_> = (0..4).map(|_| Arc::new(connect(&path).unwrap())).collect();
+    let bursts: Vec<_> = mounts
+        .iter()
+        .map(|mount| {
+            let mount = Arc::clone(mount);
+            thread::spawn(move || at_once(&mount, 4, "urn:test:slow", Duration::from_secs(10)))
+        })
+        .collect();
+    let mut answered = 0;
+    for burst in bursts {
+        for answer in burst.join().unwrap() {
+            assert_eq!(answer.expect("every read is answered").0.bytes, b"slow");
+            answered += 1;
+        }
+    }
+    assert_eq!(answered, 16);
+    // Each mount keeps at most two idle: 8 places at most, and the door's idle connections
+    // are the mounts' own, so a mount that closes some leaves room. Close one mount.
+    drop(mounts);
+    thread::sleep(Duration::from_millis(200));
+    let fresh = connect(&path).expect("a new client is admitted after the burst");
+    let (answer, _) = fresh
+        .issue_as(source("urn:test:fast"), &Capability::root())
+        .expect("and answered");
+    assert_eq!(answer.bytes, b"fast");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A tracer for the calling thread's call only.
+#[test]
+fn a_traced_call_traces_only_itself_while_another_call_overlaps() {
+    let path = socket("trace-own");
+    serve_capped(&path, Duration::from_millis(600), MAX_CONNECTIONS);
+    let client = Arc::new(connect(&path).unwrap());
+    let collector = Arc::new(SpanCollector::default());
+    let traced = {
+        let (client, collector) = (Arc::clone(&client), Arc::clone(&collector));
+        thread::spawn(move || {
+            client.set_tracer(collector);
+            let answer = client.issue_as(source("urn:test:slow"), &Capability::root());
+            client.clear_tracer();
+            answer
+        })
+    };
+    // While the traced call is in flight, untraced calls of another name through one client.
+    thread::sleep(Duration::from_millis(150));
+    for _ in 0..3 {
+        let (answer, _) = client
+            .issue_as(source("urn:test:fast"), &Capability::root())
+            .expect("the untraced call answers");
+        assert_eq!(answer.bytes, b"fast");
+    }
+    assert_eq!(traced.join().unwrap().unwrap().0.bytes, b"slow");
+    let events = collector.take();
+    assert!(
+        events.iter().any(|e| e.target == "urn:test:slow"),
+        "the traced call's own span: {events:?}"
+    );
+    assert!(
+        events.iter().all(|e| e.target != "urn:test:fast"),
+        "no span of the other caller's call: {events:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A streamed call's wait for a connection is bounded by the call deadline, as a plain
+/// call's is. Measured before: pool of 1 held, call deadline 300 ms, a streamed call waited
+/// 3.59 s.
+#[test]
+fn a_streamed_calls_wait_for_a_connection_is_bounded_by_the_call_deadline() {
+    let path = socket("stream-wait");
+    serve_capped(&path, Duration::from_secs(3), MAX_CONNECTIONS);
+    let client = Arc::new(
+        connect(&path)
+            .unwrap()
+            .with_connections(1)
+            .with_call_timeout(Some(Duration::from_millis(300))),
+    );
+    let holder = {
+        let client = Arc::clone(&client);
+        thread::spawn(move || {
+            client.issue_as_within(
+                source("urn:test:slow"),
+                &Capability::root(),
+                Duration::from_secs(10),
+            )
+        })
+    };
+    thread::sleep(Duration::from_millis(200));
+    let start = now();
+    let refused = client
+        .issue_streamed(
+            source("urn:test:fast"),
+            &Capability::root(),
+            &RunContext::default(),
+            None,
+        )
+        .err()
+        .expect("the one connection stays busy past the call deadline");
+    let took = start.elapsed();
+    assert!(matches!(refused, Error::Timeout(_)), "{refused:?}");
+    assert!(took < Duration::from_millis(300) + MARGIN, "{took:?}");
+    holder.join().unwrap().expect("the slow call answers");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The ms the peer says its run had left, from `urn:test:left`'s answer.
+fn peer_left(bytes: &[u8]) -> u64 {
+    String::from_utf8_lossy(bytes)
+        .parse()
+        .expect("the peer saw a deadline")
+}
+
+/// The peer is told the time left when the call is SENT, not when its wait began: plain and
+/// streamed. Measured before: a write with 1 s left waited 650 ms and was sent with 1000 ms.
+#[test]
+fn the_peer_is_told_the_time_left_when_the_call_is_sent() {
+    let path = socket("left-at-send");
+    serve_capped(&path, Duration::from_millis(900), MAX_CONNECTIONS);
+    let client = Arc::new(connect(&path).unwrap().with_connections(1));
+    let hold = |client: &Arc<IpcResolver>| {
+        let client = Arc::clone(client);
+        let holder = thread::spawn(move || {
+            client.issue_as_within(
+                source("urn:test:slow"),
+                &Capability::root(),
+                Duration::from_secs(10),
+            )
+        });
+        thread::sleep(Duration::from_millis(100));
+        holder
+    };
+    let run = RunContext {
+        retries: None,
+        time_left: Some(Duration::from_secs(2)),
+    };
+
+    let holder = hold(&client);
+    let (answer, _) = client
+        .issue_as_in_run(source("urn:test:left"), &Capability::root(), &run)
+        .expect("the plain call answers once the connection is free");
+    holder.join().unwrap().unwrap();
+    let plain = peer_left(&answer.bytes);
+    assert!(plain <= 1_500, "sent after a ~800 ms wait, told {plain} ms");
+
+    let holder = hold(&client);
+    let mut streamed = client
+        .issue_streamed(source("urn:test:left"), &Capability::root(), &run, None)
+        .expect("the streamed call answers once the connection is free");
+    let mut body = Vec::new();
+    io::Read::read_to_end(&mut streamed, &mut body).unwrap();
+    drop(streamed);
+    holder.join().unwrap().unwrap();
+    let left = peer_left(&body);
+    assert!(left <= 1_500, "sent after a ~800 ms wait, told {left} ms");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A spent connection frees its place: spend more connections than the pool holds, and a
+/// later call still finds one.
+#[test]
+fn spent_connections_free_their_places() {
+    let path = socket("spent-places");
+    serve_capped(&path, Duration::from_secs(2), MAX_CONNECTIONS);
+    let client = connect(&path).unwrap().with_connections(2);
+    for _ in 0..3 {
+        let missed = client
+            .issue_as_within(
+                source("urn:test:slow"),
+                &Capability::root(),
+                Duration::from_millis(100),
+            )
+            .expect_err("the slow call misses its deadline and spends its connection");
+        assert!(matches!(missed, Error::Timeout(_)), "{missed:?}");
+    }
+    let start = now();
+    let (answer, _) = client
+        .issue_as_within(
+            source("urn:test:fast"),
+            &Capability::root(),
+            Duration::from_secs(1),
+        )
+        .expect("a spent connection's place was freed");
+    assert_eq!(answer.bytes, b"fast");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A connection given back, and a place freed, each wake a waiter: with a pool of two, one
+/// waiter is answered on the connection a completed call returns, the other in the place a
+/// spent call frees.
+#[test]
+fn a_returned_connection_and_a_freed_place_each_wake_a_waiter() {
+    let path = socket("wake");
+    serve_capped(&path, Duration::from_millis(800), MAX_CONNECTIONS);
+    let client = Arc::new(connect(&path).unwrap().with_connections(2));
+    let completes = {
+        let client = Arc::clone(&client);
+        thread::spawn(move || {
+            client.issue_as_within(
+                source("urn:test:slow"),
+                &Capability::root(),
+                Duration::from_secs(10),
+            )
+        })
+    };
+    let spends = {
+        let client = Arc::clone(&client);
+        thread::spawn(move || {
+            client.issue_as_within(
+                source("urn:test:slow"),
+                &Capability::root(),
+                Duration::from_millis(400),
+            )
+        })
+    };
+    thread::sleep(Duration::from_millis(100));
+    let start = now();
+    let waiters = at_once(&client, 2, "urn:test:fast", Duration::from_secs(5));
+    let took = start.elapsed();
+    for answer in waiters {
+        assert_eq!(answer.expect("each waiter is answered").0.bytes, b"fast");
+    }
+    assert!(took < Duration::from_millis(800) + MARGIN, "{took:?}");
+    completes.join().unwrap().expect("the slow call answers");
+    assert!(matches!(spends.join().unwrap(), Err(Error::Timeout(_))));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A peer that answers the hello and then says nothing, whatever it is sent.
+fn silent_peer(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).unwrap();
+    thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            thread::spawn(move || {
+                let mut s = &stream;
+                if read_frame(&mut s)
+                    .ok()
+                    .and_then(|f| decode_hello(&f))
+                    .is_none()
+                {
+                    return;
+                }
+                let answer = Hello {
+                    version: PROTOCOL_VERSION,
+                    mode: HelloMode::Verbatim,
+                };
+                if write_hello(&mut s, &answer).is_err() {
+                    return;
+                }
+                let mut sink = [0u8; 4096];
+                while matches!(io::Read::read(&mut s, &mut sink), Ok(n) if n > 0) {}
+            });
+        }
+    });
+}
+
+/// A streamed call honors the run's time left: 1 s left and a silent peer is `Timeout`
+/// within 1 s, the grace and a margin, not the call deadline.
+#[test]
+fn a_streamed_call_with_one_second_left_whose_peer_is_silent_times_out_in_time() {
+    let path = socket("stream-silent");
+    silent_peer(&path);
+    let client = connect(&path).unwrap();
+    let start = now();
+    let refused = client
+        .issue_streamed(
+            source("urn:test:anything"),
+            &Capability::root(),
+            &one_second_left(),
+            None,
+        )
+        .err()
+        .expect("a silent peer does not answer");
+    let took = start.elapsed();
+    assert!(matches!(refused, Error::Timeout(_)), "{refused:?}");
+    assert!(
+        took < Duration::from_secs(1) + RUN_GRACE + MARGIN,
+        "{took:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The redial after a dead connection runs inside the run's time left: the established
+/// connection is closed by the peer, and the peer then never answers a new hello.
+#[test]
+fn the_redial_after_a_dead_connection_is_bounded_by_the_run() {
+    let path = socket("redial-dead");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        let mut first = true;
+        while let Ok((stream, _)) = listener.accept() {
+            if first {
+                first = false;
+                let mut s = &stream;
+                let _ = read_frame(&mut s);
+                let answer = Hello {
+                    version: PROTOCOL_VERSION,
+                    mode: HelloMode::Verbatim,
+                };
+                let _ = write_hello(&mut s, &answer);
+                // Then hang up: the client's idle connection is dead.
+                drop(stream);
+            } else {
+                // Accepted and never answered.
+                held.push(stream);
+            }
+        }
+    });
+    let client = connect(&path).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let start = now();
+    let refused = client
+        .issue_as_in_run(
+            source("urn:test:anything"),
+            &Capability::root(),
+            &one_second_left(),
+        )
+        .expect_err("the redial's hello is never answered");
+    let took = start.elapsed();
+    assert!(matches!(refused, Error::Timeout(_)), "{refused:?}");
+    assert!(
+        took < Duration::from_secs(1) + RUN_GRACE + MARGIN,
+        "{took:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `time_left: Some(Duration::MAX)` does not panic a streamed call.
+#[test]
+fn a_streamed_call_with_the_longest_time_left_does_not_panic() {
+    let path = socket("stream-max");
+    serve_capped(&path, Duration::ZERO, MAX_CONNECTIONS);
+    let client = connect(&path).unwrap();
+    let run = RunContext {
+        retries: None,
+        time_left: Some(Duration::MAX),
+    };
+    let mut streamed = client
+        .issue_streamed(source("urn:test:fast"), &Capability::root(), &run, None)
+        .expect("answered");
+    let mut body = Vec::new();
+    io::Read::read_to_end(&mut streamed, &mut body).unwrap();
+    assert_eq!(body, b"fast");
+    let _ = std::fs::remove_file(&path);
+}
