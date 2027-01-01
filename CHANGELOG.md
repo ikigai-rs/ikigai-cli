@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+**A Unix-socket mount stops waiting on one connection** (ledger #5603, build item 1 of
+`docs/design/mount-crossing.md`). `IpcResolver` held one connection per mount under a lock for
+each whole round trip, so a slow read of one name held every other name through the mount, and
+two hosts mounting each other waited on each other until a 300-second I/O deadline. It now holds
+a pool of up to 16 connections (`DEFAULT_CONNECTIONS`, set with
+`IpcResolver::with_connections`; the host config's `mount.connections` is build item 3). A call
+that finds all of them busy waits for one, no longer than its call deadline and its run's time
+left, and then gets a transient `timeout` that says the connections were busy and nothing was
+sent. The run's time left now also bounds the dial and every read and write of the exchange, so a
+run with 1 s left whose peer is silent gets `timeout` after 1 s, not 300 s. The same holds for
+the wait, the dial and the head of a streamed call. No wire change: each connection says its own
+hello, so v7 and v8 peers are met at their own version on every connection. Additive to
+ikigai-ipc's API (`DEFAULT_CONNECTIONS`, `with_connections`, `connections`).
+
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new

@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
 use futures::StreamExt;
@@ -24,7 +24,8 @@ use ikigai_wire::{
     ReplyFrame, ReplyHead, TraceContext, Upload, WireError, MAX_CHUNK, MAX_FRAME,
 };
 
-use crate::{wire_error, Admission, IpcResolver, Limits, Link};
+use crate::pool::Lease;
+use crate::{wire_error, Admission, Bounded, Deadline, IpcResolver, Limits};
 
 // --- the server half ----------------------------------------------------------------------
 
@@ -335,7 +336,7 @@ pub struct Streamed<'a> {
 enum Source<'a> {
     /// Chunks still to come off the socket.
     Socket {
-        guard: MutexGuard<'a, Option<Link>>,
+        guard: Lease<'a>,
         state: BodyState,
         pending: Bytes,
     },
@@ -499,14 +500,36 @@ impl IpcResolver {
             trace_id: 1,
             parent_span: None,
         });
-        let mut guard = self.stream.lock().expect("ipc stream lock");
+        // The run's time left bounds the wait for a connection, the dial, and the head's
+        // exchange (ledger #5603); the body after the head is read as the caller reads it.
+        let deadline = Deadline::for_call(None, run.time_left, false);
+        let missed = |error: io::Error| match &deadline {
+            // A miss already worded (the wait for a connection) keeps its own sentence.
+            Some(deadline) if !crate::is_worded_miss(&error) && deadline.missed_by(&error) => {
+                deadline.missed(&self.path)
+            }
+            _ => error,
+        };
+        let mut guard = self
+            .lend(deadline.as_ref())
+            .map_err(|error| wire_error(missed(error)))?;
         let dialed_this_call = guard.is_none();
         if dialed_this_call {
-            *guard = Some(self.redial(None).map_err(wire_error)?);
+            *guard = Some(
+                self.redial(deadline.as_ref())
+                    .map_err(|error| wire_error(missed(error)))?,
+            );
         }
         let version = guard.as_ref().expect("just ensured").version;
         if !streams(version) {
             drop(guard);
+            // What is left of the run, not all of it again: the wait above spent some.
+            let run = &RunContext {
+                time_left: deadline
+                    .as_ref()
+                    .map(|deadline| deadline.until.saturating_duration_since(crate::now())),
+                ..*run
+            };
             let request = match upload {
                 Some(upload) => {
                     let arg = upload.arg.clone();
@@ -530,34 +553,49 @@ impl IpcResolver {
             body: upload.as_ref().map(Upload::head),
         };
         let head_frame = encode_call_frame(&CallFrame::Head(head.clone())).map_err(read_error)?;
-        let mut written = write_head(&guard.as_ref().expect("just ensured").stream, &head_frame);
+        let mut written = write_head(
+            &mut bounded(
+                &guard.as_ref().expect("just ensured").stream,
+                self.timeout,
+                deadline.as_ref(),
+            ),
+            &head_frame,
+        );
         if !dialed_this_call && written.as_ref().is_err_and(crate::is_dead_connection) {
             // Heal on use: the established connection died (the server bounced) before the
             // head reached it, so nothing ran and nothing of the body was read. Redial once.
             *guard = None;
-            let link = self.redial(None).map_err(wire_error)?;
+            let link = self
+                .redial(deadline.as_ref())
+                .map_err(|error| wire_error(missed(error)))?;
             if !streams(link.version) {
                 // It came back speaking an older version: the collected exchange it serves.
                 *guard = Some(link);
                 drop(guard);
                 return self.issue_streamed(head.request, capability, run, upload);
             }
-            written = write_head(&link.stream, &head_frame);
+            written = write_head(
+                &mut bounded(&link.stream, self.timeout, deadline.as_ref()),
+                &head_frame,
+            );
             *guard = Some(link);
         }
         if let Err(error) = written {
             *guard = None;
-            return Err(read_error(error));
+            return Err(read_error(missed(error)));
         }
         let first = {
             let link = guard.as_ref().expect("just ensured");
-            exchange_body(&link.stream, upload)
+            exchange_body(
+                &mut bounded(&link.stream, self.timeout, deadline.as_ref()),
+                upload,
+            )
         };
         let payload = match first {
             Ok(payload) => payload,
             Err(error) => {
                 *guard = None;
-                return Err(read_error(error));
+                return Err(read_error(missed(error)));
             }
         };
         match decode_reply_frame(&payload) {
@@ -595,10 +633,22 @@ impl IpcResolver {
     }
 }
 
+/// `stream` with each read and write armed by what is left of `deadline`, if there is one.
+fn bounded<'a>(
+    stream: &'a UnixStream,
+    standing: Option<std::time::Duration>,
+    deadline: Option<&'a Deadline>,
+) -> Bounded<'a> {
+    Bounded {
+        stream,
+        standing,
+        deadline,
+    }
+}
+
 /// Write a streamed call's head frame.
-fn write_head(stream: &UnixStream, head_frame: &[u8]) -> io::Result<()> {
-    let mut out = stream;
-    write_frame(&mut out, head_frame).and_then(|()| out.flush())
+fn write_head(out: &mut impl Write, head_frame: &[u8]) -> io::Result<()> {
+    write_frame(out, head_frame).and_then(|()| out.flush())
 }
 
 /// After the head: write the caller's body, then read the first frame of the answer. A
@@ -606,13 +656,12 @@ fn write_head(stream: &UnixStream, head_frame: &[u8]) -> io::Result<()> {
 /// never ended short. When the write fails part-way (a door that refused the call and
 /// closed), the answer it wrote before closing is still read, so its typed refusal reaches
 /// the caller rather than a broken pipe.
-fn exchange_body(stream: &UnixStream, upload: Option<Upload<'_>>) -> io::Result<Vec<u8>> {
-    let mut out = stream;
+fn exchange_body(io: &mut (impl Read + Write), upload: Option<Upload<'_>>) -> io::Result<Vec<u8>> {
     let sent = match upload {
-        Some(upload) => send_body(&mut out, upload).and_then(|()| out.flush()),
+        Some(upload) => send_body(io, upload).and_then(|()| io.flush()),
         None => Ok(()),
     };
-    match read_frame(&mut &*stream) {
+    match read_frame(io) {
         Ok(payload) => Ok(payload),
         Err(read) => Err(sent.err().unwrap_or(read)),
     }
