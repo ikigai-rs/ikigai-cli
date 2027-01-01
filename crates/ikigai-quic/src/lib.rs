@@ -4797,6 +4797,27 @@ mod runtime_reentrancy {
         server.join().unwrap();
     }
 
+    /// Ledger #5272, claim 2: `connect_with` called inside a runtime works rather than
+    /// panicking, on a CURRENT-THREAD runtime too (the two tests above use multi-thread
+    /// ones). The dial goes through `drive`, onto the resolver's own runtime.
+    #[test]
+    fn connect_with_inside_a_current_thread_runtime_works() {
+        let (server_addr, client_id, server_cert, server) = serve_scratch(kernel());
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let answer = caller.block_on(async {
+            let client =
+                connect_with(server_addr, &client_id, &server_cert, DEFAULT_IDLE_TIMEOUT).unwrap();
+            let (representation, _) = client.issue(upper("cur")).unwrap();
+            drop(client);
+            String::from_utf8(representation.bytes).unwrap()
+        });
+        assert_eq!(answer, "CUR");
+        server.join().unwrap();
+    }
+
     /// A dial that FAILS inside a runtime is an error, not a panic (ledger #5506). A mount
     /// marked `--pending` dials on first use, from the HTTP door's own async handler: with
     /// the peer down, the panic dropped the browser's connection with no answer at all.
