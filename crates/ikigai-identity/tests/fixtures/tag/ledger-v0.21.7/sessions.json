@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "log_seen": 0,
+  "sessions": {
+    "38d6b2ca003f955161240252fec8ed69a4b6fd7f0ba3e7057c29e711c1ddf3ef": {
+      "principal": "urn:iki:gonk:passkey:ZpCHENnHNh_XPfJ662xTGQ",
+      "grants": [
+        "alice"
+      ],
+      "issued": 1798760986,
+      "last_seen": 1798760986,
+      "expires": 1798804186
+    },
+    "d18e50b97fc258816ad2ead927023dc19655ae375486bffb32394ff9e50fd364": {
+      "principal": "urn:iki:gonk:passkey:mId9wXhZQ8SGKjlOlwNdgQ",
+      "grants": [
+        "bob"
+      ],
+      "issued": 1798760986,
+      "last_seen": 1798760986,
+      "expires": 1798804186
+    }
+  }
+}

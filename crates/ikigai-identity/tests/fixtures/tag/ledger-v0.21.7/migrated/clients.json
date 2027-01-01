@@ -1,0 +1,23 @@
+{
+  "people": {
+    "dcGIhNzMrWdh": {
+      "label": "laptop",
+      "grants": [
+        "alice"
+      ]
+    }
+  },
+  "passkeys": {
+    "ZpCHENnHNh_XPfJ662xTGQ": {
+      "grants": [
+        "alice"
+      ],
+      "label": "laptop",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYDSSAp3BQkyWCkhWNkgV5KpDrvwtwnfkDZE4XVOLddhmt7bktjA2p2xdEVNcY2i97rsuM7l3GIdJ0KpsWQnygA",
+      "sign_count": 1,
+      "person": "urn:iki:gonk:person:id:dcGIhNzMrWdh",
+      "rp_id": "localhost",
+      "grant": "alice"
+    }
+  }
+}

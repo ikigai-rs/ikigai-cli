@@ -1,0 +1,16 @@
+{
+  "format": 2,
+  "log_seen": 111,
+  "sessions": {
+    "43370ba26f942a88ee594effaada9c88d5d7773c70a407fc91d9f945b4966830": {
+      "principal": "urn:iki:gonk:passkey:mqR2g2oALoWa1XHdmu4YSQ",
+      "grants": [
+        "alice"
+      ],
+      "issued": 1798759986,
+      "last_seen": 1798759986,
+      "expires": 1798803186,
+      "proof_key": null
+    }
+  }
+}

@@ -13,6 +13,17 @@ sentence are unchanged. With a peer that takes 200 ms per listing and 20 templat
 `tools/list` went from 4.61 s to 0.21 s and `tools/call` from 0.40 s to 0.21 s. Internal, a
 patch.
 
+**`ikigai-identity`, part 4 of 4: upgrade fixtures** (ledger #5518). The fixture generator,
+`crates/ikigai-identity/tools/fixture-tag/` (a script and a software passkey authenticator,
+run by hand, never in CI), and ten fixtures in `tests/fixtures/tag/`, from `ledger-v0.18.0` to
+`ledger-v0.28.6`, each written by that tag's own binary. `tests/upgrade_fixtures.rs` runs over every directory there:
+passkeys carried, a backup for each rewritten file, a second start that writes nothing, and
+the tag's sessions still authenticating under the same token hash. Torn-file fixtures (an
+empty `clients.json`, `log_seen` past the log's end, an unknown sessions format), and gonk's
+`upgrade_from_tags` tests ported with their two crash tests. The crate gains a README and its
+own CHANGELOG with a `0.1.0-rc.1` heading. It stays `publish = false`: the first release waits
+for its owner's decisions. Nothing else in the workspace changes.
+
 **`ikigai-identity`, part 3 of 4: sessions** (ledger #5517). Copied without change
 from `ikigai-gonk` at `457bccd6`, in `sessions`, `site` and `bounds`:
 

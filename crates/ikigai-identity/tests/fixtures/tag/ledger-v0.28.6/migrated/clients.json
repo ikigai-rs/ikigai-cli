@@ -1,0 +1,40 @@
+{
+  "people": {
+    "WFgLMMx4QX-Z": {
+      "label": "laptop",
+      "grants": [
+        "alice"
+      ]
+    },
+    "g0BMVLNCKK3J": {
+      "label": "phone",
+      "grants": [
+        "bob"
+      ]
+    }
+  },
+  "passkeys": {
+    "89bNt94qMjEc9ZKjwpSuDg": {
+      "person": "urn:iki:gonk:person:id:WFgLMMx4QX-Z",
+      "rp_id": "localhost",
+      "label": "laptop",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtdHipSGv1ZYTbuzqFVLkcKYyPi0rMOP5WjjcJ99RnOLsecDZW_J6nDf0VvQ--9puhrIJq9xLZH6DFu_PDPAsjA",
+      "sign_count": 1,
+      "grants": [
+        "alice"
+      ],
+      "grant": "alice"
+    },
+    "aE0ZjCKVOaIIjIuUFIsZWg": {
+      "person": "urn:iki:gonk:person:id:WFgLMMx4QX-Z",
+      "rp_id": "localhost",
+      "label": "tablet",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPOS2fZ3HnNj6VkFvNzo1EZbViN65i2GMEeJ-B42wldZuXO9RJvSoUMB377n6Mp1s0fnFmNSEkCUVVpnFY7INYw",
+      "sign_count": 1,
+      "grants": [
+        "alice"
+      ],
+      "grant": "alice"
+    }
+  }
+}

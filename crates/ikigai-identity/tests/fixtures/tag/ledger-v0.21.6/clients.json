@@ -1,0 +1,10 @@
+{
+  "passkeys": {
+    "9-G8bdLmZpkCrRaMs69P5w": {
+      "grant": "alice",
+      "label": "laptop",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZgRM__ZVgyDLL_SUUFkU_fXM9AZNO3uaj_vCVQ07sEZv61MmPQl3rRY_y_WOBo6R9hTP_rWXodTQn5RudP7Etw",
+      "sign_count": 1
+    }
+  }
+}

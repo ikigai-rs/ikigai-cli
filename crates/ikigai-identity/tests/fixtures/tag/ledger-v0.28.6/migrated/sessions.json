@@ -1,0 +1,26 @@
+{
+  "format": 2,
+  "log_seen": 111,
+  "sessions": {
+    "e2e3960520975b0bdda1d9ff646f240d95a89744c298cbf30d2db77d970c841c": {
+      "principal": "urn:iki:gonk:passkey:aE0ZjCKVOaIIjIuUFIsZWg",
+      "grants": [
+        "alice"
+      ],
+      "issued": 1798760595,
+      "last_seen": 1798760595,
+      "expires": 1798803795,
+      "proof_key": null
+    },
+    "d63f783e2311b9ff445ab2e8621d3aa8233e02549e7e7b5f344f159b21064d22": {
+      "principal": "urn:iki:gonk:passkey:89bNt94qMjEc9ZKjwpSuDg",
+      "grants": [
+        "alice"
+      ],
+      "issued": 1798760595,
+      "last_seen": 1798760595,
+      "expires": 1798803795,
+      "proof_key": "BGAEjHwBi0WvurvQAM38USCJdeC_gUFOaX0NKmNkm_c8vgiSo5YSp9oaWZUb4qdHxhiOI04KhprWXoxWBKrPwP0"
+    }
+  }
+}

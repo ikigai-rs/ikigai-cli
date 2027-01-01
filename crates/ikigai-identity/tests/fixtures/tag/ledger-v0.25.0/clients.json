@@ -1,0 +1,12 @@
+{
+  "passkeys": {
+    "mqR2g2oALoWa1XHdmu4YSQ": {
+      "grants": [
+        "alice"
+      ],
+      "label": "laptop",
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0jUs8fxQJovSBtJMOohJwMgFaheWUu1hW2EJd_eIhRokPVsXscFvmj3iC22HdnbaFaBTMWS3HPZRR7bbVHo-pA",
+      "sign_count": 1
+    }
+  }
+}
