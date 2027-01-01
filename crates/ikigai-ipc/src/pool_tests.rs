@@ -967,3 +967,274 @@ fn a_streamed_call_to_a_pre_v10_peer_passes_on_the_runs_own_time_left() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+// --- the third round (ledger #5603, 2027-01-01) ----------------------------------------------
+
+/// A kernel server on `path`, at most `cap` connections, with `urn:test:slow` (answers after
+/// `delay`) and `urn:test:record`, which answers every verb: it counts the call in `ran` and
+/// then, when `upstream` is given, reads `urn:test:fast` from a fresh client of it and answers
+/// with what that gave, a refusal included, passed on unchanged as any endpoint's error is.
+#[allow(clippy::disallowed_methods)] // internal: a test fixture's kernel; it routes no user arguments
+fn serve_recording(
+    path: &Path,
+    delay: Duration,
+    cap: usize,
+    upstream: Option<PathBuf>,
+    ran: Arc<AtomicUsize>,
+) {
+    let slow = FnEndpoint::new("slow", move |_: &ikigai_core::Invocation<'_>| {
+        thread::sleep(delay);
+        Ok(text("slow"))
+    });
+    let record = FnEndpoint::new("record", move |_: &ikigai_core::Invocation<'_>| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        match &upstream {
+            None => Ok(text("recorded")),
+            Some(upstream) => {
+                let client = connect(upstream).map_err(|e| Error::Endpoint(e.to_string()))?;
+                client
+                    .issue_as(source("urn:test:fast"), &Capability::root())
+                    .map(|(answer, _)| answer)
+            }
+        }
+    });
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind(Exact::new("urn:test:slow"), slow)
+            .bind(Exact::new("urn:test:record"), record),
+    ));
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).unwrap();
+    let limits = Limits::default().with_max_connections(cap);
+    thread::spawn(move || serve_shared_on_with(Arc::new(kernel), listener, limits));
+}
+
+fn write_record() -> Request {
+    Request::new(Verb::Sink, Iri::parse("urn:test:record").unwrap())
+        .with_arg("content", ikigai_core::ArgRef::Inline(b"x".to_vec()))
+}
+
+fn read_record() -> Request {
+    source("urn:test:record")
+}
+
+/// Whether `error` is a door's refusal as full, as the caller sees it.
+fn is_full_door(error: &Error) -> bool {
+    matches!(error, Error::Unavailable(message) if message.starts_with(FULL_DOOR))
+}
+
+/// The reproduced case: A mounts B, B's endpoint records the call and then reads from C, whose
+/// door is full, and passes C's refusal back. A has another call in flight, so this one goes
+/// on a fresh connection. B must run it once, and A must answer with the refusal.
+fn a_refusal_passed_on_is_not_sent_again(name: &str, request: Request) {
+    let c = socket(&format!("{name}-c"));
+    serve_capped(&c, Duration::ZERO, 1);
+    let _holds_cs_one_place = connect(&c).unwrap();
+    let b = socket(&format!("{name}-b"));
+    let ran = Arc::new(AtomicUsize::new(0));
+    serve_recording(
+        &b,
+        Duration::from_millis(600),
+        MAX_CONNECTIONS,
+        Some(c.clone()),
+        Arc::clone(&ran),
+    );
+    let a = Arc::new(connect(&b).unwrap());
+    let in_flight = {
+        let a = Arc::clone(&a);
+        thread::spawn(move || a.issue_as(source("urn:test:slow"), &Capability::root()))
+    };
+    thread::sleep(Duration::from_millis(100));
+    let refused = a
+        .issue_as_within(request, &Capability::root(), Duration::from_secs(5))
+        .expect_err("C's refusal is the answer");
+    assert!(is_full_door(&refused), "{refused:?}");
+    in_flight.join().unwrap().expect("the other call answers");
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "times B ran a call A sent once"
+    );
+    let _ = std::fs::remove_file(&b);
+    let _ = std::fs::remove_file(&c);
+}
+
+/// ★ A write never runs twice: a refusal as full that the peer passed on from further away
+/// is not the peer's own door, and the write is not sent again.
+#[test]
+fn a_write_refused_further_on_runs_once() {
+    a_refusal_passed_on_is_not_sent_again("passed-write", write_record());
+}
+
+/// The same for a read: not certain that nothing ran, so not sent again either.
+#[test]
+fn a_read_refused_further_on_runs_once() {
+    a_refusal_passed_on_is_not_sent_again("passed-read", read_record());
+}
+
+/// The peer's OWN full door is still waited out: B has 2 places, one held by another client
+/// and one by A's call in flight, so A's fresh connection is refused and closed, and the call
+/// goes, once, on A's connection when it comes back.
+fn the_peers_own_full_door_is_waited_out(name: &str, request: Request) {
+    let b = socket(name);
+    let ran = Arc::new(AtomicUsize::new(0));
+    serve_recording(&b, Duration::from_millis(400), 2, None, Arc::clone(&ran));
+    let a = Arc::new(connect(&b).unwrap());
+    let _holds_bs_other_place = connect(&b).unwrap();
+    let in_flight = {
+        let a = Arc::clone(&a);
+        thread::spawn(move || a.issue_as(source("urn:test:slow"), &Capability::root()))
+    };
+    thread::sleep(Duration::from_millis(100));
+    let (answer, _) = a
+        .issue_as_within(request, &Capability::root(), Duration::from_secs(5))
+        .expect("answered on the connection A already holds");
+    assert_eq!(answer.bytes, b"recorded");
+    in_flight.join().unwrap().expect("the other call answers");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_file(&b);
+}
+
+#[test]
+fn the_peers_own_full_door_is_waited_out_for_a_write() {
+    the_peers_own_full_door_is_waited_out("own-door-write", write_record());
+}
+
+#[test]
+fn the_peers_own_full_door_is_waited_out_for_a_read() {
+    the_peers_own_full_door_is_waited_out("own-door-read", read_record());
+}
+
+/// A lone refused call is answered with the refusal at once: with no other connection of
+/// its pool out, there is nothing to wait for, whatever its deadline.
+#[test]
+fn a_lone_call_at_a_full_door_is_refused_at_once() {
+    let b = socket("lone-refused");
+    serve_recording(&b, Duration::ZERO, 1, None, Arc::new(AtomicUsize::new(0)));
+    let a = connect(&b).unwrap();
+    // A holds nothing: its dialed connection is closed, and the door's one place goes to X.
+    a.pool.with_idle(|idle| idle.clear());
+    thread::sleep(Duration::from_millis(200));
+    let _holds_bs_one_place = connect(&b).unwrap();
+    let start = now();
+    let refused = a
+        .issue_as_within(read_record(), &Capability::root(), Duration::from_secs(5))
+        .expect_err("the door is full");
+    let took = start.elapsed();
+    assert!(is_full_door(&refused), "{refused:?}");
+    assert!(took < MARGIN, "refused after {took:?}, not at once");
+    let _ = std::fs::remove_file(&b);
+}
+
+/// At most two stay idle also when callers waited: 20 slow calls through a pool of 16, so
+/// four wait, all ending close together.
+#[test]
+fn calls_that_end_together_with_waiters_leave_at_most_two_idle() {
+    let path = socket("waiters-idle");
+    serve_capped(&path, Duration::from_millis(300), MAX_CONNECTIONS);
+    let client = Arc::new(connect(&path).unwrap());
+    for answer in at_once(&client, 20, "urn:test:slow", Duration::from_secs(10)) {
+        assert_eq!(answer.expect("each call answers").0.bytes, b"slow");
+    }
+    let (idle, taken) = client.pool.counts();
+    assert!(idle <= pool::MAX_IDLE, "{idle} idle");
+    assert_eq!(idle, taken, "no connection is out");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An established connection, for a test of the pool alone.
+fn link() -> Link {
+    Link {
+        stream: UnixStream::pair().unwrap().0,
+        version: PROTOCOL_VERSION,
+    }
+}
+
+/// Wait until `pool` has `n` callers waiting.
+fn until_waiting(pool: &Pool, n: usize) {
+    let start = now();
+    while pool.waiting() < n {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "never {n} waiting"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A connection given back is kept for each waiter: three wait for an established connection,
+/// two were given back before any of them woke, and the third given back is kept, not closed
+/// as a third idle one would be when nobody waits.
+#[test]
+fn a_connection_given_back_is_kept_for_each_waiter() {
+    let pool = Pool::new(4, Vec::new());
+    let mut out = pool.lend(None).ok().expect("a place");
+    *out = Some(link());
+    thread::scope(|scope| {
+        let waiters: Vec<_> = (0..3)
+            .map(|_| scope.spawn(|| pool.lend_established(Some(now() + Duration::from_secs(2)))))
+            .collect();
+        until_waiting(&pool, 3);
+        pool.put_idle_unheard(vec![link(), link()]);
+        drop(out);
+        // Each lease is held until all have answered, so none is lent twice.
+        let leases: Vec<_> = waiters
+            .into_iter()
+            .map(|waiter| waiter.join().unwrap())
+            .collect();
+        for lease in &leases {
+            let lease = lease.as_ref().ok().expect("every waiter has a connection");
+            assert!(lease.is_some(), "an established one");
+        }
+    });
+    // Each waiter's lease went back once it was done, with nobody waiting.
+    assert_eq!(pool.counts(), (pool::MAX_IDLE, pool::MAX_IDLE));
+}
+
+/// A freed place wakes a waiter that can use it, even when one that cannot (a call waiting
+/// for an established connection) began waiting first.
+#[test]
+fn a_freed_place_wakes_the_waiter_that_can_use_it() {
+    let pool = Pool::new(1, Vec::new());
+    let out = pool.lend(None).ok().expect("a place");
+    thread::scope(|scope| {
+        let established = scope.spawn(|| {
+            pool.lend_established(Some(now() + Duration::from_secs(3)))
+                .is_ok()
+        });
+        until_waiting(&pool, 1);
+        let place = scope.spawn(|| {
+            let lent = pool.lend(Some(now() + Duration::from_secs(3))).is_ok();
+            (lent, now())
+        });
+        until_waiting(&pool, 2);
+        let freed = now();
+        drop(out);
+        let (lent, at) = place.join().unwrap();
+        assert!(lent, "the place is lent");
+        let took = at.saturating_duration_since(freed);
+        assert!(took < MARGIN, "woken after {took:?}");
+        // It waits for a connection that never comes; its answer is not under test.
+        let _ = established.join().unwrap();
+    });
+}
+
+/// Kept for a waiter, and for no more than one each: one waits, three were given back before
+/// it woke, and a fourth given back is closed. Once the waiter is done, two stay idle.
+#[test]
+fn at_most_two_stay_idle_once_the_waiters_have_theirs() {
+    let pool = Pool::new(5, Vec::new());
+    let mut out = pool.lend(None).ok().expect("a place");
+    *out = Some(link());
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            pool.lend_established(Some(now() + Duration::from_secs(2)))
+                .is_ok()
+        });
+        until_waiting(&pool, 1);
+        pool.put_idle_unheard(vec![link(), link(), link()]);
+        drop(out);
+        assert!(waiter.join().unwrap(), "the waiter has a connection");
+    });
+    assert_eq!(pool.counts(), (pool::MAX_IDLE, pool::MAX_IDLE));
+}

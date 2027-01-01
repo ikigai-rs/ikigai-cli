@@ -18,10 +18,14 @@ the wait, the dial and the head of a streamed call. No wire change: each connect
 hello, so v7 and v8 peers are met at their own version on every connection. Additive to
 ikigai-ipc's API (`DEFAULT_CONNECTIONS`, `RUN_GRACE`, `with_connections`, `connections`).
 
-After a busy moment a mount keeps at most two connections idle (when no call is waiting), so it
-no longer fills the peer's door for the door's 600-second idle limit; and a call whose fresh
-connection a full door refuses waits, within its deadline, for one of the mount's own
-connections to come back instead of failing. The peer is told the run's time left as it is
+After a busy moment a mount keeps at most two connections idle (beyond one for each call still
+waiting for a connection), so it no longer fills the peer's door for the door's 600-second idle
+limit; and a plain call whose fresh connection the peer's own full door refuses waits, within
+its deadline, for one of the mount's own connections to come back instead of failing. It is
+sent again only when the peer closed the connection behind the refusal, which its own door
+does and a peer passing on a refusal from a host further away does not: such a refusal is the
+answer, so a write or a read that ran on the peer never runs twice. A streamed call at a full
+door is refused rather than waiting. The peer is told the run's time left as it is
 when the call is sent, not when it began waiting, on a redial too; a streamed call's wait is
 bounded by the call deadline as a plain call's is, and `time_left: Some(Duration::MAX)` no
 longer panics it. Only a completed exchange returns a connection to the pool: a panic in the
@@ -32,7 +36,8 @@ records only its own call's spans, even while other calls through the same mount
 Before, the mount's one connection put them one after the other. **Two hosts that mount each
 other are not yet covered:** without a bound on identical calls in flight (the next build item
 of the design, in ikigai-engine), a loop between them now makes many more calls before it ends
-than it did when each mount carried one call at a time.
+than it did when each mount carried one call at a time, lasts much longer, and holds the
+mount's connections until it ends.
 
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a

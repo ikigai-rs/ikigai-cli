@@ -1866,7 +1866,8 @@ impl IpcResolver {
             self.call_timeout
         });
         let deadline = Deadline::for_call(bound, run_left, describing);
-        self.round_trip_under(&call, deadline.as_ref())
+        let mut call = call;
+        self.round_trip_under(&mut call, deadline.as_ref())
             .map_err(|error| match &deadline {
                 // A miss already worded (the wait for a connection) keeps its own sentence.
                 Some(_) if is_worded_miss(&error) => error,
@@ -1921,7 +1922,7 @@ impl IpcResolver {
         }
     }
 
-    fn round_trip_under(&self, call: &Call, deadline: Option<&Deadline>) -> io::Result<Reply> {
+    fn round_trip_under(&self, call: &mut Call, deadline: Option<&Deadline>) -> io::Result<Reply> {
         let mut guard = self.lend(deadline)?;
         let dialed_this_call = guard.is_none();
         if guard.is_none() {
@@ -1933,17 +1934,29 @@ impl IpcResolver {
         // stream borrow ends before the dead-connection path clears it.
         let failed = {
             let link = guard.as_ref().expect("stream just ensured");
+            at_send(call, deadline);
             match exchange(
                 &link.stream,
-                &at_send(call, deadline).as_sent_to(link.version),
+                &call.as_sent_to(link.version),
                 self.timeout,
                 deadline,
             ) {
                 Ok(reply) if dialed_this_call && refused_as_full(&reply) => {
-                    // The peer's door closes a connection it refused.
-                    *guard = None;
-                    drop(guard);
-                    return self.after_a_full_door(call, deadline, reply);
+                    match closed_behind(&link.stream, self.timeout, deadline) {
+                        // The peer's OWN door refused it: nothing ran.
+                        Behind::Closed => {
+                            *guard = None;
+                            drop(guard);
+                            return self.after_a_full_door(call, deadline, reply);
+                        }
+                        // Passed on from further away, after the call may have run: the
+                        // refusal is the answer, and the connection is a good one.
+                        Behind::Open => return Ok(reply),
+                        Behind::Spent => {
+                            *guard = None;
+                            return Ok(reply);
+                        }
+                    }
                 }
                 Ok(reply) => return Ok(reply),
                 Err(failed) => failed,
@@ -1969,15 +1982,25 @@ impl IpcResolver {
         // One redial + one replay; a second failure surfaces as-is. Both run inside what is
         // LEFT of the same deadline: a redial must not quietly restore patience.
         let fresh = self.redial(deadline)?;
+        at_send(call, deadline);
         match exchange(
             &fresh.stream,
-            &at_send(call, deadline).as_sent_to(fresh.version),
+            &call.as_sent_to(fresh.version),
             self.timeout,
             deadline,
         ) {
             Ok(reply) if refused_as_full(&reply) => {
-                drop(guard);
-                self.after_a_full_door(call, deadline, reply)
+                match closed_behind(&fresh.stream, self.timeout, deadline) {
+                    Behind::Closed => {
+                        drop(guard);
+                        self.after_a_full_door(call, deadline, reply)
+                    }
+                    Behind::Open => {
+                        *guard = Some(fresh);
+                        Ok(reply)
+                    }
+                    Behind::Spent => Ok(reply),
+                }
             }
             Ok(reply) => {
                 *guard = Some(fresh);
@@ -1993,7 +2016,7 @@ impl IpcResolver {
     /// and send the call on it. When it has none, the refusal is the answer.
     fn after_a_full_door(
         &self,
-        call: &Call,
+        call: &mut Call,
         deadline: Option<&Deadline>,
         refusal: Reply,
     ) -> io::Result<Reply> {
@@ -2010,9 +2033,10 @@ impl IpcResolver {
             }
         };
         let link = lease.take().expect("an established connection");
+        at_send(call, deadline);
         match exchange(
             &link.stream,
-            &at_send(call, deadline).as_sent_to(link.version),
+            &call.as_sent_to(link.version),
             self.timeout,
             deadline,
         ) {
@@ -2026,22 +2050,16 @@ impl IpcResolver {
     }
 }
 
-/// `call` as it is sent NOW: a run's time left measured at this instant, not when the call
-/// began waiting for a connection (ledger #5603, second round). Measured: a write with 1 s
-/// left that waited 650 ms was sent with 1000 ms.
-fn at_send(call: &Call, deadline: Option<&Deadline>) -> Call {
-    match (call, deadline.and_then(Deadline::run_left)) {
-        (Call::IssueWith(request, capability, with), Some(left)) if with.time_left_ms.is_some() => {
-            Call::IssueWith(
-                request.clone(),
-                capability.clone(),
-                ikigai_wire::IssueWith {
-                    time_left_ms: millis_up(left),
-                    ..*with
-                },
-            )
+/// Make `call` say the run's time left as measured NOW, just before it is sent, not when the
+/// call began waiting for a connection (ledger #5603, second round). Measured: a write with
+/// 1 s left that waited 650 ms was sent with 1000 ms. In place, so nothing is copied: the
+/// request and its body are sent as the caller built them (third round).
+fn at_send(call: &mut Call, deadline: Option<&Deadline>) {
+    if let (Call::IssueWith(_, _, with), Some(left)) = (call, deadline.and_then(Deadline::run_left))
+    {
+        if with.time_left_ms.is_some() {
+            with.time_left_ms = millis_up(left);
         }
-        _ => call.clone(),
     }
 }
 
@@ -2054,8 +2072,11 @@ fn millis_up(left: Duration) -> Option<u64> {
     .time_left_millis()
 }
 
-/// Whether `reply` is a door's refusal of a connection past its cap (`refuse_over_capacity`):
-/// nothing ran, and the connection is closed behind it.
+/// Whether `reply` SAYS a door refused a connection past its cap (`refuse_over_capacity`).
+///
+/// ⚠ Not that the peer's own door did: a peer whose endpoint ran the call and then met a full
+/// door further on passes the same typed error back unchanged (ledger #5603, third round:
+/// a write sent once ran twice). Only [`closed_behind`] tells the two apart.
 fn refused_as_full(reply: &Reply) -> bool {
     match reply {
         Reply::ErrorTyped(wire) => matches!(
@@ -2068,6 +2089,54 @@ fn refused_as_full(reply: &Reply) -> bool {
 
 /// How a door's refusal past its connection cap begins.
 const FULL_DOOR: &str = "the kernel server is at its limit of ";
+
+/// How long a call that was refused as full on a fresh connection waits to see that
+/// connection closed, within its own deadline. The door closes it as soon as the refusal is
+/// written, so on a local socket the close follows at once; this only bounds a peer that
+/// passed the refusal on and keeps the connection open.
+const CLOSE_GRACE: Duration = Duration::from_millis(250);
+
+/// What a fresh connection did after a refusal as full ([`closed_behind`]).
+enum Behind {
+    /// Closed: the peer's own door refused the call (`refuse_over_capacity` returns, and
+    /// drops the stream, right after writing it, in every version since the cap came in,
+    /// ledger #1665), so nothing ran and the call may be sent again.
+    Closed,
+    /// Still open: the peer served the call and passed on a refusal from further away.
+    Open,
+    /// Something else: bytes nobody asked for, or an error. Not certain, and not reusable.
+    Spent,
+}
+
+/// Whether the peer closed `stream` behind a refusal as full, waiting no longer than
+/// [`CLOSE_GRACE`] or what is left of `deadline` (ledger #5603, third round). Anything but a
+/// clean close is not certain, and a call is sent again only when it is certain that the
+/// peer's own door refused it: a Sink or a Delete must never run twice.
+fn closed_behind(
+    stream: &UnixStream,
+    standing: Option<Duration>,
+    deadline: Option<&Deadline>,
+) -> Behind {
+    let wait = match deadline {
+        Some(deadline) => CLOSE_GRACE.min(deadline.until.saturating_duration_since(now())),
+        None => CLOSE_GRACE,
+    };
+    if wait.is_zero() || stream.set_read_timeout(Some(wait)).is_err() {
+        return Behind::Spent;
+    }
+    let mut byte = [0u8; 1];
+    let behind = loop {
+        match io::Read::read(&mut &*stream, &mut byte) {
+            Ok(0) => break Behind::Closed,
+            Ok(_) => break Behind::Spent,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if missed_a_deadline(&error) => break Behind::Open,
+            Err(_) => break Behind::Spent,
+        }
+    };
+    let _ = stream.set_read_timeout(standing);
+    behind
+}
 
 /// Classify a socket I/O error as a typed [`Error`] so the reliability overlays can
 /// act on it: a read/write deadline is a **transient** [`Timeout`](Error::Timeout),

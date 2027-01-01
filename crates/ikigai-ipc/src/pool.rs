@@ -23,9 +23,9 @@ use crate::Link;
 /// ([`IpcResolver::with_connections`](crate::IpcResolver::with_connections)).
 pub const DEFAULT_CONNECTIONS: usize = 16;
 
-/// How many connections the pool keeps idle when nobody waits for one (ledger #5603, second
-/// round). Past it a connection given back is closed, so a busy moment does not go on filling
-/// the peer's door for its idle limit (600 s) afterwards. Measured before this bound: a door
+/// How many connections the pool keeps idle beyond one for each call waiting (ledger #5603,
+/// second and third rounds). Past it a connection given back is closed, so a busy moment does
+/// not go on filling the peer's door for its idle limit (600 s) afterwards. Measured before this bound: a door
 /// with 8 places behind 4 mounts, 4 slow reads each at once, refused 8 of 16 and went on
 /// refusing new clients after the burst, because every connection stayed idle.
 pub(crate) const MAX_IDLE: usize = 2;
@@ -43,9 +43,19 @@ struct State {
     idle: Vec<Link>,
     /// Places taken: connections lent out, idle, or being dialed. Never above `size`.
     taken: usize,
-    /// Calls waiting in [`Pool::lend`] or [`Pool::lend_established`]. While any wait, a
-    /// connection given back is kept for them whatever [`MAX_IDLE`] says.
+    /// Calls waiting in [`Pool::lend`] or [`Pool::lend_established`]. A connection given
+    /// back is kept for each of them, beyond [`MAX_IDLE`] (see [`State::keeps_another`]).
     waiting: usize,
+}
+
+impl State {
+    /// Whether a connection given back now is kept idle: only while fewer than [`MAX_IDLE`]
+    /// plus one for each waiter are idle (ledger #5603, third round). Keeping every one while
+    /// anybody waited left 3 idle after 16 calls ended together with one waiter, and 6 with
+    /// four: each waiter takes one, so what is left once they have is at most `MAX_IDLE`.
+    fn keeps_another(&self) -> bool {
+        self.idle.len() < MAX_IDLE + self.waiting
+    }
 }
 
 /// Why no connection could be lent.
@@ -161,7 +171,7 @@ impl Pool {
         match link {
             // Kept for a waiter, or while few are idle. Otherwise closed, freeing its place,
             // so the peer's door is not held after a burst (see `MAX_IDLE`).
-            Some(link) if state.waiting > 0 || state.idle.len() < MAX_IDLE => {
+            Some(link) if state.keeps_another() => {
                 state.idle.push(link);
             }
             // A spent or never-dialed connection frees its place; the next call dials afresh.
@@ -178,6 +188,22 @@ impl Pool {
     pub(crate) fn counts(&self) -> (usize, usize) {
         let state = self.state.lock().expect("ipc pool lock");
         (state.idle.len(), state.taken)
+    }
+
+    /// How many calls wait for a connection, for a test.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.state.lock().expect("ipc pool lock").waiting
+    }
+
+    /// Add `links` idle, each in a place of its own, WITHOUT waking anyone: for a test that
+    /// stands for connections given back together before any waiter has woken.
+    #[cfg(test)]
+    pub(crate) fn put_idle_unheard(&self, links: Vec<Link>) {
+        let mut state = self.state.lock().expect("ipc pool lock");
+        state.taken += links.len();
+        assert!(state.taken <= self.size, "more places than the pool holds");
+        state.idle.extend(links);
     }
 
     /// Run `look` over the idle connections, for a test that looks at what the pool keeps.
