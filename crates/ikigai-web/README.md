@@ -786,21 +786,25 @@ Both counters are cumulative and start at zero. Stop the server after replay.
 Keep a `deviations.json` beside the adapter, even when its array is empty. The
 [web-lib declarations](tests/conformance/deviations.json) are an example. This
 file is ASCII JSON with LF line endings and has exactly `version` (the suite
-version) and `deviations` (an array). Each entry has exactly four nonempty
-strings: `id` (a unique case ID), `rule` (the case's exact `spec` citation),
-`behavior` (the exact observed differences described below), and `reason` (one
-line explaining the choice). Unknown fields, duplicate IDs, unknown cases,
-wrong rule citations and a version mismatch fail the run.
+version) and `deviations` (an array). Each entry has exactly `id` (a unique
+case ID), `rule` (the case's exact `spec` citation), `behavior` (an object), and
+`reason` (a nonempty, one-line explanation). The other strings are nonempty too.
+Unknown fields, duplicate IDs, unknown cases, wrong rule citations and a version
+mismatch fail the run.
 
-The `behavior` string lists only checks that differ from the case, in this order:
-`status N`, required headers in case-sensitive lexicographic key order, forbidden
-headers in case order, then `body`. Join them with comma and space. A required
-header difference is its declared name, a space, and the Rust debug representation
-of the array of actual values (for example `Content-Type ["text/plain"]`); a
-forbidden header present is `forbidden NAME`; a body difference is `body `
-followed by the Rust debug representation of the actual UTF-8 body. JSON escaping
-applies to the resulting string. Header and body comparisons use the same predicates
-as the rule; all checks not listed must still pass. Counters and ETag capture remain
+The `behavior` object contains only the parts that differ from the case, and at
+least one part. Unknown members are refused.
+
+| Part | Value |
+|---|---|
+| `status` | Actual status number. |
+| `headers` | Object mapping each differing required header name to its ordered array of actual values; an absent header has an empty array. |
+| `forbidden` | Array of forbidden header names that were present, in case order. |
+| `body` | Actual body string. |
+
+For example, `{"headers":{"Content-Type":["text/plain"]},"body":"one"}`
+pins both differences. Object member order does not matter; header value order
+does. All checks not listed must still pass. Counters and ETag capture remain
 mandatory. The runner prints every declaration in its summary, fails an undeclared
 or differently behaving departure, and reports a now-passing or removed case as a
 stale deviation. Remove or update stale entries deliberately when the suite changes.
