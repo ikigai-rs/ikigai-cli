@@ -1,7 +1,8 @@
-# What crosses a mount next: the path a request took, and the owner's changes
+# What crosses a mount next: the path a request took, the owner's changes, and the context
 
-**Status:** design note, 2026-12-31 (ledger #5570), second round. Nothing here is built. The
-decisions at the end are proposals until the owner accepts them.
+**Status:** design note, 2026-12-31 (ledger #5570), second round, with section 7 added (ledger #5618). The
+owner accepted all fifteen decisions in section 8 on 2026-12-31, as recommended. Nothing here is
+built yet; section 9 lists the build items.
 
 **Checked against.** This repository's `main` at `f985206` (ikigai 0.8.2, wire v11). Its lock
 holds ikigai-core 0.5.7, ikigai-resolve 0.8.1 and ikigai-engine 0.8.1. The note was also checked
@@ -11,7 +12,7 @@ file it comes from on those `main` branches. Where `main` and this repository's 
 point the note relies on, the note says so. On the points used here they did not differ.
 
 **Why now.** ikigai-hearth routes for other hosts: many hosts mount one router, and the router
-mounts them. That makes two gaps ordinary:
+mounts them. That makes three gaps ordinary:
 
 1. **A loop hangs.** Nothing that bounds a request inside one kernel crosses a mount. Core's
    depth budget (`Kernel::with_max_depth`, default 64) is per kernel and starts again at 0 on
@@ -20,6 +21,9 @@ mounts them. That makes two gaps ordinary:
    the mount, so every mounted read is `uncacheable` with the reason `mounted` (ikigai-resolve
    `as_held_here`). Ledger #1569 decided on 2026-10-15 that changes should cross, and #4113 is
    the build. In a chain of hosts, each host must also pass the changes on.
+
+3. **A context is dropped at a mount.** A request that runs as of an instant, or in any other
+   context, reaches the peer without it, and the answer does not say so (7.1).
 
 Read with: ikigai-core `docs/design/push.md` (the delivered-answer record, its four-step
 handshake, and "Decisions", where the host owns the record), `docs/design/events-and-resources.md`
@@ -266,8 +270,8 @@ request carries and its sub-requests inherit unchanged.
 
 | Call | Identity in the tag | A repeat is |
 |---|---|---|
-| `IssueIn` (every verb) | `"issue"`, the nonce, and `Request::id` of the request **as this host received it**, in its own names | the same nonce and the same `Request::id`, back at this host |
-| `EntriesIn` | `"entries"` and the nonce. **No prefix**, because an alias mount re-prefixes at each hop and the same listing can arrive under another prefix | **any** `EntriesIn` with the same nonce, back at this host, whatever its prefix |
+| `IssueIn` (every verb) | `"issue"`, the nonce, `Request::id` of the request **as this host received it**, in its own names, and the names of its contexts (7.2) | the same nonce, the same `Request::id` and the same contexts, back at this host |
+| `EntriesIn` | `"entries"`, the nonce and the names of its contexts. **No prefix**, because an alias mount re-prefixes at each hop and the same listing can arrive under another prefix | **any** `EntriesIn` with the same nonce and contexts, back at this host, whatever its prefix |
 
 Why `Request::id` "as received": the host checks the incoming request against its own tag. It
 computes both from the request in its own namespace, before its mount rewrites the target, so
@@ -436,7 +440,7 @@ it.**
 
 - **Key.** The forwarding mount keys on the principal of the capability it forwards under
   (`inv.capability`, clamped by the server to the channel's principal) and the `Request::id` of
-  the request it is about to send, which is what a loop repeats (2.4). A ring that changes the
+  the request it is about to send, with the names of its contexts, which is what a loop repeats (2.4). A ring that changes the
   arguments at every lap is not caught here. It fills the pool below and ends at the call
   deadline, or, from v12, at the depth budget. A socket owner with no principal (section 1's topology) is one caller.
 - **Past k.** Refused at once with `RetryAfter { delay: None }`, naming the bound: "this host
@@ -666,7 +670,7 @@ Moving to core's keyed hearing path later changes none of the wire.
 
 | Version | Carries | Waits on |
 |---|---|---|
-| **v12** | The path and the W3C context in **one new call context**: `Call::IssueIn(Request, Capability, CallContext)`, appended as `Call` variant **6**, with `CallContext { trace, retries, time_left_ms, w3c: Option<W3cContext>, via: Option<Via> }`. `Call::EntriesIn(Via, Option<prefix>)` as variant **7**. `WireError::Looped` as variant **15**. | Core's two `IssueContext` seams and `Error::Looped` (build item 4) |
+| **v12** | The path, the W3C context and the names of the contexts (7) in **one new call context**: `Call::IssueIn(Request, Capability, CallContext)`, appended as `Call` variant **6**, with `CallContext { trace, retries, time_left_ms, w3c: Option<W3cContext>, via: Option<Via>, contexts: Vec<Iri> }` (7.2). `Call::EntriesIn(Via, Option<prefix>, contexts)` as variant **7**. `WireError::Looped` as variant **15**. | Core's two `IssueContext` seams and `Error::Looped` (build item 4), and its contexts seam (item 16) |
 | **v13** | Changes: `Call::Changes`, `ChangesOpen`, `ChangeFrame`, the `track` field and the `tracked { left_ms }` / `untracked(reason)` reply flag | Nothing in core |
 
 (Today `Call` has variants 0 to 5, `IssueWith` being 5, and `WireError` has 0 to 14, `GaveUp`
@@ -697,7 +701,130 @@ in each face's repository.
 
 ---
 
-## 7. Decisions for the owner
+## 7. The context a request runs in
+
+Added on 2026-12-31 at the owner's direction: a context must work across hosts.
+
+### 7.1 What happens today: a mount drops it
+
+A request can run in a **context**: a chain of corridors that the host puts ahead of its own
+names (core `Scope`), so that one name has a different answer in each. `as-of=` is one. Nothing
+carries the chain to a peer, and the two ways to reach one behave differently:
+
+| How the peer is reached | A request in a context |
+|---|---|
+| The whole session runs on the peer (`--connect`) | Refused, with a sentence |
+| A prefix is mounted from the peer (`--mount`, `--override`, `--prefer`) | **The context is dropped, and nothing says so** |
+
+Measured on 2026-12-31 with the released ikigai 0.8.2 on macOS, at 16:00 local time (UTC-8). Host
+B is a plain `serve` on a Unix socket, and the client mounts all of it at `urn:far:`:
+
+```
+$ ikigai -c 'source urn:time:now as-of=2020-01-01T09:21:00Z'
+01:21
+$ ikigai --mount urn:far:=b.sock -c 'source urn:far:time:now as-of=2020-01-01T09:21:00Z'
+16:00
+```
+
+The second answer is the live time. The cause is in ikigai-resolve: `ForwardingEndpoint::invoke`
+forwards the request, the capability and the run, and never looks at the chain. It could not read
+the names if it did: core lets an endpoint ask only whether time is pinned
+(`Invocation::clock_pinned`), not which corridors it runs in.
+
+**The pinned-time case needs no new wire version to stop being wrong.** A mount that refuses when
+`clock_pinned()` is true turns a silent wrong answer into a sentence (build item 15). Carrying the
+time then replaces the refusal (build item 19).
+
+### 7.2 What crosses: names, never contents
+
+A call carries the **names** of its contexts, in stacking order, outermost first:
+
+```
+CallContext { …, contexts: Vec<Iri> }        // for example urn:iki:context:screen-reader:jaws
+```
+
+- **The peer uses its own definition of each name.** No space, binding or rule crosses. A caller
+  cannot make a peer resolve a name in a way the peer's owner did not write down.
+- **Bounds:** at most 8 names of at most 1,024 bytes each. A decoder refuses more before it
+  allocates.
+- **Every call that resolves carries them:** `IssueIn` for every verb, the describe `Meta`, and
+  `EntriesIn`. The listing matters. A mount decides what its peer has from the peer's directory, so
+  a name that exists only in one context would otherwise be missing at the mount. The mount
+  keeps one directory for each set of contexts.
+- **They are part of what makes two requests the same.** A call back to a host for the same name in
+  another context is not a loop, so the names join the identity in the path tag (2.4) and the key of
+  the bound on forwards (4.1).
+
+### 7.3 What a mount may send
+
+A context can say something about a person. `screen-reader:jaws` tells a peer that someone uses a
+screen reader, which browsers deliberately do not reveal. So **the mounting host's owner says which
+contexts each mount may send**, by name or by prefix, and the default is none:
+
+| The context | The mount |
+|---|---|
+| It crosses, and this mount may send it | Sends the name |
+| It crosses, and this mount may not send it | Refuses, and names the context and the setting |
+| It pins the time | Sends it once item 19 is built. Until then, refuses |
+| It belongs to this host alone, such as a table of short names | Is not sent, as today. The trace says so |
+| A confinement | Is unchanged: a corridor that contains a mount confines to whatever the mount reaches (core `resolution-scope.md`, decision 7) |
+
+A host marks a corridor as one that crosses when it injects it. Unmarked means this host alone.
+
+**To a peer below v12** the names cannot be sent, so the mount refuses. It never drops them.
+
+### 7.4 What the peer does with a name
+
+1. **Checks the grant.** Using a context needs `urn:cap:context:use:{name}`, held by the capability
+   already clamped to the channel's principal. A name the caller may not use and a name this host
+   does not define get the **same** refusal, `Denied`, so a caller cannot find out which contexts
+   exist by guessing.
+2. **Builds the chain** from its own definitions, in the order sent.
+3. **Resolves under the caller's capability.** A context changes which answer a name has. It never
+   adds access: each door it leads to still checks its own grant.
+
+**A definition is data.** It is a space declaration (core `space-declarations.md`), and most need
+no code. This one line makes a JAWS context out of names the host already has:
+
+```
+urn:skills:criteria:reader  ->  urn:skills:criteria:reader:jaws
+```
+
+A definition may also be a pattern with a checked value, such as
+`urn:iki:context:time:at:{instant}`.
+
+**A host in the middle.** A router may not define a context that the host behind it does. When the
+request's own target lies under one of its mounts, the router passes the names on, under the rules of
+7.3, and the last host decides. It never answers such a request itself.
+
+### 7.5 Caching
+
+- **On the peer,** the chain is already part of the cache key, by its names, so a JAWS answer is
+  never served in an NVDA context.
+- **A changed definition must be felt.** The key holds the name, not what it leads to. So every
+  answer computed in a context depends on that context's definition, including an answer that fell
+  through to the host's ordinary names because the context said nothing about it. Editing the
+  definition cuts them all. With v13 the cut reaches a mounting host as a `Changed` like any other.
+- **On the mounting side,** the local request ran in the same chain, so its copy is filed under it.
+- **A caller cannot poison another's answer.** Core's `door-context.md` (decision 5) refuses to let
+  a peer choose the cache partition of an answer. This is not that case: the peer picks from contexts
+  this host defined, and the answer filed there was computed there.
+
+### 7.6 When the server does not need to know
+
+If the host that **puts the answer together** is the caller's own, nothing above is needed. It
+resolves the name in its own context and asks peers only for plain names. That is the better shape
+when a context is private, and it works on today's wire. It needs a host on the caller's machine,
+which is one reason ikigai-hearth will also build for WASM. Even then, asking for
+`…:reader:jaws` alone tells the peer what asking in the context would have. A caller that must not
+reveal it asks for every reader's entry and picks at home.
+
+---
+
+## 8. Decisions for the owner
+
+Accepted on 2026-12-31, each as recommended. The questions stay as they were asked, with the
+alternatives.
 
 1. **Is a host on the path an opaque per-request HMAC tag, not a host id?** Recommend yes
    (2.1): it cannot be turned into a denial of someone else's request, and it names no host. A
@@ -741,9 +868,20 @@ in each face's repository.
 10. **Is the peer side of changes a host library on one root `Kernel::listen`, with core's keyed
     hearing path later and only if measured?** Recommend yes (6.3): it follows `push.md`'s
     decision that the host owns the record, and it unblocks v13 now.
-11. **Two wire versions: v12 (path, W3C, `Looped`), then v13 (changes)?** Recommend yes (6.3).
+11. **Two wire versions: v12 (path, W3C, contexts, `Looped`), then v13 (changes)?** Recommend yes
+    (6.3).
+12. **Does a request carry the names of its contexts, and the peer use its own definitions?**
+    Recommend yes (7.2). Sending the contents would let a caller decide how a peer's names resolve.
+13. **Does a mount send only the contexts its owner listed, and none by default?** Recommend yes
+    (7.3). A context can reveal something about a person. The cost is one more line in the
+    configuration, and a refusal that names it until it is there.
+14. **Do an unknown context and one the caller may not use get the same refusal?** Recommend yes
+    (7.4). The cost is that an honest mistake in a name reads as a missing grant, so the sentence says
+    both are possible.
+15. **Does a mount refuse a pinned time at once, before v12?** Recommend yes (7.1). A command that
+    gives a wrong answer today gives an error instead.
 
-## 8. Build items, one pull request each, in order
+## 9. Build items, one pull request each, in order
 
 | # | Repository | Item | Tests |
 |---|---|---|---|
@@ -751,7 +889,7 @@ in each face's repository.
 | 2 | ikigai-engine (`ikigai-resolve`) | The bound on forwards: per caller and identical request, 8 in flight (`mount.forwards.per_request`), refused at once with `RetryAfter { delay: None }` and a sentence naming the bound. The describe `Meta` counts under the key of the forward it describes for, and goes **with the run** of that request, not with none. A forwarding mount sends its call deadline as `time_left_ms` when the run has none. Wire v9, no version bump. | Two in-process kernels mounting each other over the item 1 transport: `source`, `meta` and `list` of a looping name end with the refusal within 1 s. The ninth concurrent copy of one request by one caller is refused, and an eighth is not. Another caller's copy of it, the same caller's read of another name, and the same caller's request for the same name with another argument all answer while eight are in flight. A read with its own deadline keeps that deadline. A describe carries the run's time left. |
 | 3 | ikigai-cli | Pin the loop as a CLI test: the section 1 topology (two `serve` sockets, `--override` each way) answers `source`, `meta` and `list` within a few seconds. The host config reads `mount.forwards.per_request` and `mount.connections`. Lands with or after the engine release carrying item 2. | `tests/mount_loop.rs`: each of the three calls returns the refusal naming `urn:shared:x` within 5 s. A host configured with `mount.forwards.per_request = 2` refuses the third concurrent read. |
 | 4 | ikigai-core | Additive: `IssueContext::with_depth(n)`, read back by `Invocation::depth` and refused by the existing budget, with no wrap at `u32::MAX`. An opaque path value in `IssueContext`, inherited unchanged by sub-requests and readable from the `Invocation`. `Error::Looped { target, hosts, through }`: class `Permanent`, never stored by the failure store, its kind word, display, JSON and Turtle faces, and vectors. | A request at `with_depth(63)` whose endpoint issues one sub-request is refused with `DepthExceeded { depth: 65 }` at `with_max_depth(64)` and is never stored. `with_depth(u32::MAX)` is refused, with no panic and no wrap. A sub-request sees its parent's path. A propagated `Looped` with a stated failure expiry is not stored. A composite that catches it is uncacheable. Its display matches 3.1 word for word. |
-| 5 | ikigai-cli (`ikigai-wire`) | Wire v12 codec: `Via`, `CallContext` (with `w3c`), `Call::IssueIn` (variant 6), `Call::EntriesIn` (variant 7), `WireError::Looped` (variant 15), `MAX_VIA_TAGS`. `for_peer` downgrades to `IssueWith`, `IssueAs` and `Entries`, and `Looped` to `OverBudget(sentence)` for v9 to v11 and `Endpoint(sentence)` for v7 and v8. Shared vectors for the faces. | Postcard layout pinned byte for byte. A 33-tag `Via` is refused before allocation. `for_peer(11)` drops `via` and `w3c` and keeps `IssueWith`'s fields. `Looped` reaches a v11 peer as `OverBudget` and a v8 peer as `Endpoint`, each with the same sentence, which names no mount even when `through` is set. Vector drift covers the new vectors. |
+| 5 | ikigai-cli (`ikigai-wire`) | Wire v12 codec: `Via`, `CallContext` (with `w3c` and `contexts`), `Call::IssueIn` (variant 6), `Call::EntriesIn` (variant 7), `WireError::Looped` (variant 15), `MAX_VIA_TAGS`. `for_peer` downgrades to `IssueWith`, `IssueAs` and `Entries` when there are no contexts, and refuses when there are (7.3). It turns `Looped` into `OverBudget(sentence)` for v9 to v11 and `Endpoint(sentence)` for v7 and v8. Shared vectors for the faces. | Postcard layout pinned byte for byte. A 33-tag `Via` is refused before allocation. `for_peer(11)` drops `via` and `w3c` and keeps `IssueWith`'s fields. `Looped` reaches a v11 peer as `OverBudget` and a v8 peer as `Endpoint`, each with the same sentence, which names no mount even when `through` is set. Vector drift covers the new vectors. |
 | 6 | ikigai-engine (`ikigai-resolve`) | The path in the mount: draw a nonce, append the tag for the request as received (2.4), carry depth, send it on the describe `Meta` too. On the way back, rewrite `Looped`'s `target` and replace `through` under the listing rule (3.2). An `EntriesIn` with a prefix prunes the walk. | A two-host ring refuses on the first repeat on `source`, `meta` and `list`. `urn:shared:x` one way and `urn:shared:y` the other way both answer. A callback for another name through the same two hosts answers. A forged tag from a third party does not refuse. A caller that cannot list the mount's rows reads no mount and no host. A `through` from downstream never reaches the caller. After a refusal, `<stem>:ikigai:mount-unavailable` still reports the peer as answering. Two hosts mounting disjoint prefixes of each other list without a loop. |
 | 7 | ikigai-cli (`ikigai-ipc`, `ikigai-quic`) | The servers read `Via`: refuse a repeat with `Looped` before the kernel resolves, start the request at `depth.checked_add(1)` (refuse on overflow or past the budget), and install the path. `EntriesIn` with a prefix prunes, then filters after `scoped_entries`. | The item 3 test now asserts a refusal on the first lap. A `Via` with depth `u32::MAX` is refused with `DepthExceeded`, not wrapped. A v11 client gets the loop as `OverBudget` with the sentence. A prefix listing returns only that prefix's rows, and none outside the capability. |
 | 8 | ikigai-cli (`ikigai-web`, the door) and the faces | #5120: a door's `traceparent` rides `CallContext::w3c` to a v12 peer. Each face adds `w3c` and `Looped` to its v12 codec. The door answers `Looped` with 508. | A traced door read through a mount shows the same W3C trace id on both hosts. A v11 peer gets no `w3c` and answers. A loop through the door is a 508 whose text and page carry the sentence. |
@@ -761,9 +899,15 @@ in each face's repository.
 | 12 | ikigai-engine (`ikigai-resolve`) | The mounting side: subscribe, store only when `tracked` and unraced, hang each copy on its own thread, cut on `Changed`, cut everything on `Ended`, `Degraded` or a drop, the `mount-untracked` uncached reason, and the expiry from 5.7. | A mounted read is a cache hit the second time, and fresh after the peer writes. A dropped connection makes the next read go to the peer. So does 15 seconds of silence, and a clock that jumps an hour ahead. A `Changed` delivered before its reply, and one delivered between the reply and the store, each leave nothing stored. Untracked replies are never stored. **Time:** a copy expires at `sent + left_ms` on the mounting side's clock, even when the instant in the representation says later. A reply delayed in transit expires that much sooner. An `untracked(uncacheable)` reply is never stored. |
 | 13 | ikigai-engine + ikigai-cli | The chain: a middle host claims `tracked` only when every part is tracked, passes changes on, and sends the minimum time left. Tracked listings on `urn:kernel:bindings`. | Three hosts: a write on C reaches A's cache as a cut. C at v12 makes B answer `untracked`, so A caches nothing. A's copy never outlives C's expiry, with B's and C's clocks skewed. A binding added on the peer refreshes the mount's directory without waiting for `ENTRIES_REDIAL_AFTER`. |
 | 14 | ikigai-core (later, only if measured) | The residency-free hearing path keyed by delivered threads (`push.md` follow-ups 2 and 3), so item 9 no longer hears every cut. | `push.md`'s measurement under fan-out and churn, against item 9's root listener. |
+| 15 | ikigai-engine (`ikigai-resolve`) | **Now, no wire change.** A mount refuses a request whose time is pinned (`Invocation::clock_pinned`), with `Unsupported` and a sentence that names the mount and says the peer would answer with its live time. | The two commands of 7.1: the second is refused, and with no `as-of=` it answers as before. The same for `--override` and `--prefer`, where the refusal must not fall back to the local name as if the peer had none. A streamed read and a `Meta` are covered. |
+| 16 | ikigai-core | Additive: a host marks a corridor as one that crosses when it injects it. An endpoint can read the **names** of those, in order, and never a space or an unmarked name. An answer computed in a marked context depends on that context's definition, whether or not the context bound the name. | An endpoint sees the marked names in stacking order and no unmarked one. An answer that fell through the context is cut when the definition is. An empty set of contexts leaves today's cache keys byte for byte as they are. |
+| 17 | ikigai-cli (servers and host config) | The receiving side: contexts declared in the host config, the grant `urn:cap:context:use:{name}`, the chain built from the host's own definitions, and a router that passes on a name it does not define. Needs items 5 and 16. | One name gives two callers two answers in two contexts, both cached, and neither is served to the other. An undefined name and an ungranted one give the same bytes of refusal. A context that leads to a name the caller may not read is refused at that name. A router without the definition passes it on, and refuses when the target is its own. An edited definition changes the next answer. |
+| 18 | ikigai-engine (`ikigai-resolve`) | The mounting side: send the names a mount may send (`mount.context`), refuse the others and refuse a peer below v12, and keep one directory for each set of contexts. Needs items 5 and 16. | A context that is not listed is refused, and the sentence names it and the setting. Nothing about it reaches the peer. A v11 peer gives a refusal, never a plain answer. A name bound only in the context is found through the mount. The ninth identical request in one context is refused while the same name in another answers. |
+| 19 | ikigai-engine + ikigai-cli | The first shared context: `as-of=` crosses as `urn:iki:context:time:at:{instant}`, and replaces item 15's refusal for a v12 peer that grants it. | The second command of 7.1 answers `01:21`. Three hosts in a chain give the same instant. A malformed instant is refused. |
 
 **Order.** Items 1 to 3 end the hang with no wire bump. Item 1 is the one that matters most on
 Unix sockets: without it, the bound in item 2 is never reached (section 4). Item 4 (core) comes
 before 5 to 8, which make the refusal immediate and say "loop". Items 9 to 13 are #4113. They
 need nothing from core, so they may run beside 4 to 8. Only v13's version number comes after
-v12's. Item 14 waits on a measurement.
+v12's. Item 14 waits on a measurement. Item 15 needs nothing and can go first. Items 16 to 19 are the
+context (section 7). They share v12 with the path, so item 5's codec carries the names from the start.
