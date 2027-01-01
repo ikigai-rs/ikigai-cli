@@ -3,7 +3,7 @@
 ## Unreleased
 
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
-proposes two additions to what crosses a mount. The first is the path a request has taken: a
+proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new
 error class that says the request came back and that a mount is the thing to fix. The second
 is the owner's changes: a subscription whose messages name only the mounting side's own keys,
@@ -12,8 +12,10 @@ two hosts that each `--override` one prefix to the other give no answer until th
 300-second transport deadline. It measures why. A Unix-socket mount forwards one call at a time
 under a lock, so a deadline sent with the request does not end the loop. It proposes a bound on
 forwards for each caller and identical request, set by the operator, and shows which parts of the changes a
-host library can build on core's `Kernel::listen` today. It ends with eleven decisions and
-fourteen build items. Documentation only; nothing in the binary or the libraries changes.
+host library can build on core's `Kernel::listen` today. The third is the
+context a request runs in, sent by name: today a mounted prefix drops it, so `as-of=` through a
+mount answers with the live time. It ends with fifteen decisions, all accepted, and
+nineteen build items. Documentation only; nothing in the binary or the libraries changes.
 
 **`ikigai mcp` lists a mounted host once per `tools/list`** (ledger #5569). Each templated
 tool was described by `Kernel::describe_pattern`, which lists the whole space again to find
