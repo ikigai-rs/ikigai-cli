@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use ikigai_core::{
-    Body, BodyIssue, Bytes, Capability, Clock, Error, Expiry, Kernel, Representation, Request,
+    Body, BodyIssue, Bytes, Capability, Error, Expiry, Kernel, Representation, Request,
 };
 use ikigai_resolve::{CacheStatus, Resolver, RunContext, SpanCollector};
 use ikigai_wire::{
@@ -140,7 +140,10 @@ pub(crate) async fn answer_streamed(
     } = head;
     admit(&mut request, session);
     let capability = session.authority().clamp(&capability);
-    let context = with.issue_context(ikigai_core::SystemClock.now());
+    let context = match with.run_on(kernel) {
+        Ok(context) => context,
+        Err(error) => return reply(send, Some(recv), failed(&error), version).await,
+    };
     let mut recv = Some(recv);
     let mut inflow = None;
     let mut issue = Err(context);

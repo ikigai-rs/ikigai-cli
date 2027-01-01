@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::executor::block_on;
 use futures::StreamExt;
 use ikigai_core::{
-    Body, BodyIssue, Bytes, Capability, Clock, Error, Expiry, Kernel, Representation, Request,
+    Body, BodyIssue, Bytes, Capability, Error, Expiry, Kernel, Representation, Request,
 };
 use ikigai_resolve::{CacheStatus, Resolver, RunContext, SpanCollector};
 use ikigai_wire::{
@@ -59,7 +59,16 @@ pub(crate) fn answer_streamed(
     } = head;
     let request = admission.admit_request(request);
     let capability = admission.admit_capability(&capability);
-    let context = with.issue_context(ikigai_core::SystemClock.now());
+    let context = match with.run_on(kernel) {
+        Ok(context) => context,
+        Err(error) => {
+            if let Some(body) = body {
+                let inflow = Inflow::new(stream.try_clone()?, body.len);
+                let _ = inflow.settle(None)?;
+            }
+            return write_reply(stream, failed(&error), peer_version);
+        }
+    };
     let (inflow, issue) = match body {
         Some(body) => {
             let inflow = Inflow::new(stream.try_clone()?, body.len);

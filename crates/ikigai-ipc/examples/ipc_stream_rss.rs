@@ -114,7 +114,8 @@ fn main() {
             .bind(Exact::new("urn:rss:count"), counter()),
     ))
     // Root may buffer the whole answer when a mode collects it on the server.
-    .with_stream_memory(TOTAL as u64 * 2, TOTAL as u64 * 2);
+    .with_stream_memory(TOTAL as u64 * 2, TOTAL as u64 * 2)
+    .with_clock(Arc::new(ikigai_core::SystemClock));
     std::thread::spawn(move || {
         let _ = ikigai_ipc::serve_on(kernel, listener);
     });
