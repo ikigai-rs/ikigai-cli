@@ -906,3 +906,64 @@ fn a_panic_in_the_upload_reader_closes_its_connection() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+/// A streamed call to a peer older than v10 goes as the collected exchange, with the run's
+/// own time left: not the local deadline, which already holds [`RUN_GRACE`], so the grace is
+/// not added twice.
+#[test]
+fn a_streamed_call_to_a_pre_v10_peer_passes_on_the_runs_own_time_left() {
+    const V9: u32 = 9;
+    assert!(speaks(V9) && !streams(V9));
+    let path = socket("pre-v10-left");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let (told, heard) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            let told = told.clone();
+            thread::spawn(move || {
+                let mut s = &stream;
+                let Some(hello) = read_frame(&mut s).ok().and_then(|f| decode_hello(&f)) else {
+                    return;
+                };
+                let answer = Hello {
+                    version: V9,
+                    mode: HelloMode::Verbatim,
+                };
+                if write_hello(&mut s, &answer).is_err() || hello.version != V9 {
+                    return;
+                }
+                while let Ok(call) = read_message::<_, Call>(&mut s) {
+                    if let Call::IssueWith(_, _, with) = call {
+                        let _ = told.send(with.time_left_ms);
+                    }
+                    let reply = Reply::Resolved(text("v9"), CacheStatus::Miss);
+                    if write_message(&mut s, &reply).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let client = connect(&path).unwrap();
+    let mut streamed = client
+        .issue_streamed(
+            source("urn:test:anything"),
+            &Capability::root(),
+            &one_second_left(),
+            None,
+        )
+        .expect("a v9 peer answers collected");
+    let mut body = Vec::new();
+    io::Read::read_to_end(&mut streamed, &mut body).unwrap();
+    assert_eq!(body, b"v9");
+    let left = heard
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("a deadline crossed");
+    assert!(
+        left <= 1_000,
+        "told {left} ms: the run's 1 s, not the run and the grace"
+    );
+    let _ = std::fs::remove_file(&path);
+}
