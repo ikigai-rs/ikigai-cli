@@ -48,7 +48,13 @@ use ikigai_wire::{
     PROTOCOL_VERSION,
 };
 
+mod pool;
 mod stream;
+
+#[cfg(test)]
+mod pool_tests;
+use pool::Pool;
+pub use pool::DEFAULT_CONNECTIONS;
 pub use stream::Streamed;
 // The caller's body for a streamed call ([`IpcResolver::issue_streamed`]).
 pub use ikigai_wire::Upload;
@@ -518,11 +524,17 @@ fn clear_stale(path: &Path, me: u32) -> io::Result<()> {
 /// ★ **128, and why.** Each connection is one OS thread and one file descriptor, and a process
 /// launchd starts gets a soft limit of **256** descriptors unless its plist raises it
 /// (`launchctl limit maxfiles`, measured on plasma 2026-10-16), so 128 leaves half of that for
-/// the rest of the host: its own files, its watcher, its other doors. It is far above any
-/// legitimate fan-in seen: on 2026-10-16 gonk's door held 2 connections and plasma's
-/// `ikigai serve` 1. And a connection is one resolution at a time, so 128 concurrent
-/// resolutions is already several times what an 18-core machine can run usefully. Past it a
-/// client gets a typed [`Unavailable`](Error::Unavailable) (see [`serve_shared_on_with`]).
+/// the rest of the host: its own files, its watcher, its other doors. A connection is one
+/// resolution at a time, so 128 concurrent resolutions is already several times what an
+/// 18-core machine can run usefully. Past it a client gets a typed
+/// [`Unavailable`](Error::Unavailable) (see [`serve_shared_on_with`]).
+///
+/// ⚠ A client is NOT one connection. The fan-in measured on 2026-10-16 (gonk's door held 2
+/// connections, plasma's `ikigai serve` 1) predates the mount pool (ledger #5603): a mounting
+/// [`IpcResolver`] now holds up to [`DEFAULT_CONNECTIONS`] (16) at once during a burst, so 8
+/// busy mounts can fill this cap. After a burst each keeps at most 2 idle, and a mount whose
+/// fresh connection is refused here waits for one of its own to come back rather than
+/// failing, so a full door slows such a mount rather than failing it.
 pub const MAX_CONNECTIONS: usize = 128;
 
 /// How long a connection may stay silent BETWEEN calls before the door closes it:
@@ -602,6 +614,10 @@ impl Limits {
 
     /// Close a connection silent for `timeout` between calls. Panics on zero, which a socket
     /// cannot take as a timeout.
+    ///
+    /// Keep it at 250 ms or more: a mount takes a connection closed sooner than that after a
+    /// "limit of connections" refusal as this door's own refusal, and may send the call again
+    /// (ledger #5603).
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         assert!(
             !timeout.is_zero(),
@@ -946,9 +962,7 @@ fn refuse_over_capacity(stream: UnixStream, cap: usize) {
     if read_frame(&mut bounded(&call)).is_err() {
         return;
     }
-    let refusal = Error::Unavailable(format!(
-        "the kernel server is at its limit of {cap} connections; try again shortly"
-    ));
+    let refusal = Error::Unavailable(format!("{FULL_DOOR}{cap} connections; try again shortly"));
     let answer = step();
     let _ = stream::write_reply(
         &mut bounded(&answer),
@@ -995,6 +1009,11 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// wire and decremented per hop; that is a protocol change and is not this. Until then, a
 /// deep federation raises `describe.timeout` at the outermost kernel.
 pub const DEFAULT_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long past a run's time left a call through this transport still waits: room for the
+/// peer's answer at that instant (it is sent the same time left) to cross back. See the
+/// private `Deadline::for_call`.
+pub const RUN_GRACE: Duration = Duration::from_millis(250);
 
 /// Connect to a kernel server listening on `path`, with the default I/O timeout.
 pub fn connect(path: &Path) -> io::Result<IpcResolver> {
@@ -1107,8 +1126,8 @@ fn connect_trusting(
         describe_timeout: Some(DEFAULT_DESCRIBE_TIMEOUT),
         call_timeout: timeout,
         mode,
-        stream: Mutex::new(Some(link)),
-        tracer: Mutex::new(None),
+        pool: Pool::new(DEFAULT_CONNECTIONS, vec![link]),
+        tracer: Mutex::new(Vec::new()),
     })
 }
 
@@ -1259,16 +1278,25 @@ pub struct IpcResolver {
     /// The hello mode every (re)dial declares — a redialed alias mount must
     /// re-present itself as one.
     mode: HelloMode,
-    /// The live connection, or `None` after a failure that spent it — the peer gone
-    /// ([`is_dead_connection`]) or a deadline missed mid-exchange
-    /// ([`missed_a_deadline`]) — in which case the next call redials. The mutex also
-    /// serializes whole round-trips: the protocol is strict request/reply on one stream,
-    /// so two concurrent calls interleaving frames would desync it.
-    stream: Mutex<Option<Link>>,
+    /// The connections to the peer, at most [`DEFAULT_CONNECTIONS`] unless
+    /// [`with_connections`](IpcResolver::with_connections) says otherwise. Each call holds one
+    /// for its whole round trip: the protocol is strict request/reply on one stream, so two
+    /// calls interleaving frames on one connection would desync it. A failure that spends a
+    /// connection (the peer gone, [`is_dead_connection`], or a deadline missed mid-exchange,
+    /// [`missed_a_deadline`]) frees its place, and a later call dials a fresh one. Before the
+    /// pool (ledger #5603) this was ONE connection under a mutex, so a slow call held every
+    /// other call through the mount.
+    pool: Pool,
     /// The tracer the `trace` command installs. When set, a resolution is sent as
     /// [`Call::IssueTraced`] and the server's returned spans are forwarded here —
     /// so a `--connect` trace shows the *remote* kernel's execution tree.
-    tracer: Mutex<Option<Arc<dyn Tracer>>>,
+    ///
+    /// ★ One per calling THREAD (ledger #5603, second round). Calls through one mount now
+    /// overlap, and one slot for the whole resolver put a second caller's spans into the
+    /// first caller's trace. The engine's `trace` sets the tracer, awaits the call and clears
+    /// it; this resolver's async methods are the trait's defaults, which call the blocking
+    /// methods with no await point between, so set, call and clear run on one thread.
+    tracer: Mutex<Vec<(std::thread::ThreadId, Arc<dyn Tracer>)>>,
 }
 
 /// Which half of a request/reply exchange failed. The distinction carries replay
@@ -1321,6 +1349,13 @@ struct Deadline {
     bound: Duration,
     /// Whether the call was a self-description, for the error's wording.
     describing: bool,
+    /// Whether the bound is the time the caller's RUN had left, smaller than the call's own
+    /// deadline (ledger #5603), for the error's wording.
+    by_run: bool,
+    /// When the caller's run ends, if it has a deadline: what the peer is told is left is
+    /// measured from here at the moment the call is SENT, not when its wait for a connection
+    /// began (ledger #5603, second round).
+    run_until: Option<std::time::Instant>,
     /// Whether the last arming was cut short by THIS deadline rather than the standing
     /// timeout, so a timeout that fires a hair early still reads as this deadline's miss.
     capped: std::cell::Cell<bool>,
@@ -1333,12 +1368,79 @@ fn now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+/// `after` from now, or a century from now when that overflows the clock
+/// (`time_left: Some(Duration::MAX)` must not panic).
+fn later(after: Duration) -> std::time::Instant {
+    let at = now();
+    at.checked_add(after)
+        .or_else(|| at.checked_add(Duration::from_secs(100 * 365 * 24 * 3600)))
+        .unwrap_or(at)
+}
+
 impl Deadline {
     fn new(bound: Duration, describing: bool) -> Self {
         Deadline {
-            until: now() + bound,
+            until: later(bound),
             bound,
             describing,
+            by_run: false,
+            run_until: None,
+            capped: std::cell::Cell::new(false),
+        }
+    }
+
+    /// The deadline of one call: the smaller of its own `bound` (the call or describe
+    /// deadline) and `run_left`, the time the caller's run has left (ledger #5603). The run's
+    /// time bounds the wait for a connection and every read and write, so a run that has 1 s
+    /// left is answered within about 1 s even when the peer is silent or every connection is
+    /// busy. `None` when there is neither.
+    ///
+    /// ★ The run's side gets [`RUN_GRACE`] on top, never past the call's own bound. The peer
+    /// is sent the same time left (`IssueWith`) and answers at it, with its own typed
+    /// `timeout` or with what it had; a local bound at exactly that instant would cut that
+    /// answer off in transit and report a bare cancel instead. So a spent run still reaches
+    /// the peer and is answered by it, as it was before the pool
+    /// (`crates/ikigai-cli/tests/prefer_run_context.rs`), and a silent peer costs the run's
+    /// time left and the grace, not the call deadline.
+    fn for_call(
+        bound: Option<Duration>,
+        run_left: Option<Duration>,
+        describing: bool,
+    ) -> Option<Self> {
+        let deadline = match (bound, run_left) {
+            (Some(bound), Some(left)) if left < bound => Some(Deadline::for_run(
+                left,
+                left.saturating_add(RUN_GRACE).min(bound),
+                describing,
+            )),
+            (Some(bound), _) => Some(Deadline::new(bound, describing)),
+            (None, Some(left)) => Some(Deadline::for_run(
+                left,
+                left.saturating_add(RUN_GRACE),
+                describing,
+            )),
+            (None, None) => None,
+        };
+        deadline.map(|deadline| Deadline {
+            run_until: run_left.map(later),
+            ..deadline
+        })
+    }
+
+    /// What is left of the caller's run now, if it has a deadline.
+    fn run_left(&self) -> Option<Duration> {
+        self.run_until
+            .map(|until| until.saturating_duration_since(now()))
+    }
+
+    /// A deadline set by a run with `left`, ending `patience` from now.
+    fn for_run(left: Duration, patience: Duration, describing: bool) -> Self {
+        Deadline {
+            until: later(patience),
+            bound: left,
+            describing,
+            by_run: true,
+            run_until: None,
             capped: std::cell::Cell::new(false),
         }
     }
@@ -1370,18 +1472,54 @@ impl Deadline {
     fn missed(&self, peer: &Path) -> io::Error {
         // `Debug` keeps the unit (`300ms`, `30s`); `as_secs()` reports `300ms` as `0s`.
         let (peer, bound) = (peer.display(), self.bound);
+        let within = if self.by_run {
+            format!("within {bound:?}, the time its run had left")
+        } else {
+            format!("within {bound:?}")
+        };
         io::Error::new(
             io::ErrorKind::TimedOut,
             Missed(if self.describing {
-                format!("the peer at {peer} did not describe itself within {bound:?}")
+                format!("the peer at {peer} did not describe itself {within}")
             } else {
                 format!(
-                    "the peer at {peer} did not answer within {bound:?}; the call was canceled \
+                    "the peer at {peer} did not answer {within}; the call was canceled \
                      (its connection is dropped)"
                 )
             }),
         )
     }
+
+    /// The error a call gets when every one of the mount's `size` connections stayed busy
+    /// until this deadline (ledger #5603). Nothing was sent, so nothing needs canceling.
+    fn no_connection(&self, peer: &Path, size: usize) -> io::Error {
+        let (peer, bound) = (peer.display(), self.bound);
+        let connections = if size == 1 {
+            "its one connection to the peer".to_string()
+        } else {
+            format!("all {size} of its connections to the peer")
+        };
+        let waited = if self.by_run {
+            format!("{bound:?}, the time the run had left")
+        } else {
+            format!("{bound:?}")
+        };
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            Missed(format!(
+                "the mount to the peer at {peer} kept {connections} busy with other calls \
+                 for {waited}, so this call was never sent; try again once one of them \
+                 answers"
+            )),
+        )
+    }
+}
+
+/// Whether `error` already carries its own [`Missed`] sentence.
+fn is_worded_miss(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<Missed>().is_some())
 }
 
 /// The payload of a missed [`Deadline`], so [`wire_error`] can tell it from the standing
@@ -1647,7 +1785,7 @@ impl IpcResolver {
         // the resolution and ship its spans back, then forward them to the tracer —
         // so the tree shows the *remote* kernel's execution. `parent_span` is None:
         // the whole session runs remotely, so the remote root is the trace root.
-        let tracer = self.tracer.lock().expect("tracer lock").clone();
+        let tracer = self.tracer();
         let trace = tracer.as_ref().map(|_| TraceContext {
             trace_id: 1,
             parent_span: None,
@@ -1655,7 +1793,10 @@ impl IpcResolver {
         // A run that carries a pool or a deadline goes as `IssueWith` (wire v9); the
         // exchange downgrades it for a peer that negotiated an older version.
         let call = Call::issue_in_run(request, capability, trace, run);
-        match self.round_trip_within(call, explicit).map_err(wire_error)? {
+        match self
+            .round_trip_within(call, explicit, run.time_left)
+            .map_err(wire_error)?
+        {
             Reply::Resolved(representation, status) => Ok((representation, status)),
             Reply::ResolvedTraced(representation, status, events) => {
                 if let Some(tracer) = &tracer {
@@ -1708,31 +1849,85 @@ impl IpcResolver {
     /// the NEXT call redials, and this one surfaces its error (a typed transient
     /// via [`wire_error`]) for the caller to retry.
     fn round_trip(&self, call: Call) -> io::Result<Reply> {
-        self.round_trip_within(call, None)
+        self.round_trip_within(call, None, None)
     }
 
     /// [`round_trip`](Self::round_trip) under `explicit` if given, else the deadline its kind
     /// of call runs under: the describe deadline for a self-description, the call deadline
-    /// otherwise. A miss of THAT deadline is reported as one ([`Deadline::missed`]), naming
+    /// otherwise, and never past `run_left`, the time the caller's run has left (ledger
+    /// #5603). A miss of THAT deadline is reported as one ([`Deadline::missed`]), naming
     /// the peer; the standing timeout's own miss keeps its anonymous form.
-    fn round_trip_within(&self, call: Call, explicit: Option<Duration>) -> io::Result<Reply> {
+    fn round_trip_within(
+        &self,
+        call: Call,
+        explicit: Option<Duration>,
+        run_left: Option<Duration>,
+    ) -> io::Result<Reply> {
         let describing = is_describe(&call);
-        let deadline = explicit
-            .or(if describing {
-                self.describe_timeout
-            } else {
-                self.call_timeout
-            })
-            .map(|bound| Deadline::new(bound, describing));
-        self.round_trip_under(&call, deadline.as_ref())
+        let bound = explicit.or(if describing {
+            self.describe_timeout
+        } else {
+            self.call_timeout
+        });
+        let deadline = Deadline::for_call(bound, run_left, describing);
+        let mut call = call;
+        self.round_trip_under(&mut call, deadline.as_ref())
             .map_err(|error| match &deadline {
+                // A miss already worded (the wait for a connection) keeps its own sentence.
+                Some(_) if is_worded_miss(&error) => error,
                 Some(deadline) if deadline.missed_by(&error) => deadline.missed(&self.path),
                 _ => error,
             })
     }
 
-    fn round_trip_under(&self, call: &Call, deadline: Option<&Deadline>) -> io::Result<Reply> {
-        let mut guard = self.stream.lock().expect("ipc stream lock");
+    /// The tracer the calling thread installed, if any.
+    fn tracer(&self) -> Option<Arc<dyn Tracer>> {
+        let me = std::thread::current().id();
+        let tracers = self.tracer.lock().expect("tracer lock");
+        tracers
+            .iter()
+            .find(|(thread, _)| *thread == me)
+            .map(|(_, tracer)| Arc::clone(tracer))
+    }
+
+    /// A connection for one call, waiting for one to come free no longer than `deadline`.
+    fn lend(&self, deadline: Option<&Deadline>) -> io::Result<pool::Lease<'_>> {
+        match self.pool.lend(deadline.map(|deadline| deadline.until)) {
+            Ok(lease) => Ok(lease),
+            // `lend` never answers `Alone`: an empty place is always an answer for it.
+            Err(pool::Refused::Timeout | pool::Refused::Alone) => Err(deadline
+                .expect("only a deadline ends the wait")
+                .no_connection(&self.path, self.pool.size())),
+        }
+    }
+
+    /// How many connections this resolver holds to its peer at most (see
+    /// [`with_connections`](Self::with_connections)).
+    pub fn connections(&self) -> usize {
+        self.pool.size()
+    }
+
+    /// Hold at most `n` connections to the peer (builder); at least one. The default is
+    /// [`DEFAULT_CONNECTIONS`], and `mount.connections` in a host's config is what an operator
+    /// sets it with (`docs/design/mount-crossing.md`, 4.1).
+    ///
+    /// ★ Why more than one (ledger #5603). The protocol is strict request/reply on one
+    /// stream, so one connection carries one call at a time. With one, a slow read of one
+    /// name through a mount held every other name through it, and two hosts mounting each
+    /// other waited on each other until an I/O deadline fired. A call that finds every
+    /// connection busy waits for one, no longer than its deadline and its run's time left,
+    /// and then fails with a [`Timeout`](Error::Timeout) that says the connections were busy
+    /// and that nothing was sent.
+    pub fn with_connections(self, n: usize) -> Self {
+        let idle = self.pool.into_idle();
+        IpcResolver {
+            pool: Pool::new(n, idle),
+            ..self
+        }
+    }
+
+    fn round_trip_under(&self, call: &mut Call, deadline: Option<&Deadline>) -> io::Result<Reply> {
+        let mut guard = self.lend(deadline)?;
         let dialed_this_call = guard.is_none();
         if guard.is_none() {
             // A previous call found the connection dead: heal on use.
@@ -1743,69 +1938,220 @@ impl IpcResolver {
         // stream borrow ends before the dead-connection path clears it.
         let failed = {
             let link = guard.as_ref().expect("stream just ensured");
+            at_send(call, deadline);
             match exchange(
                 &link.stream,
                 &call.as_sent_to(link.version),
                 self.timeout,
                 deadline,
             ) {
+                Ok(reply) if dialed_this_call && refused_as_full(&reply) => {
+                    match closed_behind(&link.stream, self.timeout, deadline) {
+                        // The peer's OWN door refused it: nothing ran.
+                        Behind::Closed => {
+                            *guard = None;
+                            drop(guard);
+                            return self.after_a_full_door(call, deadline, reply);
+                        }
+                        // Passed on from further away, after the call may have run: the
+                        // refusal is the answer, and the connection is a good one.
+                        Behind::Open => return Ok(reply),
+                        Behind::Spent => {
+                            *guard = None;
+                            return Ok(reply);
+                        }
+                    }
+                }
                 Ok(reply) => return Ok(reply),
                 Err(failed) => failed,
             }
         };
-        if !is_dead_connection(&failed.error) {
-            // ★ A missed deadline is not death, but it SPENDS the connection: the reply
-            // this call gave up on is still coming, and positional matching would hand it
-            // to the next call (see `missed_a_deadline` for why that is a capability
-            // failure and not merely a wrong answer). Drop the stream so the next call
-            // redials onto a clean one.
-            //
-            // ⚠ The objection this code used to carry — "redialing would abandon a
-            // resolution that is still running" — is already void at this point. The
-            // resolution IS abandoned: we are about to return the deadline error and the
-            // caller moves on. All that is left to decide is whether its reply also
-            // corrupts the next call, and the answer is no.
-            //
-            // Deliberately NO replay here, which is why this is not the dead-connection
-            // path below. Replaying would spend a second deadline against a peer that
-            // just missed one — doubling the wait a bound exists to cap, and doubling
-            // what a silent mount costs a manifold walk. The caller (or a Retry overlay)
-            // still owns that decision, and now retries onto a fresh connection.
-            if missed_a_deadline(&failed.error) {
-                *guard = None;
-            }
-            return Err(failed.error);
-        }
-        // The established connection is dead. Drop it FIRST, unconditionally,
-        // so the next call redials even when this one must not replay.
+        // ★ Only a completed exchange gives its connection back (ledger #5603, second round).
+        // A missed deadline leaves a reply in flight that positional matching would hand to
+        // the next call (see `missed_a_deadline` for why that is a capability failure and
+        // not merely a wrong answer); a reply over the size limit, or one that would not
+        // decode, leaves the stream somewhere in the middle of a frame. Either way the next
+        // call redials onto a clean connection.
+        //
+        // Deliberately NO replay unless the connection is dead. Replaying would spend a
+        // second deadline against a peer that just missed one, doubling the wait a bound
+        // exists to cap. The caller (or a Retry overlay) still owns that decision.
         *guard = None;
-        if dialed_this_call || !replay_may_follow(&failed.phase, call) {
+        if !is_dead_connection(&failed.error)
+            || dialed_this_call
+            || !replay_may_follow(&failed.phase, call)
+        {
             return Err(failed.error);
         }
         // One redial + one replay; a second failure surfaces as-is. Both run inside what is
         // LEFT of the same deadline: a redial must not quietly restore patience.
         let fresh = self.redial(deadline)?;
-        let second_attempt = exchange(
+        at_send(call, deadline);
+        match exchange(
             &fresh.stream,
             &call.as_sent_to(fresh.version),
             self.timeout,
             deadline,
-        );
-        match second_attempt {
+        ) {
+            Ok(reply) if refused_as_full(&reply) => {
+                match closed_behind(&fresh.stream, self.timeout, deadline) {
+                    Behind::Closed => {
+                        drop(guard);
+                        self.after_a_full_door(call, deadline, reply)
+                    }
+                    Behind::Open => {
+                        *guard = Some(fresh);
+                        Ok(reply)
+                    }
+                    Behind::Spent => Ok(reply),
+                }
+            }
             Ok(reply) => {
                 *guard = Some(fresh);
                 Ok(reply)
             }
-            Err(second) => {
-                // Keep the fresh connection unless it too is dead — or spent by a missed
-                // deadline, which leaves it just as unusable for the next call.
-                if !is_dead_connection(&second.error) && !missed_a_deadline(&second.error) {
-                    *guard = Some(fresh);
-                }
-                Err(second.error)
-            }
+            Err(second) => Err(second.error),
         }
     }
+
+    /// A fresh connection was refused because the peer's door is full, so nothing ran
+    /// (ledger #5603, second round). When this pool has other connections out, those are
+    /// ones the peer admitted: wait for one of them to come back, within the same deadline,
+    /// and send the call on it. When it has none, the refusal is the answer.
+    fn after_a_full_door(
+        &self,
+        call: &mut Call,
+        deadline: Option<&Deadline>,
+        refusal: Reply,
+    ) -> io::Result<Reply> {
+        let mut lease = match self
+            .pool
+            .lend_established(deadline.map(|deadline| deadline.until))
+        {
+            Ok(lease) => lease,
+            Err(pool::Refused::Alone) => return Ok(refusal),
+            Err(pool::Refused::Timeout) => {
+                return Err(deadline
+                    .expect("only a deadline ends the wait")
+                    .no_connection(&self.path, self.pool.size()))
+            }
+        };
+        let link = lease.take().expect("an established connection");
+        at_send(call, deadline);
+        match exchange(
+            &link.stream,
+            &call.as_sent_to(link.version),
+            self.timeout,
+            deadline,
+        ) {
+            Ok(reply) => {
+                *lease = Some(link);
+                Ok(reply)
+            }
+            // Spent, as any exchange that did not complete is; no second replay.
+            Err(failed) => Err(failed.error),
+        }
+    }
+}
+
+/// Make `call` say the run's time left as measured NOW, just before it is sent, not when the
+/// call began waiting for a connection (ledger #5603, second round). Measured: a write with
+/// 1 s left that waited 650 ms was sent with 1000 ms. In place, so nothing is copied: the
+/// request and its body are sent as the caller built them (third round).
+fn at_send(call: &mut Call, deadline: Option<&Deadline>) {
+    if let (Call::IssueWith(_, _, with), Some(left)) = (call, deadline.and_then(Deadline::run_left))
+    {
+        if with.time_left_ms.is_some() {
+            with.time_left_ms = millis_up(left);
+        }
+    }
+}
+
+/// `left` in whole milliseconds, rounded up: the wire's form (`RunContext::time_left_millis`).
+fn millis_up(left: Duration) -> Option<u64> {
+    RunContext {
+        retries: None,
+        time_left: Some(left),
+    }
+    .time_left_millis()
+}
+
+/// Whether `reply` SAYS a door refused a connection past its cap (`refuse_over_capacity`).
+///
+/// ⚠ Not that the peer's own door did: a peer whose endpoint ran the call and then met a full
+/// door further on passes the same typed error back unchanged (ledger #5603, third round:
+/// a write sent once ran twice). Only [`closed_behind`] tells the two apart.
+fn refused_as_full(reply: &Reply) -> bool {
+    match reply {
+        Reply::ErrorTyped(wire) => matches!(
+            Error::from(wire.clone()),
+            Error::Unavailable(message) if message.starts_with(FULL_DOOR)
+        ),
+        _ => false,
+    }
+}
+
+/// How a door's refusal past its connection cap begins.
+const FULL_DOOR: &str = "the kernel server is at its limit of ";
+
+/// How long a call that was refused as full on a fresh connection waits to see that
+/// connection closed, within its own deadline. The door closes it as soon as the refusal is
+/// written, so on a local socket the close follows at once; this only bounds a peer that
+/// passed the refusal on and keeps the connection open.
+const CLOSE_GRACE: Duration = Duration::from_millis(250);
+
+/// What a fresh connection did after a refusal as full ([`closed_behind`]).
+enum Behind {
+    /// Closed: the peer's own door refused the call (`refuse_over_capacity` returns, and
+    /// drops the stream, right after writing it, in every version since the cap came in,
+    /// ledger #1665), so nothing ran and the call may be sent again.
+    Closed,
+    /// Still open: the peer served the call and passed on a refusal from further away.
+    Open,
+    /// Something else: bytes nobody asked for, or an error. Not certain, and not reusable.
+    Spent,
+}
+
+/// Whether the peer closed `stream` behind a refusal as full, waiting no longer than
+/// [`CLOSE_GRACE`] or what is left of `deadline` (ledger #5603, third round). Anything but a
+/// clean close is not taken for the peer's own door, and the call is not sent again: a Sink or
+/// a Delete must not run twice.
+///
+/// ⚠ A close is strong evidence, not proof. Every ikigai server keeps a connection open after
+/// it answers, so none that ran the call closes this soon. A proxy that closes after each
+/// answer, or a server with an idle limit under [`CLOSE_GRACE`], would look like a full door.
+/// Only a mark on the wire for the door's own refusal would settle it.
+fn closed_behind(
+    stream: &UnixStream,
+    standing: Option<Duration>,
+    deadline: Option<&Deadline>,
+) -> Behind {
+    let wait = match deadline {
+        Some(deadline) => CLOSE_GRACE.min(deadline.until.saturating_duration_since(now())),
+        None => CLOSE_GRACE,
+    };
+    if wait.is_zero() {
+        return Behind::Spent;
+    }
+    // macOS refuses to set a timeout on a socket whose other end has closed (EINVAL), which is
+    // the very case looked for. Without the timeout the read must not block: a close is
+    // seen at once, and anything else is not certain.
+    let timed = stream.set_read_timeout(Some(wait)).is_ok();
+    if !timed && stream.set_nonblocking(true).is_err() {
+        return Behind::Spent;
+    }
+    let mut byte = [0u8; 1];
+    let behind = loop {
+        match io::Read::read(&mut &*stream, &mut byte) {
+            Ok(0) => break Behind::Closed,
+            Ok(_) => break Behind::Spent,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if timed && missed_a_deadline(&error) => break Behind::Open,
+            Err(_) => break Behind::Spent,
+        }
+    };
+    let _ = stream.set_read_timeout(standing);
+    behind
 }
 
 /// Classify a socket I/O error as a typed [`Error`] so the reliability overlays can
@@ -1882,11 +2228,16 @@ impl Resolver for IpcResolver {
     }
 
     fn set_tracer(&self, tracer: Arc<dyn Tracer>) {
-        *self.tracer.lock().expect("tracer lock") = Some(tracer);
+        let me = std::thread::current().id();
+        let mut tracers = self.tracer.lock().expect("tracer lock");
+        tracers.retain(|(thread, _)| *thread != me);
+        tracers.push((me, tracer));
     }
 
     fn clear_tracer(&self) {
-        *self.tracer.lock().expect("tracer lock") = None;
+        let me = std::thread::current().id();
+        let mut tracers = self.tracer.lock().expect("tracer lock");
+        tracers.retain(|(thread, _)| *thread != me);
     }
 
     fn is_cached(&self, request: &Request, capability: &Capability) -> bool {
@@ -4997,7 +5348,7 @@ mod call_deadline {
         // Canceled: the connection the call rode is dropped, and the peer sees the hang-up.
         assert_eq!(canceled.recv_timeout(Duration::from_secs(5)), Ok(()));
         assert!(
-            client.stream.lock().unwrap().is_none(),
+            client.pool.with_idle(|idle| idle.is_empty()),
             "the spent connection is not kept"
         );
         let _ = std::fs::remove_file(&path);
@@ -5072,11 +5423,13 @@ mod call_deadline {
             .issue_as_within(source(), &Capability::root(), Duration::from_secs(5))
             .expect("and per call");
         assert_eq!(answer.bytes, b"slow");
-        let guard = client.stream.lock().unwrap();
-        let stream = &guard.as_ref().expect("the connection is kept").stream;
-        assert_eq!(stream.read_timeout().unwrap(), Some(STANDING));
-        assert_eq!(stream.write_timeout().unwrap(), Some(STANDING));
-        drop(guard);
+        client.pool.with_idle(|idle| {
+            assert!(!idle.is_empty(), "the connection is kept");
+            for link in idle.iter() {
+                assert_eq!(link.stream.read_timeout().unwrap(), Some(STANDING));
+                assert_eq!(link.stream.write_timeout().unwrap(), Some(STANDING));
+            }
+        });
         let _ = std::fs::remove_file(&path);
     }
 
@@ -5573,7 +5926,7 @@ mod expected_server_tests {
             connect_with(&socket, Some(Duration::from_secs(5)), HelloMode::Verbatim).unwrap();
         client.issue(upper()).unwrap();
         // The first server is gone, and what holds the path now is not who the client expects.
-        client.stream.lock().unwrap().take();
+        client.pool.with_idle(Vec::clear);
         server.join().unwrap();
         std::fs::remove_file(&socket).unwrap();
         let heard = record_first_client(UnixListener::bind(&socket).unwrap());

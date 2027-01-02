@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+**A Unix-socket mount stops waiting on one connection** (ledger #5603, build item 1 of
+`docs/design/mount-crossing.md`). `IpcResolver` held one connection per mount under a lock for
+each whole round trip, so a slow read of one name held every other name through the mount, and
+two hosts mounting each other waited on each other until a 300-second I/O deadline. It now holds
+a pool of up to 16 connections (`DEFAULT_CONNECTIONS`, set with
+`IpcResolver::with_connections`; the host config's `mount.connections` is build item 3). A call
+that finds all of them busy waits for one, no longer than its call deadline and its run's time
+left, and then gets a transient `timeout` that says the connections were busy and nothing was
+sent. The run's time left now also bounds the dial and every read and write of the exchange,
+with a 250 ms grace (`RUN_GRACE`) so the peer's own answer at that instant still comes back. A run
+with 1 s left whose peer is silent gets `timeout` after about 1.25 s, not 300 s, and a spent run
+is still sent and answered by the peer, as before. The same holds for
+the wait, the dial and the head of a streamed call. No wire change: each connection says its own
+hello, so v7 and v8 peers are met at their own version on every connection. Additive to
+ikigai-ipc's API (`DEFAULT_CONNECTIONS`, `RUN_GRACE`, `with_connections`, `connections`).
+
+After a busy moment a mount keeps at most two connections idle (beyond one for each call still
+waiting for a connection), so it no longer fills the peer's door for the door's 600-second idle
+limit; and a plain call whose fresh connection the peer's own full door refuses waits, within
+its deadline, for one of the mount's own connections to come back instead of failing. It is
+sent again only when the peer closes that connection within 250 ms of the refusal. Its own door
+does; an ikigai server that ran the call and passes on a refusal from a host further away keeps
+the connection open, and then the refusal is the answer. (A proxy, or a server with an idle
+limit under 250 ms, that ran the call and then closed the connection could still see it
+twice.) A streamed call at a full door is refused rather than waiting. The peer is told the run's time left as it is
+when the call is sent, not when it began waiting, on a redial too; a streamed call's wait is
+bounded by the call deadline as a plain call's is, and `time_left: Some(Duration::MAX)` no
+longer panics it. Only a completed exchange returns a connection to the pool: a panic in the
+caller's upload reader or a reply over the size limit closes it. A `trace` through a mount
+records only its own call's spans, even while other calls through the same mount overlap it.
+
+⚠ **Two writes sent at once through one mount may now run at the same time on the peer.**
+Before, the mount's one connection put them one after the other. **Two hosts that mount each
+other are not yet covered:** without a bound on identical calls in flight (the next build item
+of the design, in ikigai-engine), a loop between them now makes many more calls before it ends
+than it did when each mount carried one call at a time, lasts much longer, and holds the
+mount's connections until it ends.
+
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new
