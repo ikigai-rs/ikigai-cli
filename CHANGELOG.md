@@ -62,6 +62,22 @@ caller's remaining time on the serving kernel's clock. An external host serving 
 without a clock now refuses calls carrying a deadline with `Unsupported`; configure the
 kernel with `with_clock(Arc::new(SystemClock))` to accept them. No wire version changes.
 
+**Newer ikigai crates.** ikigai-layers 0.14.4, ikigai-rdf 0.7.3, ikigai-reason 0.7.1,
+ikigai-sparql 0.7.3, ikigai-engine and ikigai-resolve 0.8.3, and ikigai-encrypt 0.7.1. What a
+person can notice:
+
+- A write to a layer, a conversion, and a query source are checked before they are parsed. One
+  that comes to more than the limit once parsed is refused with the limit and what to change.
+  Entries already stored still read.
+- `delete` with nothing after the target sends no empty `content`. To send an empty value, write
+  `content=""`.
+- `sink` refuses a leading `name=value` word when the target does not declare that name. To write
+  the word as text, use `content="a=b"`.
+- A value given to a read that takes none is refused, as in `source urn:test:fixed hello`.
+- `urn:encrypt:*` and a space key accept post-quantum hybrid keys (`age-keygen -pq`) beside X25519
+  ones. Files and tuples sealed by older releases still open. An older release cannot open what
+  was sealed to a hybrid key.
+
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new
