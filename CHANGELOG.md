@@ -15,6 +15,33 @@ item; an absent item is a `404`. An argument that the read and the write do not 
 is refused by name, and nothing is written. Conditional writes are checked as before. See
 `crates/ikigai-web/CHANGELOG.md`.
 
+**`urn:time:schedule` runs at a wall-clock time, and by cron** (ledger #4518). Beside
+`every=` and `after=`, a job can run once with `at=2027-02-01T09:00 zone=America/New_York` (an
+`at=` with its own offset or `Z` needs no zone) or by the five standard cron fields with
+`cron=0 9 * * 1-5 zone=America/New_York`, read by the `croner` crate (MIT, 5.1.3). Exactly one
+of the four is allowed; none or two is refused by name (before, `every=` with `after=`
+silently ran `every=`). Each run is a local time placed in its
+zone by ikigai-tz's `resolve_local`: a time the clock skips runs at the instant after the gap,
+and a time that happens twice runs once, the first time. The next run is worked out from the
+wall clock each time, never by adding a day, and a clock set back or forward while a job waits
+still runs it at its local time, once. `missed=run` runs a run missed while the machine slept
+once on waking, however many were missed; `missed=skip` waits for the next (the default for
+`cron=`; `run` is the default for `at=`). An `at=` already past is refused with the time the
+host believes it is, and a rule that never runs (`0 0 31 2 *`) is refused when it is
+registered. `urn:time:jobs` shows a wall-clock job's rule, zone and next run with its offset,
+as text and as Turtle (`ik:at` or `ik:cron`, `ik:zone`, `ik:missed`, `ik:nextRunAt`); existing
+lines and triples do not change. A wall-clock job runs under the permissions of whoever
+scheduled it, as every job does. Jobs still live in memory only: a host that restarts has lost
+them. `every=` and `after=` behave exactly as before. Every match of a rule is placed and the
+earliest placed instant runs, so no run is lost where the clock skips (`*/15 2 * * *` runs four
+times on New York's spring change). A time outside 1970 to 9999 is refused. A clock set back
+by three hours or more is taken to have been wrong, and a run may then happen again.
+`missed=skip` judges the latest due run, and a skip is said beside the last output. The cron
+rule is the five standard fields (croner's `L`, `W`, `#`, `?` and `+` are refused), at most
+256 bytes. `urn:host:health` no longer calls a weekday cron job stale at night. The API is
+additive: `Schedule` is unchanged, and a wall-clock job is registered with
+`JobRegistry::schedule_wall_clock`.
+
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new
