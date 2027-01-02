@@ -37,17 +37,12 @@ fn the_door_survives_fd_exhaustion_and_serves_the_next_connection() {
         "the child failed ({}):\n--- stdout\n{stdout}\n--- stderr\n{stderr}",
         out.status
     );
-    // Logged ONCE per episode — a door under exhaustion that logs every retry floods the very
-    // log an operator would read to find out why.
-    assert_eq!(
-        stderr.matches("accept failing").count(),
-        1,
-        "the episode was not logged exactly once:\n{stderr}"
-    );
-    assert_eq!(
-        stderr.matches("accept recovered").count(),
-        1,
-        "the recovery was not logged exactly once:\n{stderr}"
+    // A descriptor may be freed temporarily while the table is being filled, allowing
+    // accept to recover and start another episode. Each episode must still have exactly
+    // one start and one recovery, even if it contains multiple retries.
+    assert!(
+        episodes_logged_once(&stderr),
+        "invalid episode log:\n{stderr}"
     );
 }
 
@@ -155,4 +150,41 @@ fn lower_soft_fd_limit(soft: libc::rlim_t) {
     limit.rlim_cur = soft.min(limit.rlim_max);
     // SAFETY: a valid resource id and a fully initialized limit.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+}
+
+/// Each failing line must open an episode and each recovery must close one.
+fn episodes_logged_once(stderr: &str) -> bool {
+    let mut open = false;
+    let mut episodes = 0;
+    for line in stderr.lines() {
+        if line.contains("accept failing") {
+            if open {
+                return false;
+            }
+            open = true;
+            episodes += 1;
+        } else if line.contains("accept recovered") {
+            if !open {
+                return false;
+            }
+            open = false;
+        }
+    }
+    episodes > 0 && !open
+}
+
+#[test]
+fn episode_log_check_accepts_recovery_and_rejects_retry_flooding() {
+    let start = "ikigai-web: accept failing (Too many open files); backing off\n";
+    let brief = "ikigai-web: accept recovered after 1 failed attempts (~10ms backed off)\n";
+    let recovery = "ikigai-web: accept recovered after 6 failed attempts (~630ms backed off)\n";
+    assert!(episodes_logged_once(&format!(
+        "{start}{brief}{start}{recovery}"
+    )));
+    assert!(!episodes_logged_once(&format!("{start}{start}{recovery}")));
+    assert!(!episodes_logged_once(&format!(
+        "{start}{recovery}{recovery}"
+    )));
+    assert!(!episodes_logged_once(start));
+    assert!(!episodes_logged_once(""));
 }
