@@ -448,9 +448,10 @@ applied: a failure at the last operation leaves the resource as it was and sends
 failed `test` answers `409 Conflict`; a `test` (or any operation) on a path that is not there,
 a bad index, or a patch that is not a JSON Patch answers `422 Unprocessable Content`, naming the
 operation by its position from 0 and what is wrong. A refusal quotes at most 200 characters of
-what the sender wrote, with control characters written escaped (`\u{1b}`). `If-Match` is
-checked before the patch runs, as for any write. Four bounds are held **before** each operation
-runs, each refused with `422` and a sentence that opens with its name:
+what the sender wrote, with control characters, and invisible ones that reorder or hide text,
+written escaped (`\u{1b}`, `\u{202e}`). `If-Match` is checked before the patch runs, as for
+any write. Four bounds are held **before** each operation runs, each refused with `422` and a
+sentence that opens with its name:
 
 - **operation bound**: at most 1024 operations in one patch;
 - **size bound**: the document may never grow past `EdgeConfig::max_body_bytes` of JSON, or
@@ -463,8 +464,13 @@ runs, each refused with `422` and a sentence that opens with its name:
   request body may (serde_json's parser limit), whether by `add`, `replace`, `copy` or `move`;
 - **work bound**: every measure of a value, depth walk, clone, pointer lookup and shift of an
   array element or object member is charged to one budget, 16 units per byte of the size bound
-  (a shift costs 4), so a short patch cannot hold a worker thread for long. With the default
-  1 MiB bound the costliest patches measured stop within about 50 ms in a release build.
+  (a shift costs 4; an array or object that holds anything, and a number with a fraction, 8
+  more than its bytes), so a short patch cannot hold a worker thread for long. With the default
+  1 MiB bound the costliest patches measured stop within about 50 ms in a release build, besides
+  reading the patch itself.
+  The first ordinary patches it refuses take many elements, one at a time, from the front of a
+  very long array: about 28 from 150,000 numbers, or 500 from 8,000 records. Take them from the
+  end, replace the array, or send several patches.
 
 The patched document is written again by serde_json, as a Merge Patch is: every number in it
 takes serde_json's form (`1E2` becomes `100.0`, `1e15` becomes `1000000000000000.0`), and

@@ -2686,6 +2686,12 @@ const JSON_PATCH_WORK_PER_BYTE: usize = 16;
 /// (and, for an object, its index entry) costs about four bytes measured.
 const JSON_PATCH_SHIFT_UNITS: usize = 4;
 
+/// The extra work units of a value that costs more than its bytes: an array or object that
+/// holds anything (an allocation or more to clone and to drop), and a number with a fraction
+/// (formatted to be measured). Without it, a half-size value of `{"a":0}` copied over itself
+/// takes two to three times as long as one of zeros.
+const JSON_PATCH_COSTLY_VALUE_UNITS: usize = 8;
+
 /// A JSON Patch part way through: the document, its exact serialized size, and the bounds.
 struct JsonPatchRun {
     doc: serde_json::Value,
@@ -3179,7 +3185,8 @@ fn read_json_patch(patch: &[u8]) -> Result<Vec<json_patch::PatchOperation>, Patc
 const QUOTE_CHARS: usize = 200;
 
 /// The sender's text as a refusal may repeat it: at most [`QUOTE_CHARS`] characters, each
-/// control character written escaped, and a mark where it was cut.
+/// control character, and each invisible one that reorders or hides text, written escaped,
+/// and a mark where it was cut.
 fn quote(text: &str) -> String {
     let mut out = String::new();
     for (n, c) in text.chars().enumerate() {
@@ -3187,13 +3194,22 @@ fn quote(text: &str) -> String {
             out.push_str("[…]");
             break;
         }
-        if c.is_control() {
+        if c.is_control() || hides_text(c) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// Zero-width, line-separator and bidirectional formatting characters: not controls to
+/// [`char::is_control`], but able to make a quoted word read as another.
+fn hides_text(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+    )
 }
 
 /// The size and depth of `value` as serde_json writes it, charging each byte to `work`;
@@ -3205,13 +3221,14 @@ fn measure_json(value: &serde_json::Value, work: &mut usize) -> Option<JsonMeasu
         *work = work.checked_sub(n)?;
         Some(())
     };
+    let extra = |costly: bool| usize::from(costly) * JSON_PATCH_COSTLY_VALUE_UNITS;
     let leaf = |bytes| JsonMeasure { bytes, depth: 0 };
     Some(match value {
         Value::Null | Value::Bool(true) => leaf(4),
         Value::Bool(false) => leaf(5),
         Value::Number(n) => {
             let bytes = json_number_bytes(n);
-            spend(bytes)?;
+            spend(bytes + extra(n.is_f64()))?;
             leaf(bytes)
         }
         Value::String(s) => {
@@ -3219,7 +3236,7 @@ fn measure_json(value: &serde_json::Value, work: &mut usize) -> Option<JsonMeasu
             leaf(json_string_bytes(s))
         }
         Value::Array(items) => {
-            spend(items.len() + 2)?;
+            spend(items.len() + 2 + extra(!items.is_empty()))?;
             let mut m = JsonMeasure {
                 bytes: 2 + items.len().saturating_sub(1),
                 depth: 0,
@@ -3233,7 +3250,7 @@ fn measure_json(value: &serde_json::Value, work: &mut usize) -> Option<JsonMeasu
             m
         }
         Value::Object(map) => {
-            spend(map.len() + 2)?;
+            spend(map.len() + 2 + extra(!map.is_empty()))?;
             let mut m = JsonMeasure {
                 bytes: 2 + map.len().saturating_sub(1),
                 depth: 0,
@@ -10577,8 +10594,8 @@ mod tests {
             "{}",
             size.detail
         );
-        // Replacing a value many times over stays within the bound: the estimate is
-        // measured again before it refuses.
+        // Replacing a value many times over stays within the bound: what each operation
+        // replaces is subtracted.
         let replaces: Vec<_> = (0..100)
             .map(|i| serde_json::json!({"op": "replace", "path": "/a", "value": i}))
             .collect();
@@ -10758,6 +10775,18 @@ mod tests {
             "{}",
             refused.detail
         );
+        // Characters that reorder or hide text are escaped too, and letters are not.
+        let refused = json_patch_with(
+            r#"{"a":1}"#,
+            &json!([{"op":"é\u{202e}dd\u{2066}\u{200b}","path":"/a"}]),
+            1 << 20,
+        )
+        .unwrap_err();
+        assert!(
+            refused.detail.ends_with(r": é\u{202e}dd\u{2066}\u{200b}"),
+            "{}",
+            refused.detail
+        );
     }
 
     /// RFC 6902 section 3: an operation is an object. One written as an array is refused,
@@ -10869,6 +10898,8 @@ mod tests {
         let text = serde_json::to_string(&json!({"a": "x".repeat(limit - 20), "b": 1})).unwrap();
         let half =
             serde_json::to_string(&json!({"a": "x".repeat(limit / 2 - 100), "b": 1})).unwrap();
+        let objects =
+            serde_json::to_string(&json!({"a": vec![json!({"a": 0}); limit / 16 - 10]})).unwrap();
         let array = serde_json::to_string(&json!({"a": vec![0; limit / 2 - 10]})).unwrap();
         let quarter = serde_json::to_string(&json!({"a": vec![0; limit / 4], "o": {}})).unwrap();
         // 20 values of 100 nested arrays around 1 000 zeros: 40 KB, walked on a deeper move.
@@ -10884,6 +10915,11 @@ mod tests {
             (
                 "copy of a half-size value over itself",
                 &half,
+                many(json!({"op":"copy","from":"/a","path":"/a"})),
+            ),
+            (
+                "copy of a half-size value of small objects over itself",
+                &objects,
                 many(json!({"op":"copy","from":"/a","path":"/a"})),
             ),
             (
