@@ -2585,11 +2585,12 @@ fn patch_strategy(req: &HttpRequest) -> Option<PatchStrategy> {
     }
 }
 
-/// PATCH = read-modify-write. Source the current representation with the read the
-/// precondition check forms ([`current_read`]: the request's query and face, so the document
-/// patched is the one the write replaces; absent → 404, denied → 403),
-/// apply the selected strategy (malformed → 422), and Sink the result — returning it with
-/// a fresh `ETag` for chained updates.
+/// PATCH = read-modify-write. Source the current representation ([`current_read`]: the
+/// query forwarded as the precondition check forwards it, and the face `?as=` names or else
+/// the default, never one `Accept` chose; absent → 404, denied → 403), refuse by name any
+/// argument the read and the write do not take alike ([`read_write_difference`], 400, so the
+/// document patched is the one the write replaces), apply the selected strategy (malformed →
+/// 422), and Sink the result — returning it with a fresh `ETag` for chained updates.
 ///
 /// `sink` is the request the edge built for this PATCH: the Sink of the target, already
 /// carrying the provenance every write carries (`received`, `client`, `principal`) and
@@ -2610,12 +2611,17 @@ async fn apply_patch(
 ) -> Resp {
     let body = req.body.as_slice();
     let iri = sink.target.clone();
-    // The read the precondition check forms (ledger #5749): the same query and face, so the
-    // patch applies to the document this write replaces, never to another one.
-    let read = match current_read(&iri, req, described, explicit) {
+    // The read with the query the precondition check forwards (ledger #5749), of the face
+    // `?as=` names or else the default, so the patch applies to the document this write
+    // replaces. Both requests are formed before either is issued; any argument that makes
+    // them about different documents is refused by name, and nothing is read or written.
+    let read = match current_read(&iri, req, described, ReadFace::Named(explicit)) {
         Ok(read) => read,
         Err(refused) => return patch_read_refused(config, described, &refused),
     };
+    if let Some(name) = read_write_difference(&read, &sink, req, described) {
+        return patch_difference_refused(&name);
+    }
     let current = match kernel.issue(read, cap).await {
         // The content a read serves, so the patch applies to what the client saw.
         Ok(repr) => served_content(repr),
@@ -3371,68 +3377,110 @@ fn merge_json(target: &mut serde_json::Value, patch: &serde_json::Value) {
 enum ReadNotFormed {
     /// The resource declares verbs, and `Source` is not one of them.
     NotReadable,
-    /// No face the resource declares for `Source` matches `?as=` or `Accept` (a `406` on GET).
+    /// No face the resource declares for `Source` matches (a `406` on GET).
     NoFace,
     /// The query is not one a read takes (a repeated argument that is not a list).
     Query(ikigai_core::Error),
-    /// A query argument the write declares and the read does not: it chooses what the write
-    /// replaces, and a read without it would be of another document (ledger #5749).
-    WriteOnly(String),
 }
 
-/// The read of a write's target, formed as GET would form it: the face negotiated for
-/// `Source` (`?as=`, else `Accept`) and the forwarded query under `Source`'s own list rules.
-/// One request for the `If-Match` / `If-None-Match` check and for the document a PATCH
-/// transforms, so both are about the document the write replaces (ledger #5749: the patch
-/// used to read the bare IRI, so `PATCH ?item=5` wrote a patched copy of the default
-/// document over item 5).
+/// Which face [`current_read`] asks for.
+#[derive(Clone, Copy)]
+enum ReadFace<'a> {
+    /// Negotiated as GET would: `?as=`, else `Accept`. The precondition check's read.
+    Negotiated(Option<&'a str>),
+    /// The face `?as=` names, else the resource's default; `Accept` is not consulted. The
+    /// document a PATCH transforms (ledger #5749): what the client can read back does not
+    /// choose what is patched.
+    Named(Option<&'a str>),
+}
+
+/// The read of a write's target: the face `face` says and the forwarded query under
+/// `Source`'s own list rules, as GET forms it. The `If-Match` / `If-None-Match` check and the
+/// document a PATCH transforms are both formed here (ledger #5749: the patch used to read
+/// the bare IRI, so `PATCH ?item=5` wrote a patched copy of the default document over item
+/// 5).
 fn current_read(
     iri: &Iri,
     req: &HttpRequest,
     described: Option<&ikigai_core::Description>,
-    explicit: Option<&str>,
+    face: ReadFace<'_>,
 ) -> Result<Request, ReadNotFormed> {
     // An empty verb list says nothing, just as at the 405 gate.
     if described.is_some_and(|d| !d.verbs.is_empty() && !d.verbs.contains(&Verb::Source)) {
         return Err(ReadNotFormed::NotReadable);
     }
-    // Negotiate as GET would. The write's own action may offer different faces.
+    // The write's own action may offer different faces: these are the read's.
     let faces = Faces::declared(described, Verb::Source);
-    let mut read = faces
-        .request(Verb::Source, iri, explicit, req)
-        .ok_or(ReadNotFormed::NoFace)?;
+    let mut read = match face {
+        ReadFace::Negotiated(explicit) => faces.request(Verb::Source, iri, explicit, req),
+        ReadFace::Named(None) => Some(Request::new(Verb::Source, iri.clone())),
+        ReadFace::Named(Some(asked)) => match faces.explicit(asked) {
+            Negotiated::Face(face) => Some(
+                Request::new(Verb::Source, iri.clone())
+                    .with_arg("as", ArgRef::Inline(face.into_bytes())),
+            ),
+            Negotiated::Default => Some(Request::new(Verb::Source, iri.clone())),
+            Negotiated::NotAcceptable => None,
+        },
+    }
+    .ok_or(ReadNotFormed::NoFace)?;
     // Form the same query as GET, including its Source-specific list rules.
     let forwarded = joined_query(req, Verb::Source, described).map_err(ReadNotFormed::Query)?;
-    if let Some(name) = write_only_argument(&forwarded, described) {
-        return Err(ReadNotFormed::WriteOnly(name));
-    }
     for (k, v) in forwarded {
         read = read.with_arg(k, ArgRef::Inline(v.into_bytes()));
     }
     Ok(read)
 }
 
-/// The first forwarded argument the resource's `Sink` action declares and its `Source` action
-/// does not admit, if any. With no contract for either verb, nothing is write-only: the
-/// query is forwarded to the read as it is to a GET.
-fn write_only_argument(
-    forwarded: &[(String, String)],
+/// The names of a write's own making, never taken from the query: its body and the face of
+/// its answer. What the read carries under them is still compared (a `?content=` is dropped
+/// from both), but the write carrying them alone chooses no document.
+const WRITE_ONLY_NAMES: [&str; 3] = ["content", "content-type", "as"];
+
+/// The first argument, by name, that makes a PATCH's read and its write about different
+/// documents (ledger #5749), once both requests are formed: one that either request carries
+/// and the other does not or carries with another value (a provenance name such as `client`
+/// is forwarded to the read from the query and set by the door on the write), or one that the
+/// query gives and only one of the resource's `Source` and `Sink` actions declares. An
+/// argument neither declares reaches both requests alike and is no difference. `as` is left
+/// to the faces: it shapes the answer, not the document.
+fn read_write_difference(
+    read: &Request,
+    write: &Request,
+    req: &HttpRequest,
     described: Option<&ikigai_core::Description>,
 ) -> Option<String> {
+    // Carried: the read's arguments, each on the write with the same value …
+    for (name, value) in &read.args {
+        if name != "as" && write.args.get(name) != Some(value) {
+            return Some(name.clone());
+        }
+    }
+    // … and the write's, each on the read, past the names only a write makes. Provenance the
+    // door sets from the connection is not from the query and chooses nothing here unless the
+    // read carried it too, which the loop above has compared.
+    for name in write.args.keys() {
+        if WRITE_ONLY_NAMES.contains(&name.as_str()) || is_provenance(name) {
+            continue;
+        }
+        if !read.args.contains_key(name) {
+            return Some(name.clone());
+        }
+    }
+    // Declared: a query argument one action takes and the other does not.
     let specs = described?.action_specs();
-    let source = specs.iter().find(|a| a.verb == Verb::Source)?;
-    let sink = specs.iter().find(|a| a.verb == Verb::Sink)?;
-    let unknown = |action: &ikigai_core::ActionSpec, name: &str, value: &str| {
-        let proposed = ikigai_core::ProposedArgs::from_pairs([(name, value)]);
-        action
-            .check(&proposed)
+    let declares = |verb: Verb, name: &str| {
+        specs
             .iter()
-            .any(|v| v.kind == ikigai_core::ViolationKind::Unknown)
+            .find(|a| a.verb == verb)
+            .is_some_and(|a| a.inputs.iter().any(|i| i.name == name))
     };
-    forwarded
+    req.query
         .iter()
-        .find(|(k, v)| unknown(source, k, v) && !unknown(sink, k, v))
-        .map(|(k, _)| k.clone())
+        .map(|(k, _)| k)
+        .filter(|k| k.as_str() != "as")
+        .find(|k| declares(Verb::Source, k) != declares(Verb::Sink, k))
+        .cloned()
 }
 
 /// The refusal of a PATCH whose read cannot be formed: nothing is read and nothing written.
@@ -3453,18 +3501,22 @@ fn patch_read_refused(
         ReadNotFormed::NoFace => Resp::text(
             406,
             "Not Acceptable",
-            "No readable view matches the request, so there is no document to patch; nothing was written.",
-        ),
-        ReadNotFormed::WriteOnly(name) => Resp::text(
-            400,
-            "Bad Request",
-            &format!(
-                "The argument `{name}` is taken by a write of this resource and not by a read, \
-                 so the document to patch cannot be read; nothing was written."
-            ),
+            "The view that `as` names cannot be read, so there is no document to patch; nothing was written.",
         ),
         ReadNotFormed::Query(e) => error_resp(config, e),
     }
+}
+
+/// The refusal of a PATCH whose read and write would be about different documents.
+fn patch_difference_refused(name: &str) -> Resp {
+    Resp::text(
+        400,
+        "Bad Request",
+        &format!(
+            "The argument `{name}` is not taken alike by a read and a write of this resource, \
+             so the document read would not be the one written; nothing was written."
+        ),
+    )
 }
 
 /// Check `If-Match` / `If-None-Match` against the resource's current state (fetched via
@@ -3483,7 +3535,7 @@ async fn check_write_precondition(
     let failed = |detail: &str| Some(Resp::text(412, "Precondition Failed", detail));
     // No Source means no current representation. If-None-Match therefore passes,
     // even for '*'. Any other read that cannot be formed leaves If-Match uncheckable.
-    let read = match current_read(iri, req, described, explicit) {
+    let read = match current_read(iri, req, described, ReadFace::Negotiated(explicit)) {
         Ok(read) => read,
         Err(_) if req.header("if-match").is_none() => return None,
         Err(ReadNotFormed::NotReadable) => {
@@ -3494,7 +3546,7 @@ async fn check_write_precondition(
         Err(ReadNotFormed::NoFace) => return failed(
             "No readable view matches the request, so its If-Match condition cannot be checked.",
         ),
-        Err(ReadNotFormed::Query(_) | ReadNotFormed::WriteOnly(_)) => {
+        Err(ReadNotFormed::Query(_)) => {
             return failed(
                 "The read could not be formed, so its If-Match condition cannot be checked.",
             )

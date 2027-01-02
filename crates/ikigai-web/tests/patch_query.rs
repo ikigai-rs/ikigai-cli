@@ -2,7 +2,9 @@
 //! read the document to patch with the bare IRI and write the result with the query, so
 //! `PATCH /test/items?item=5` replaced item 5 with a patched copy of the default document.
 //! Every patch type, with and without `If-Match`; an absent item; an argument only the write
-//! declares.
+//! declares, only the read declares, or that the write replaces with its own (refused by
+//! name); an argument neither declares (left alone); `Accept`, which does not choose the face
+//! patched; and the preconditions of `PUT`, `POST` and `DELETE`, checked as before.
 mod common;
 
 use common::{header, send, split};
@@ -32,6 +34,9 @@ fn store(name: &'static str, arg: &'static str, items: &Items, calls: &Calls) ->
     let (items, calls) = (items.clone(), calls.clone());
     FnEndpoint::new(name, move |inv: &Invocation<'_>| {
         let key = inv.inline_str(arg).unwrap_or("default").to_string();
+        // The HTML face of a read, when it is asked for by name.
+        let html =
+            inv.request.verb == Verb::Source && inv.inline_str("as").ok() == Some("text/html");
         calls
             .lock()
             .unwrap()
@@ -40,6 +45,21 @@ fn store(name: &'static str, arg: &'static str, items: &Items, calls: &Calls) ->
         if inv.request.verb == Verb::Sink {
             let doc = serde_json::from_str(inv.inline_str("content").unwrap()).unwrap();
             items.insert(key.clone(), doc);
+        }
+        if inv.request.verb == Verb::Delete {
+            return match items.remove(&key) {
+                Some(_) => Ok(Representation::new(ReprType::new("text/plain"), Vec::new())),
+                None => Err(Error::NotFound(format!("no item {key}"))),
+            };
+        }
+        if html {
+            return match items.get(&key) {
+                Some(doc) => Ok(Representation::new(
+                    ReprType::new("text/html"),
+                    format!("<p>{doc}</p>").into_bytes(),
+                )),
+                None => Err(Error::NotFound(format!("no item {key}"))),
+            };
         }
         match items.get(&key) {
             Some(doc) => Ok(Representation::new(
@@ -66,11 +86,59 @@ impl Door {
         let write_only = store("slots", "slot", &items, &calls).with_description(
             Description::new("slots")
                 .action(ActionSpec::new(Verb::Source).output("application/json"))
-                .action(ActionSpec::new(Verb::Sink).input(ArgSpec::new("slot").optional())),
+                .action(ActionSpec::new(Verb::Sink).input(ArgSpec::new("slot").optional()))
+                .action(ActionSpec::new(Verb::Delete).input(ArgSpec::new("slot").optional())),
+        );
+        // `/test/versions`: only the READ declares its argument (`version`).
+        let read_only = store("versions", "version", &items, &calls).with_description(
+            Description::new("versions")
+                .action(
+                    ActionSpec::new(Verb::Source)
+                        .output("application/json")
+                        .input(ArgSpec::new("version").optional()),
+                )
+                .action(ActionSpec::new(Verb::Sink)),
+        );
+        // `/test/json`: a JSON-only read. `/test/faces`: a read with a JSON face (the default)
+        // and an HTML face. Only the reads declare faces; the writes take `item`.
+        let sink = || ActionSpec::new(Verb::Sink).input(ArgSpec::new("item").optional());
+        let json_only = store("json", "item", &items, &calls).with_description(
+            Description::new("json")
+                .action(
+                    ActionSpec::new(Verb::Source)
+                        .output("application/json")
+                        .input(ArgSpec::new("item").optional()),
+                )
+                .action(sink()),
+        );
+        let faces = store("faces", "item", &items, &calls).with_description(
+            Description::new("faces")
+                .action(
+                    ActionSpec::new(Verb::Source)
+                        .output("application/json")
+                        .output("text/html")
+                        .input(ArgSpec::new("item").optional()),
+                )
+                .action(sink()),
         );
         let space = EndpointSpace::new()
             .bind(Exact::new("urn:test:items"), both)
-            .bind(Exact::new("urn:test:slots"), write_only);
+            .bind(Exact::new("urn:test:slots"), write_only)
+            .bind(Exact::new("urn:test:versions"), read_only)
+            .bind(Exact::new("urn:test:json"), json_only)
+            .bind(Exact::new("urn:test:faces"), faces)
+            .bind(
+                Exact::new("urn:test:client"),
+                store("client", "client", &items, &calls),
+            )
+            .bind(
+                Exact::new("urn:test:received"),
+                store("received", "received", &items, &calls),
+            )
+            .bind(
+                Exact::new("urn:test:principal"),
+                store("principal", "principal", &items, &calls),
+            );
         #[allow(clippy::disallowed_methods)] // internal: fixed test bindings, no named arguments.
         let kernel = Arc::new(Kernel::new(Arc::new(space)));
         let config = EdgeConfig::html_door(["https://door.example"]).unwrap();
@@ -217,12 +285,171 @@ async fn an_argument_only_the_write_declares_is_refused_and_nothing_is_written()
         assert_eq!(status(&resp), 400, "{ct}: {resp}");
         let body = split(&resp).1;
         assert!(
-            body.contains(
-                "The argument `slot` is taken by a write of this resource and not by a read"
-            ),
+            body.contains("`slot`"),
             "{ct}: the sentence names the argument: {body}"
         );
         assert_eq!(door.items(), before, "{ct}");
         assert!(door.calls().is_empty(), "{ct}: {:?}", door.calls());
+    }
+}
+
+/// Point 1 of the second round: the write-only refusal is the PATCH's alone. The precondition
+/// of a `PUT`, `POST` or `DELETE` is checked exactly as before, with the query forwarded to
+/// the read: `If-None-Match: *` on an existing item is `412` and writes nothing, and a current
+/// `If-Match` lets the write through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conditional_write_with_a_write_only_argument_is_checked_as_before() {
+    let door = Door::start().await;
+    for method in ["PUT", "POST", "DELETE"] {
+        let body = if method == "DELETE" { "" } else { r#"{"n":7}"# };
+        // If-None-Match: * on an item that exists.
+        door.reset();
+        let before = door.items();
+        let resp = door
+            .send(
+                method,
+                "/test/slots?slot=5",
+                "application/json",
+                "If-None-Match: *\r\n",
+                body,
+            )
+            .await;
+        assert_eq!(status(&resp), 412, "{method} If-None-Match: {resp}");
+        assert_eq!(door.items(), before, "{method} If-None-Match");
+        assert!(
+            door.calls().iter().all(|c| c.starts_with("Source")),
+            "{method} If-None-Match: {:?}",
+            door.calls()
+        );
+        // A current If-Match.
+        door.reset();
+        let tag = door.etag("/test/slots?slot=5").await;
+        let resp = door
+            .send(
+                method,
+                "/test/slots?slot=5",
+                "application/json",
+                &format!("If-Match: {tag}\r\n"),
+                body,
+            )
+            .await;
+        let expected = if method == "DELETE" { 204 } else { 200 };
+        assert_eq!(status(&resp), expected, "{method} If-Match: {resp}");
+        let items = door.items();
+        if method == "DELETE" {
+            assert!(!items.contains_key("5"), "{method} If-Match: {items:?}");
+        } else {
+            assert_eq!(items["5"], json!({"n": 7}), "{method} If-Match");
+        }
+        assert_eq!(items["default"], json!({"name": "default", "n": 0}));
+    }
+}
+
+/// Point 2: an argument only the READ declares would read one document and write another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_argument_only_the_read_declares_is_refused_and_nothing_is_written() {
+    let door = Door::start().await;
+    for (ct, patch) in PATCHES {
+        door.reset();
+        let before = door.items();
+        let resp = door
+            .send("PATCH", "/test/versions?version=5", ct, "", patch)
+            .await;
+        assert_eq!(status(&resp), 400, "{ct}: {resp}");
+        let body = split(&resp).1;
+        assert!(body.contains("`version`"), "{ct}: names it: {body}");
+        assert_eq!(door.items(), before, "{ct}");
+        assert!(
+            door.calls().iter().all(|c| !c.starts_with("Sink")),
+            "{ct}: {:?}",
+            door.calls()
+        );
+    }
+}
+
+/// Point 2: a name the read carries and the write replaces with its own (the provenance the
+/// door sets on every write) would read one document and write another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_the_write_drops_is_refused_and_nothing_is_written() {
+    let door = Door::start().await;
+    for name in ["client", "received"] {
+        for (ct, patch) in PATCHES {
+            door.reset();
+            let before = door.items();
+            let resp = door
+                .send("PATCH", &format!("/test/{name}?{name}=5"), ct, "", patch)
+                .await;
+            let case = format!("{name}, {ct}");
+            assert_eq!(status(&resp), 400, "{case}: {resp}");
+            let body = split(&resp).1;
+            assert!(
+                body.contains(&format!("`{name}`")),
+                "{case}: names it: {body}"
+            );
+            assert_eq!(door.items(), before, "{case}");
+            assert!(
+                door.calls().iter().all(|c| !c.starts_with("Sink")),
+                "{case}: {:?}",
+                door.calls()
+            );
+        }
+    }
+}
+
+/// `principal` from the query reaches neither request (the door drops it for every verb), so
+/// the read and the write are of the same document: the default one here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_principal_in_the_query_reaches_neither_request() {
+    let door = Door::start().await;
+    for (ct, patch) in PATCHES {
+        door.reset();
+        let resp = door
+            .send("PATCH", "/test/principal?principal=5", ct, "", patch)
+            .await;
+        assert_eq!(status(&resp), 200, "{ct}: {resp}");
+        assert_eq!(door.calls(), ["Source default", "Sink default"], "{ct}");
+        assert_eq!(door.items()["5"], json!({"name": "five", "n": 5}), "{ct}");
+    }
+}
+
+/// Point 3: `Accept` does not choose what is patched; the default face is read, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_does_not_choose_the_face_that_is_patched() {
+    const BROWSER: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+    let door = Door::start().await;
+    for (target, accept) in [
+        ("/test/json?item=5", "text/html"),
+        ("/test/faces?item=5", BROWSER),
+    ] {
+        for (ct, patch) in PATCHES {
+            door.reset();
+            let resp = door
+                .send("PATCH", target, ct, &format!("Accept: {accept}\r\n"), patch)
+                .await;
+            let case = format!("{target}, {accept}, {ct}");
+            assert_eq!(status(&resp), 200, "{case}: {resp}");
+            let items = door.items();
+            assert_eq!(items["5"], json!({"name": "five", "n": 50}), "{case}");
+            assert_eq!(
+                items["default"],
+                json!({"name": "default", "n": 0}),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Point 4: an argument neither action declares reaches both requests, so the same document
+/// is read and written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_argument_neither_action_declares_reaches_both() {
+    let door = Door::start().await;
+    for (ct, patch) in PATCHES {
+        door.reset();
+        let resp = door
+            .send("PATCH", "/test/faces?item=5&other=1", ct, "", patch)
+            .await;
+        assert_eq!(status(&resp), 200, "{ct}: {resp}");
+        assert_eq!(door.items()["5"], json!({"name": "five", "n": 50}), "{ct}");
     }
 }

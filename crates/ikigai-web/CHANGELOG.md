@@ -8,15 +8,18 @@
   to that, and wrote the result to the item the query named. So `PATCH /doc?item=5` answered
   `200` and item 5's own content was lost; a `PATCH` of an item that did not exist created it
   from the default document instead of answering `404`. Merge Patch and JSON Patch both did
-  it, with and without `If-Match`. The patch now reads with the same request the `If-Match`
-  check forms (one shared function, `current_read`): the forwarded query under the read's
-  rules and the face negotiated for the read. When that read cannot be formed, the `PATCH` is
-  refused and nothing is written: `405` when the resource cannot be read, `406` when no
-  readable view matches, `400` for a query the read refuses, and `400` naming the argument when
-  the write declares a query argument the read does not ("The argument `slot` is taken by a
-  write of this resource and not by a read, …"). Under `If-Match`, that last case now answers
-  `412`, as any other read that cannot be formed already did. A `PATCH` without a query is
-  unchanged.
+  it, with and without `If-Match`. The patch now reads with the query the `If-Match` check
+  forwards (one shared function, `current_read`), and of the face that `?as=` names or else
+  the resource's default, as before: `Accept` does not choose what is patched. Both requests
+  are formed before either is issued, and the `PATCH` is refused with `400`, naming the
+  argument, when one of them carries or declares an argument the other does not: an argument
+  only the write declares (`slot`), one only the read declares (`version`), or a name the
+  write replaces with its own (`client`, `received`, which the door sets on every write).
+  Nothing is read or written then. An argument neither declares reaches both requests, so it
+  is left alone. A `PATCH` whose read cannot be formed is refused too: `405` when the resource
+  cannot be read, `406` when `?as=` names a view the read does not serve, `400` for a query
+  the read refuses. `If-Match` and `If-None-Match` on `PUT`, `POST`, `DELETE` and `PATCH` are
+  checked exactly as before. A `PATCH` without a query is unchanged.
 
 - **JSON Patch beside Merge Patch** (ledger #4229). `PATCH` takes `application/json-patch+json`
   (RFC 6902, with RFC 6901 pointers), read by the maintained `json-patch` crate (6.0.0,
