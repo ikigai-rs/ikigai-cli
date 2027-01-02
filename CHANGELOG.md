@@ -57,6 +57,11 @@ panics inside an async runtime. It does not: the dial already runs on the resolv
 runtime. A new test dials, resolves and drops inside a current-thread runtime, beside the
 multi-thread tests. Additive, a patch.
 
+**Serving deadlines use the kernel clock** (ledger #4303). IPC and QUIC rebuild a
+caller's remaining time on the serving kernel's clock. An external host serving a kernel
+without a clock now refuses calls carrying a deadline with `Unsupported`; configure the
+kernel with `with_clock(Arc::new(SystemClock))` to accept them. No wire version changes.
+
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new

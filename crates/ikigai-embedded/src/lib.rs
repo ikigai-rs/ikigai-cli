@@ -2535,8 +2535,7 @@ pub fn served_kernel_with_mounts(
 /// layer door is exactly its layers. The kernel gets a clock, which a layer needs to stamp a
 /// write.
 ///
-/// With `None` this is exactly the kernel `served_kernel_with_mounts` always built: the general
-/// served surface, no layer, no clock.
+/// With `None` this serves the general surface with the system clock.
 pub fn served_kernel_hosting(
     nature: &'static str,
     surface: ServedSurface,
@@ -2561,7 +2560,7 @@ pub fn served_kernel_hosting(
         .with_aliases(base_alias_table());
     match layers {
         Some(_) => kernel.with_clock(layers::clock()),
-        None => kernel,
+        None => kernel.with_clock(Arc::new(SystemClock)),
     }
 }
 
@@ -7999,6 +7998,14 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
     use ikigai_core::{ArgRef, Capability, Iri, Request};
+
+    #[test]
+    fn served_doors_have_a_clock_for_carried_deadlines() {
+        let quic = served_kernel("Test (QUIC)", ServedSurface::default());
+        let ipc = trusted_kernel_for("Test (IPC)");
+        assert!(quic.deadline_in(std::time::Duration::from_secs(1)).is_ok());
+        assert!(ipc.deadline_in(std::time::Duration::from_secs(1)).is_ok());
+    }
 
     thread_local! {
         static FILE_ROOT: std::cell::OnceCell<PathBuf> = const { std::cell::OnceCell::new() };

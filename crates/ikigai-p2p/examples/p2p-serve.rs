@@ -119,6 +119,7 @@ fn demo_kernel() -> Kernel {
     Kernel::new(Arc::new(
         EndpointSpace::new().bind(Exact::new("urn:demo:cal"), cal),
     ))
+    .with_clock(Arc::new(ikigai_core::SystemClock))
 }
 
 /// `--name value` flags, repeatable.
