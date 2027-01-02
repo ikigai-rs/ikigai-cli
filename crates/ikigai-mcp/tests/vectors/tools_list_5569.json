@@ -56,7 +56,7 @@
       },
       {
         "name": "kernel-actions__source",
-        "description": "Given the RDF classes of the entities you have, list the endpoints whose required typed inputs are all satisfied — \"what can I do with these?\". One endpoint IRI per line; pipe into a `..` map to act on each.",
+        "description": "With `types`, the default lists fitted matches first (actions with at least one required input and all required inputs satisfied by those classes), then actions that need no inputs. If nothing fits, return no matches. Use `match=fitted` with at least one class in `types` to return only fitted matches. Without `types`, the default lists all actions allowed by the other filters. The text face lists one endpoint per line.\n`match=fitted` needs `types`.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -80,6 +80,15 @@
             "want": {
               "type": "string",
               "description": "only actions that can produce this media type"
+            },
+            "match": {
+              "type": "string",
+              "enum": [
+                "all",
+                "fitted"
+              ],
+              "description": "include input-free actions by default, or return only fitted matches",
+              "default": "all"
             },
             "as": {
               "type": "string",
@@ -181,6 +190,26 @@
               ],
               "description": "response face",
               "default": "text/turtle"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-clock__source",
+        "description": "The innermost temporal corridor of the chain this request is resolved in: its name, the instant its clock read when it was injected (milliseconds since the Unix epoch) and its kind, fixed or ticking; or live, with no instant, when no corridor in the chain pinned time. The same facts an endpoint reads with Invocation::pinned_now and clock_pinned, as a sub-request: visible on the trace, and keyed by the chain. A fixed corridor's answer is cached under that chain; a ticking or live one is never cached. The Turtle face states one ik:ClockReading.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
             }
           },
           "required": [],
@@ -301,6 +330,13 @@
               },
               "description": "answer for a capability attenuated from the asker's to these scopes (comma- or space-separated); a scope the asker does not hold is refused"
             },
+            "arguments": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "the arguments the explained request would carry, each `name` or `name=value` (comma- or space-separated; `content=` is a blank content): the text face says which of them the action does not accept and what this kernel would do with them (refuse, note as `undeclared`, or ignore)"
+            },
             "as": {
               "type": "string",
               "enum": [
@@ -313,6 +349,76 @@
           },
           "required": [
             "target"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-grant__source",
+        "description": "The authority the host delegated to the endpoint that issued this request (Kernel::with_grants): the target prefix the grant was declared for and its capability scopes, the same facts Invocation::grant returns. Always the issuer's own: no argument names an endpoint. A request from outside any endpoint, from an endpoint no grant covers, or from one a confinement answered reads no grant, which is an answer and not an error. Cached per grant, never across two. The Turtle face states one ik:GrantReading.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain",
+                "text/turtle"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-listener__source",
+        "description": "list the caller's own listener IRIs, one per line",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-listener-id__delete",
+        "description": "Source drains the listener: a `cuts N` line, a `dropped N` line, then one `cut {sequence} {thread}` line per cut. With wait={s} (at most 60) it waits up to s seconds for a cut, and answers `cuts 0` if that wait elapses. If the run's deadline ends the wait, it answers a `timeout:` error without draining cuts. A cut is a hint, never proof: read again after every drain, a `cuts 0` deadline included, because a cut that lands while a re-read computes is not heard; re-read everything when dropped is not 0. Delivery is at most once: a drain whose answer is lost loses its cuts. Delete removes the listener. The id is not a bearer token: a drain or delete is allowed only to a caller whose scope set equals the creator's, so every caller with that scope set shares the listener, its bound and its revocation; the grant is checked again at every drain. Listeners do not survive a kernel restart.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string",
+              "enum": [
+                ""
+              ],
+              "description": "ignored when blank"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [
+            "id"
           ],
           "additionalProperties": false
         }
@@ -378,7 +484,7 @@
       },
       {
         "name": "kernel-uncached__source",
-        "description": "The last few resources the kernel computed and did NOT cache, most recent first: the IRI, how many times it has been computed uncached, the reason (the endpoint declared no caching or a mounted peer's cuts do not reach this kernel; a named dependency, refusal or failure made it volatile; a volatile piped input; a deadline with no clock or already past; a cut while it computed; the cache policy), and the chain it was computed in. Needs no tracer installed. `target=` keeps only that name's rows, so a caller asking about one name never parses the list to find it.",
+        "description": "The last few resources the kernel computed and did NOT cache, most recent first: the IRI, how many times it has been computed uncached, the reason (the endpoint declared no caching or a mounted peer's cuts do not reach this kernel; a named dependency, refusal or failure made it volatile; a volatile piped input; a deadline with no clock or already past; a cut while it computed; the cache policy), and the chain it was computed in. Needs no tracer installed. `target=` keeps only that name's rows, so a caller asking about one name never parses the list to find it. The Turtle face gives the same rows as ik:UncachedEntry nodes and the cached failure footer as ik:CachedFailure nodes.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -389,7 +495,8 @@
             "as": {
               "type": "string",
               "enum": [
-                "text/plain"
+                "text/plain",
+                "text/turtle"
               ],
               "description": "response face",
               "default": "text/plain"
@@ -519,6 +626,141 @@
             "path"
           ],
           "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-listener-id__source",
+        "description": "Source drains the listener: a `cuts N` line, a `dropped N` line, then one `cut {sequence} {thread}` line per cut. With wait={s} (at most 60) it waits up to s seconds for a cut, and answers `cuts 0` if that wait elapses. If the run's deadline ends the wait, it answers a `timeout:` error without draining cuts. A cut is a hint, never proof: read again after every drain, a `cuts 0` deadline included, because a cut that lands while a re-read computes is not heard; re-read everything when dropped is not 0. Delivery is at most once: a drain whose answer is lost loses its cuts. Delete removes the listener. The id is not a bearer token: a drain or delete is allowed only to a caller whose scope set equals the creator's, so every caller with that scope set shares the listener, its bound and its revocation; the grant is checked again at every drain. Listeners do not survive a kernel restart.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "wait": {
+              "type": "integer",
+              "enum": [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60
+              ],
+              "description": "decimal seconds from 0 to 60, without a sign or leading zeroes; surrounding whitespace is ignored and 0 drains at once",
+              "default": 0
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "kernel-listener__sink",
+        "description": "create a listener and answer its IRI\nGive at least one of `exact`, `prefix`.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "exact": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "thread names to hear exactly, comma- or space-separated; a name containing a comma cannot be selected exactly"
+            },
+            "prefix": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "thread-name prefixes to hear, comma- or space-separated"
+            },
+            "content": {
+              "type": "string",
+              "enum": [
+                ""
+              ],
+              "description": "ignored when blank"
+            },
+            "as": {
+              "type": "string",
+              "enum": [
+                "text/plain"
+              ],
+              "description": "response face",
+              "default": "text/plain"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "idempotentHint": false
         }
       }
     ]

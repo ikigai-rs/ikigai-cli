@@ -70,6 +70,8 @@ pub mod decisions;
 // it cannot (ledger #5146).
 pub mod durable;
 pub mod foaf;
+#[cfg(test)]
+mod forwarding_doubles;
 pub mod inquiry;
 pub mod inquiry_holding;
 mod intakes;
@@ -395,6 +397,16 @@ impl Space for Gated {
             self.inner.entries()
         } else {
             Some(Vec::new())
+        }
+    }
+
+    /// Off, the runbook is unmounted: a complete, empty listing, as in
+    /// [`entries`](Space::entries), with no gap naming what is switched off.
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        if self.on.load(Ordering::Relaxed) {
+            self.inner.enumerate()
+        } else {
+            ikigai_core::Enumeration::default()
         }
     }
 }
@@ -6024,6 +6036,10 @@ impl Space for PrefixGuard {
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
         self.catalog.entries()
     }
+
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        self.catalog.enumerate()
+    }
 }
 
 /// The three relationships a mount can have with the local namespace.
@@ -7894,6 +7910,30 @@ fn door_kernel(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_prefer_mount_forwards_its_catalog_enumeration() {
+        ikigai_core::assert_enumerate_forwarded(|catalog| {
+            std::sync::Arc::new(super::PrefixGuard {
+                prefix: "urn:conformance:".into(),
+                inner: std::sync::Arc::clone(&catalog),
+                catalog,
+            })
+        });
+    }
+
+    #[test]
+    fn the_demo_gate_lists_nothing_when_off_and_all_when_on() {
+        use ikigai_core::Space;
+        let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gated = super::Gated {
+            inner: ikigai_core::EndpointSpace::new(),
+            on: std::sync::Arc::clone(&on),
+        };
+        assert_eq!(gated.enumerate(), ikigai_core::Enumeration::default());
+        on.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(Some(gated.enumerate().entries), gated.entries());
+    }
+
     use super::*;
     use futures::executor::block_on;
     use ikigai_core::{ArgRef, Capability, Iri, Request};

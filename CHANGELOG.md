@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+**Wrappers pass on what could not be listed or described** (ledger #5550). The workspace floor
+rises to ikigai-core and ikigai-vocab 0.5.20, which add `Space::enumerate` (the listed doors
+and the gaps where a space could not list) and `Endpoint::describe_outcome` (the description,
+or why there is none). The embedded host's wrappers forwarded only `entries` and `describe`, so
+a peer that timed out behind one of them looked like a complete, smaller host. They now forward
+`enumerate` with the filter they apply to `entries` (the UI and inquiry `Served` spaces, the
+read-only UI, the names layer, a governed mount's slot, a `--prefer` mount's guard and the
+demo gate), and `describe_outcome` with the edits they apply to `describe` (the read-only UI
+door, the published UI directory, the org-file jail, the names status door and the
+reactor handler wrapper), as well as `forwards`, `meta_failure` and
+`checks_arguments_remotely`. Nothing persisted changes.
+
 **A PATCH with a query patched another document** (ledger #5749). In `ikigai-web`, a `PATCH`
 with a query (`PATCH /doc?item=5`) replaced the item it named with a patched copy of another
 document, the one read without the query, and answered `200`. It now reads and writes the same

@@ -2065,9 +2065,18 @@ mod tests {
         // tool list is never only the module's, so every count here is over the module's own
         // rows. The funnel pair is PINNED rather than filtered away silently: if core stops
         // projecting it, an agent's menu quietly loses the thing that makes it navigable.
+        // Since `ikigai-core` 0.5.17 the pinned clock and the grant are kernel resources
+        // (`urn:kernel:clock`, `urn:kernel:grant`, core's CHANGELOG "The pinned clock and the
+        // grant as kernel resources", ledger #4856), each answering about the asking chain, so
+        // they reach a scoped agent too.
         assert_eq!(
             kernel_ops(tools),
-            ["kernel-actions__source", "kernel-validate__source"],
+            [
+                "kernel-actions__source",
+                "kernel-clock__source",
+                "kernel-grant__source",
+                "kernel-validate__source"
+            ],
             "the funnel projects to a scoped agent: {tools:?}"
         );
         let mine = module_tools(tools);

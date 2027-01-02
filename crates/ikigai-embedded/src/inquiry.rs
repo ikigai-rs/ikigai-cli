@@ -213,6 +213,15 @@ impl Space for Served {
         )
     }
 
+    /// The same filter as [`entries`](Space::entries); the gaps pass on whole (ledger #5550).
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        let mut listing = self.0.enumerate();
+        listing
+            .entries
+            .retain(|entry| SERVED.contains(&entry.endpoint.as_str()));
+        listing
+    }
+
     fn id(&self) -> Option<ikigai_core::Iri> {
         self.0.id()
     }

@@ -417,6 +417,22 @@ impl<E: Endpoint> Endpoint for HandlerTupleIds<E> {
     fn describe(&self) -> Description {
         self.inner.describe()
     }
+
+    fn describe_outcome(&self) -> ikigai_core::DescribeOutcome {
+        self.inner.describe_outcome()
+    }
+
+    fn forwards(&self) -> Option<ikigai_core::Forward> {
+        self.inner.forwards()
+    }
+
+    fn meta_failure(&self) -> Option<ikigai_core::Error> {
+        self.inner.meta_failure()
+    }
+
+    fn checks_arguments_remotely(&self) -> bool {
+        self.inner.checks_arguments_remotely()
+    }
 }
 
 /// The id the enquiry a clicked link names has now in the contact space: the same id unless a
@@ -1162,6 +1178,13 @@ impl Endpoint for ContactLabel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tuple_id_handler_stays_unresolved() {
+        crate::forwarding_doubles::assert_outcome_forwarded(&HandlerTupleIds::new(
+            crate::forwarding_doubles::UnresolvedDoor,
+        ));
+    }
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[11u8; 32])
