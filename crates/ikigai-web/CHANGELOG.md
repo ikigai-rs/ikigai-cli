@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **JSON Patch beside Merge Patch** (ledger #4229). `PATCH` takes `application/json-patch+json`
+  (RFC 6902, with RFC 6901 pointers), read by the maintained `json-patch` crate (6.0.0,
+  MIT/Apache-2.0), which applies `add`, `replace`, `copy` and `test`; `remove` and `move` are
+  applied by the door so the members a patch did not name keep their order, as with Merge
+  Patch. Each operation must be a JSON object (RFC 6902 section 3). A failed `test` answers
+  `409`; a patch that is not JSON Patch or cannot be applied (a `test` on a missing path too)
+  answers `422`, naming the operation and quoting at most 200 characters of the sender's text
+  with control characters escaped; `If-Match` is checked first, as for any write; the patch runs
+  on a copy, so any failure writes nothing. Four bounds are held before each operation, each a
+  `422` naming it: 1024 operations; a document no larger than `max_body_bytes` (or its own
+  serialized size, when larger), kept as an exact running total; no deeper than the 127 levels a
+  request body may have; and a work budget (16 units per byte of the size bound) charged for
+  every measure, depth walk, clone and array or object shift, so a short patch cannot hold a
+  worker (the costliest measured shapes stop within about 50 ms on a 1 MiB document in a release
+  build). The patched document is written again in serde_json's form (`1E2` becomes `100.0`).
+  `Accept-Patch` (on `OPTIONS` and on a `415`) is now
+  `application/merge-patch+json, application/json-patch+json`, and `?description` lists both
+  bodies for `patch`. The conformance suite's three JSON Patch cases hold and their declared
+  deviations are gone; `tests/vectors/json_patch_vectors.json` carries every example of RFC 6902
+  appendix A and every pointer of RFC 6901 section 5. Merge Patch is unchanged. Additive, a
+  patch.
+
 - **A refusal as JSON to a program and as words to a page** (ledger #5417). `EdgeConfig::error_body`
   picked one form for the whole door. Under `Json`, a browser without an error page and htmx were
   shown raw JSON. Under `Text`, a program asking for JSON got a sentence. The new

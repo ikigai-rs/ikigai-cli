@@ -1,0 +1,461 @@
+{
+  "about": "JSON Patch (RFC 6902) and JSON Pointer (RFC 6901) vectors (ledger #4229), in the shape of ikigai-http's tests/vectors: hand-written from the RFCs, each case citing its section. A patch case PATCHes `doc` with `patch` (or the raw `patch_text`) as application/json-patch+json and expects `status`; on 200 the resource is then `result`, otherwise it is still `doc` and nothing was written. A pointer case evaluates `pointer` against `pointer_document`, and expects `value`; the door runs it as a one-operation `test` patch. Kept ASCII, eol=lf.",
+  "version": 1,
+  "patch_cases": [
+    {
+      "name": "A.1-add-object-member",
+      "source": "RFC 6902 appendix A.1",
+      "doc": {
+        "foo": "bar"
+      },
+      "patch": [
+        {
+          "op": "add",
+          "path": "/baz",
+          "value": "qux"
+        }
+      ],
+      "status": 200,
+      "result": {
+        "baz": "qux",
+        "foo": "bar"
+      }
+    },
+    {
+      "name": "A.2-add-array-element",
+      "source": "RFC 6902 appendix A.2",
+      "doc": {
+        "foo": [
+          "bar",
+          "baz"
+        ]
+      },
+      "patch": [
+        {
+          "op": "add",
+          "path": "/foo/1",
+          "value": "qux"
+        }
+      ],
+      "status": 200,
+      "result": {
+        "foo": [
+          "bar",
+          "qux",
+          "baz"
+        ]
+      }
+    },
+    {
+      "name": "A.3-remove-object-member",
+      "source": "RFC 6902 appendix A.3",
+      "doc": {
+        "baz": "qux",
+        "foo": "bar"
+      },
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/baz"
+        }
+      ],
+      "status": 200,
+      "result": {
+        "foo": "bar"
+      }
+    },
+    {
+      "name": "A.4-remove-array-element",
+      "source": "RFC 6902 appendix A.4",
+      "doc": {
+        "foo": [
+          "bar",
+          "qux",
+          "baz"
+        ]
+      },
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/foo/1"
+        }
+      ],
+      "status": 200,
+      "result": {
+        "foo": [
+          "bar",
+          "baz"
+        ]
+      }
+    },
+    {
+      "name": "A.5-replace-value",
+      "source": "RFC 6902 appendix A.5",
+      "doc": {
+        "baz": "qux",
+        "foo": "bar"
+      },
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/baz",
+          "value": "boo"
+        }
+      ],
+      "status": 200,
+      "result": {
+        "baz": "boo",
+        "foo": "bar"
+      }
+    },
+    {
+      "name": "A.6-move-value",
+      "source": "RFC 6902 appendix A.6",
+      "doc": {
+        "foo": {
+          "bar": "baz",
+          "waldo": "fred"
+        },
+        "qux": {
+          "corge": "grault"
+        }
+      },
+      "patch": [
+        {
+          "op": "move",
+          "from": "/foo/waldo",
+          "path": "/qux/thud"
+        }
+      ],
+      "status": 200,
+      "result": {
+        "foo": {
+          "bar": "baz"
+        },
+        "qux": {
+          "corge": "grault",
+          "thud": "fred"
+        }
+      }
+    },
+    {
+      "name": "A.7-move-array-element",
+      "source": "RFC 6902 appendix A.7",
+      "doc": {
+        "foo": [
+          "all",
+          "grass",
+          "cows",
+          "eat"
+        ]
+      },
+      "patch": [
+        {
+          "op": "move",
+          "from": "/foo/1",
+          "path": "/foo/3"
+        }
+      ],
+      "status": 200,
+      "result": {
+        "foo": [
+          "all",
+          "cows",
+          "eat",
+          "grass"
+        ]
+      }
+    },
+    {
+      "name": "A.8-test-success",
+      "source": "RFC 6902 appendix A.8",
+      "doc": {
+        "baz": "qux",
+        "foo": [
+          "a",
+          2,
+          "c"
+        ]
+      },
+      "patch": [
+        {
+          "op": "test",
+          "path": "/baz",
+          "value": "qux"
+        },
+        {
+          "op": "test",
+          "path": "/foo/1",
+          "value": 2
+        }
+      ],
+      "status": 200,
+      "result": {
+        "baz": "qux",
+        "foo": [
+          "a",
+          2,
+          "c"
+        ]
+      }
+    },
+    {
+      "name": "A.9-test-error",
+      "source": "RFC 6902 appendix A.9",
+      "doc": {
+        "baz": "qux"
+      },
+      "patch": [
+        {
+          "op": "test",
+          "path": "/baz",
+          "value": "bar"
+        }
+      ],
+      "status": 409,
+      "note": "a failed test is 409 Conflict (the task; RFC 5789 2.2 names 409 for a patch that conflicts with the resource's state)"
+    },
+    {
+      "name": "A.10-add-nested-member-object",
+      "source": "RFC 6902 appendix A.10",
+      "doc": {
+        "foo": "bar"
+      },
+      "patch": [
+        {
+          "op": "add",
+          "path": "/child",
+          "value": {
+            "grandchild": {}
+          }
+        }
+      ],
+      "status": 200,
+      "result": {
+        "foo": "bar",
+        "child": {
+          "grandchild": {}
+        }
+      }
+    },
+    {
+      "name": "A.11-ignore-unrecognized-elements",
+      "source": "RFC 6902 appendix A.11",
+      "doc": {
+        "foo": "bar"
+      },
+      "patch": [
+        {
+          "op": "add",
+          "path": "/baz",
+          "value": "qux",
+          "xyz": 123
+        }
+      ],
+      "status": 200,
+      "result": {
+        "foo": "bar",
+        "baz": "qux"
+      }
+    },
+    {
+      "name": "A.12-add-to-nonexistent-target",
+      "source": "RFC 6902 appendix A.12",
+      "doc": {
+        "foo": "bar"
+      },
+      "patch": [
+        {
+          "op": "add",
+          "path": "/baz/bat",
+          "value": "qux"
+        }
+      ],
+      "status": 422,
+      "note": "an unapplicable patch is 422 Unprocessable Content (RFC 5789 2.2)"
+    },
+    {
+      "name": "A.13-invalid-json-patch-document",
+      "source": "RFC 6902 appendix A.13",
+      "doc": {
+        "foo": "bar"
+      },
+      "patch_text": "[{ \"op\": \"add\", \"path\": \"/baz\", \"value\": \"qux\", \"op\": \"remove\" }]",
+      "status": 422,
+      "note": "the \"op\" member appears twice, so the document is not a JSON Patch; given as raw text because a JSON object model cannot hold a duplicate member. Nothing is written."
+    },
+    {
+      "name": "A.14-tilde-escape-ordering",
+      "source": "RFC 6902 appendix A.14",
+      "doc": {
+        "/": 9,
+        "~1": 10
+      },
+      "patch": [
+        {
+          "op": "test",
+          "path": "/~01",
+          "value": 10
+        }
+      ],
+      "status": 200,
+      "result": {
+        "/": 9,
+        "~1": 10
+      }
+    },
+    {
+      "name": "A.15-compare-string-and-number",
+      "source": "RFC 6902 appendix A.15",
+      "doc": {
+        "/": 9,
+        "~1": 10
+      },
+      "patch": [
+        {
+          "op": "test",
+          "path": "/~01",
+          "value": "10"
+        }
+      ],
+      "status": 409,
+      "note": "a failed test is 409"
+    },
+    {
+      "name": "A.16-add-array-value",
+      "source": "RFC 6902 appendix A.16",
+      "doc": {
+        "foo": [
+          "bar"
+        ]
+      },
+      "patch": [
+        {
+          "op": "add",
+          "path": "/foo/-",
+          "value": [
+            "abc",
+            "def"
+          ]
+        }
+      ],
+      "status": 200,
+      "result": {
+        "foo": [
+          "bar",
+          [
+            "abc",
+            "def"
+          ]
+        ]
+      }
+    }
+  ],
+  "pointer_source": "RFC 6901 section 5",
+  "pointer_document": {
+    "foo": [
+      "bar",
+      "baz"
+    ],
+    "": 0,
+    "a/b": 1,
+    "c%d": 2,
+    "e^f": 3,
+    "g|h": 4,
+    "i\\j": 5,
+    "k\"l": 6,
+    " ": 7,
+    "m~n": 8
+  },
+  "pointer_cases": [
+    {
+      "name": "pointer \"\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "",
+      "value": {
+        "foo": [
+          "bar",
+          "baz"
+        ],
+        "": 0,
+        "a/b": 1,
+        "c%d": 2,
+        "e^f": 3,
+        "g|h": 4,
+        "i\\j": 5,
+        "k\"l": 6,
+        " ": 7,
+        "m~n": 8
+      }
+    },
+    {
+      "name": "pointer \"/foo\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/foo",
+      "value": [
+        "bar",
+        "baz"
+      ]
+    },
+    {
+      "name": "pointer \"/foo/0\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/foo/0",
+      "value": "bar"
+    },
+    {
+      "name": "pointer \"/\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/",
+      "value": 0
+    },
+    {
+      "name": "pointer \"/a~1b\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/a~1b",
+      "value": 1
+    },
+    {
+      "name": "pointer \"/c%d\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/c%d",
+      "value": 2
+    },
+    {
+      "name": "pointer \"/e^f\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/e^f",
+      "value": 3
+    },
+    {
+      "name": "pointer \"/g|h\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/g|h",
+      "value": 4
+    },
+    {
+      "name": "pointer \"/i\\\\j\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/i\\j",
+      "value": 5
+    },
+    {
+      "name": "pointer \"/k\\\"l\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/k\"l",
+      "value": 6
+    },
+    {
+      "name": "pointer \"/ \"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/ ",
+      "value": 7
+    },
+    {
+      "name": "pointer \"/m~0n\"",
+      "source": "RFC 6901 section 5",
+      "pointer": "/m~0n",
+      "value": 8
+    }
+  ]
+}
