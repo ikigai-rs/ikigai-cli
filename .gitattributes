@@ -4,6 +4,8 @@
 # rewrite them. `text=auto` keeps the rest normalized to LF in the index.
 * text=auto
 crates/ikigai-mcp/tests/vectors/*.json text eol=lf
+# JSON Patch and JSON Pointer rule vectors (ledger #4229), bound for ikigai-http's tests/vectors.
+crates/ikigai-web/tests/vectors/*.json text eol=lf
 # Wire v10 stream vectors (ledger #2242), pinned verbatim by the faces: LF on every checkout.
 crates/ikigai-wire/tests/vectors/*.json text eol=lf
 # Layer state as ikigai-layers 0.13.0 wrote it (ledger #5505): age ciphertext, byte for byte, so

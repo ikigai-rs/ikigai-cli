@@ -7,6 +7,14 @@ now take a group's piped member after its required inputs. Pass `#f` in Scheme o
 Emacs Lisp for that slot, followed by another group member's name and value, to choose the
 other member. The generated comments and docstrings explain this calling form.
 
+**A PATCH with a query patched another document** (ledger #5749). In `ikigai-web`, a `PATCH`
+with a query (`PATCH /doc?item=5`) replaced the item it named with a patched copy of another
+document, the one read without the query, and answered `200`. It now reads and writes the same
+item; an absent item is a `404`. An argument that the read and the write do not take alike
+(one declares it and the other does not, or the write replaces it with its own, as `client`)
+is refused by name, and nothing is written. Conditional writes are checked as before. See
+`crates/ikigai-web/CHANGELOG.md`.
+
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
 per-request opaque tag for each host plus a depth across hosts. A loop is refused with a new

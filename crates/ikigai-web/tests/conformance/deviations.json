@@ -1,0 +1,65 @@
+{
+  "version": 2,
+  "deviations": [
+    {
+      "id": "specific",
+      "rule": "RFC 9110 12.5.1",
+      "behavior": {
+        "headers": {
+          "Content-Type": [
+            "text/plain"
+          ]
+        },
+        "body": "one"
+      },
+      "reason": "at equal quality the earlier wildcard wins over the specific type"
+    },
+    {
+      "id": "problem",
+      "rule": "RFC 9457 3.1",
+      "behavior": {
+        "headers": {
+          "Content-Type": [
+            "text/plain; charset=utf-8"
+          ]
+        },
+        "body": "retry after 1500 ms: quota reached"
+      },
+      "reason": "the door negotiates plain text and HTML errors only"
+    },
+    {
+      "id": "graph-options",
+      "rule": "RFC 5789 3.1",
+      "behavior": {
+        "headers": {
+          "Accept-Patch": [
+            "application/merge-patch+json, application/json-patch+json"
+          ]
+        }
+      },
+      "reason": "the patch registry has no SPARQL Update strategy"
+    },
+    {
+      "id": "insert",
+      "rule": "SPARQL 1.1 Update 3.1.1",
+      "behavior": {
+        "status": 415,
+        "headers": {
+          "Content-Type": [
+            "text/plain; charset=utf-8"
+          ]
+        },
+        "body": "no patch strategy for this Content-Type"
+      },
+      "reason": "the patch registry has no SPARQL Update strategy"
+    },
+    {
+      "id": "after-insert",
+      "rule": "SPARQL 1.1 Update 3.1.1",
+      "behavior": {
+        "body": ""
+      },
+      "reason": "the patch registry has no SPARQL Update strategy"
+    }
+  ]
+}

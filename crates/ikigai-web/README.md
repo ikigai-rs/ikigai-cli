@@ -430,10 +430,53 @@ provenance names do not count): one path can front many things chosen by an argu
 and a delete of one of them says nothing about the others.
 
 `PATCH` is read-modify-write through a **content-type registry**: the request
-`Content-Type` selects a patch strategy (RFC 7396 JSON Merge Patch today) that
-transforms the current representation before it is Sunk. When `OPTIONS` lists `PATCH` in
-`Allow`, it also sends `Accept-Patch: application/merge-patch+json` (RFC 5789 §3.1).
+`Content-Type` selects a patch strategy that transforms the current representation before it
+is Sunk: `application/merge-patch+json` (RFC 7396 JSON Merge Patch) or
+`application/json-patch+json` (RFC 6902 JSON Patch, with RFC 6901 pointers). When `OPTIONS`
+lists `PATCH` in `Allow`, it also sends
+`Accept-Patch: application/merge-patch+json, application/json-patch+json` (RFC 5789 §3.1).
 An unknown or missing patch type returns `415` with the same header (RFC 5789 §2.2).
+
+A JSON Patch is read by the maintained [`json-patch`](https://crates.io/crates/json-patch)
+library (MIT/Apache-2.0), which also applies `add`, `replace`, `copy` and `test`; the door
+applies `remove` and `move` itself, so that every member the patch did not name keeps its place
+(`{"a":1,"b":2,"c":3}` without `/a` is `{"b":2,"c":3}`, and its bytes and `ETag` change no more
+than was asked), as a Merge Patch does. Each operation must be a JSON object (RFC 6902 section
+3): one written as an array is refused, and so is one that repeats a member. The patch runs one
+operation at a time on a copy of the document, which is written only when every operation
+applied: a failure at the last operation leaves the resource as it was and sends no write. A
+failed `test` answers `409 Conflict`; a `test` (or any operation) on a path that is not there,
+a bad index, or a patch that is not a JSON Patch answers `422 Unprocessable Content`, naming the
+operation by its position from 0 and what is wrong. A refusal quotes at most 200 characters of
+what the sender wrote, with control characters, and invisible ones that reorder or hide text,
+written escaped (`\u{1b}`, `\u{202e}`). `If-Match` is checked before the patch runs, as for
+any write. Four bounds are held **before** each operation runs, each refused with `422` and a
+sentence that opens with its name:
+
+- **operation bound**: at most 1024 operations in one patch;
+- **size bound**: the document may never grow past `EdgeConfig::max_body_bytes` of JSON, or
+  its own serialized size when that is larger (so a patch can always make it smaller). The size
+  is an exact running total: an operation adds and subtracts only what it touches (what it
+  replaces or removes, a key by its escaped length, the key a `move` adds), so a run of `copy`
+  operations that each double the document stops at the first one that would pass the bound,
+  and a document at its limit may still replace a value with one of the same size;
+- **depth bound**: the document may never nest more than 127 objects and arrays, the most a
+  request body may (serde_json's parser limit), whether by `add`, `replace`, `copy` or `move`;
+- **work bound**: every measure of a value, depth walk, clone, pointer lookup and shift of an
+  array element or object member is charged to one budget, 16 units per byte of the size bound
+  (a shift costs 4; an array or object that holds anything, and a number with a fraction, 8
+  more than its bytes), so a short patch cannot hold a worker thread for long. With the default
+  1 MiB bound the costliest patches measured stop within about 50 ms in a release build, besides
+  reading the patch itself.
+  The first ordinary patches it refuses take many elements, one at a time, from the front of a
+  very long array: about 28 from 150,000 numbers, or 500 from 8,000 records. Take them from the
+  end, replace the array, or send several patches.
+
+The patched document is written again by serde_json, as a Merge Patch is: every number in it
+takes serde_json's form (`1E2` becomes `100.0`, `1e15` becomes `1000000000000000.0`), and
+strings take its escapes.
+
+A Merge Patch answers exactly as before.
 The Sink a `PATCH` issues is stamped like every other write: it carries `received`,
 `client` and `principal` (above), so a patched resource records who wrote it and when. (Before
 0.1.62 it carried none of the three, and a patched resource was written anonymously.)
@@ -746,7 +789,7 @@ capability model:
 ## HTTP conformance suite
 
 Run `cargo test -p ikigai-web --locked --test conformance -- --nocapture` to see
-web-lib's expected failures. The workspace test jobs run the same integration test.
+web-lib's declared deviations. The workspace test jobs run the same integration test.
 [Version 2](tests/conformance/cases.json) follows
 [the serving rules in section 2](https://github.com/ikigai-rs/ikigai-http/blob/main/docs/research/http-consistency.md).
 Replay the array in order against one fresh server. Later requests use earlier
@@ -779,11 +822,35 @@ under `tests/conformance/`. Copy [wire.rs](tests/common/wire.rs) as
 `tests/conformance/common.rs`. Use Serde with derive, serde_json and Tokio with
 networking, I/O utilities, time and test runtime support. In that directory's
 `main.rs`, declare `mod common;` and `mod runner;`. After startup, call
-`runner::run(addr, cors_addr, || (json_writes(), send_calls()), &[]).await`, then
+`runner::run(addr, cors_addr, || (json_writes(), send_calls()),
+include_str!("deviations.json")).await`, then
 `runner::race(addr).await` from a multithreaded Tokio test.
 Both counters are cumulative and start at zero. Stop the server after replay.
-Keep known failures local to the adapter as triples of case ID, observed difference
-and reason. A changed difference or unexpected pass fails the test.
+Keep a `deviations.json` beside the adapter, even when its array is empty. The
+[web-lib declarations](tests/conformance/deviations.json) are an example. This
+file is ASCII JSON with LF line endings and has exactly `version` (the suite
+version) and `deviations` (an array). Each entry has exactly `id` (a unique
+case ID), `rule` (the case's exact `spec` citation), `behavior` (an object), and
+`reason` (a nonempty, one-line explanation). The other strings are nonempty too.
+Unknown fields, duplicate IDs, unknown cases, wrong rule citations and a version
+mismatch fail the run.
+
+The `behavior` object contains only the parts that differ from the case, and at
+least one part. Unknown members are refused.
+
+| Part | Value |
+|---|---|
+| `status` | Actual status number. |
+| `headers` | Object mapping each differing required header name to its ordered array of actual values; an absent header has an empty array. |
+| `forbidden` | Array of forbidden header names that were present, in case order. |
+| `body` | Actual body string. |
+
+For example, `{"headers":{"Content-Type":["text/plain"]},"body":"one"}`
+pins both differences. Object member order does not matter; header value order
+does. All checks not listed must still pass. Counters and ETag capture remain
+mandatory. The runner prints every declaration in its summary, fails an undeclared
+or differently behaving departure, and reports a now-passing or removed case as a
+stale deviation. Remove or update stale entries deliberately when the suite changes.
 
 Other runners can consume the ASCII, LF-only JSON directly. Check `version` first.
 Send each request on a fresh HTTP/1.1 connection with Host, Connection close and
