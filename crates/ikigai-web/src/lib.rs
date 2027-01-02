@@ -2275,7 +2275,18 @@ async fn respond(shared: &Shared, req: &HttpRequest, iri: Iri, routing: Option<&
     // (`received`, `client` and `principal`) like any other write (ledger #520).
     if let Some(strategy) = patch {
         let shared = !shaped_by_credentials(shared, req, matched, &cap);
-        return apply_patch(config, kernel, request, &cap, strategy, &req.body, shared).await;
+        return apply_patch(
+            config,
+            kernel,
+            req,
+            described.as_ref(),
+            explicit,
+            request,
+            &cap,
+            strategy,
+            shared,
+        )
+        .await;
     }
 
     // THROUGH THE BODY PATH (ledger #2244): the answer as the endpoint produced it, never
@@ -2574,7 +2585,9 @@ fn patch_strategy(req: &HttpRequest) -> Option<PatchStrategy> {
     }
 }
 
-/// PATCH = read-modify-write. Source the current representation (absent → 404, denied → 403),
+/// PATCH = read-modify-write. Source the current representation with the read the
+/// precondition check forms ([`current_read`]: the request's query and face, so the document
+/// patched is the one the write replaces; absent → 404, denied → 403),
 /// apply the selected strategy (malformed → 422), and Sink the result — returning it with
 /// a fresh `ETag` for chained updates.
 ///
@@ -2583,20 +2596,27 @@ fn patch_strategy(req: &HttpRequest) -> Option<PatchStrategy> {
 /// the forwarded query. Only `content` and `content-type` are replaced, by the patched
 /// document and its current media type, so a patched resource records who wrote it and
 /// when exactly as a `PUT` does.
+#[allow(clippy::too_many_arguments)] // the PATCH's own request, contract and write
 async fn apply_patch(
     config: &EdgeConfig,
     kernel: &Kernel,
+    req: &HttpRequest,
+    described: Option<&ikigai_core::Description>,
+    explicit: Option<&str>,
     sink: Request,
     cap: &Capability,
     strategy: PatchStrategy,
-    body: &[u8],
     shared: bool,
 ) -> Resp {
+    let body = req.body.as_slice();
     let iri = sink.target.clone();
-    let current = match kernel
-        .issue(Request::new(Verb::Source, iri.clone()), cap)
-        .await
-    {
+    // The read the precondition check forms (ledger #5749): the same query and face, so the
+    // patch applies to the document this write replaces, never to another one.
+    let read = match current_read(&iri, req, described, explicit) {
+        Ok(read) => read,
+        Err(refused) => return patch_read_refused(config, described, &refused),
+    };
+    let current = match kernel.issue(read, cap).await {
         // The content a read serves, so the patch applies to what the client saw.
         Ok(repr) => served_content(repr),
         Err(e) => return error_resp(config, &e), // NotFound → 404, Denied → 403
@@ -3346,6 +3366,107 @@ fn merge_json(target: &mut serde_json::Value, patch: &serde_json::Value) {
     }
 }
 
+/// Why [`current_read`] could not form the read of a write's target.
+#[derive(Debug)]
+enum ReadNotFormed {
+    /// The resource declares verbs, and `Source` is not one of them.
+    NotReadable,
+    /// No face the resource declares for `Source` matches `?as=` or `Accept` (a `406` on GET).
+    NoFace,
+    /// The query is not one a read takes (a repeated argument that is not a list).
+    Query(ikigai_core::Error),
+    /// A query argument the write declares and the read does not: it chooses what the write
+    /// replaces, and a read without it would be of another document (ledger #5749).
+    WriteOnly(String),
+}
+
+/// The read of a write's target, formed as GET would form it: the face negotiated for
+/// `Source` (`?as=`, else `Accept`) and the forwarded query under `Source`'s own list rules.
+/// One request for the `If-Match` / `If-None-Match` check and for the document a PATCH
+/// transforms, so both are about the document the write replaces (ledger #5749: the patch
+/// used to read the bare IRI, so `PATCH ?item=5` wrote a patched copy of the default
+/// document over item 5).
+fn current_read(
+    iri: &Iri,
+    req: &HttpRequest,
+    described: Option<&ikigai_core::Description>,
+    explicit: Option<&str>,
+) -> Result<Request, ReadNotFormed> {
+    // An empty verb list says nothing, just as at the 405 gate.
+    if described.is_some_and(|d| !d.verbs.is_empty() && !d.verbs.contains(&Verb::Source)) {
+        return Err(ReadNotFormed::NotReadable);
+    }
+    // Negotiate as GET would. The write's own action may offer different faces.
+    let faces = Faces::declared(described, Verb::Source);
+    let mut read = faces
+        .request(Verb::Source, iri, explicit, req)
+        .ok_or(ReadNotFormed::NoFace)?;
+    // Form the same query as GET, including its Source-specific list rules.
+    let forwarded = joined_query(req, Verb::Source, described).map_err(ReadNotFormed::Query)?;
+    if let Some(name) = write_only_argument(&forwarded, described) {
+        return Err(ReadNotFormed::WriteOnly(name));
+    }
+    for (k, v) in forwarded {
+        read = read.with_arg(k, ArgRef::Inline(v.into_bytes()));
+    }
+    Ok(read)
+}
+
+/// The first forwarded argument the resource's `Sink` action declares and its `Source` action
+/// does not admit, if any. With no contract for either verb, nothing is write-only: the
+/// query is forwarded to the read as it is to a GET.
+fn write_only_argument(
+    forwarded: &[(String, String)],
+    described: Option<&ikigai_core::Description>,
+) -> Option<String> {
+    let specs = described?.action_specs();
+    let source = specs.iter().find(|a| a.verb == Verb::Source)?;
+    let sink = specs.iter().find(|a| a.verb == Verb::Sink)?;
+    let unknown = |action: &ikigai_core::ActionSpec, name: &str, value: &str| {
+        let proposed = ikigai_core::ProposedArgs::from_pairs([(name, value)]);
+        action
+            .check(&proposed)
+            .iter()
+            .any(|v| v.kind == ikigai_core::ViolationKind::Unknown)
+    };
+    forwarded
+        .iter()
+        .find(|(k, v)| unknown(source, k, v) && !unknown(sink, k, v))
+        .map(|(k, _)| k.clone())
+}
+
+/// The refusal of a PATCH whose read cannot be formed: nothing is read and nothing written.
+fn patch_read_refused(
+    config: &EdgeConfig,
+    described: Option<&ikigai_core::Description>,
+    refused: &ReadNotFormed,
+) -> Resp {
+    match refused {
+        ReadNotFormed::NotReadable => Resp {
+            allow: Some(allow_header(described.map(|d| d.verbs.as_slice()).unwrap_or(&[]))),
+            ..Resp::text(
+                405,
+                "Method Not Allowed",
+                "This resource cannot be read, so it cannot be patched; nothing was written.",
+            )
+        },
+        ReadNotFormed::NoFace => Resp::text(
+            406,
+            "Not Acceptable",
+            "No readable view matches the request, so there is no document to patch; nothing was written.",
+        ),
+        ReadNotFormed::WriteOnly(name) => Resp::text(
+            400,
+            "Bad Request",
+            &format!(
+                "The argument `{name}` is taken by a write of this resource and not by a read, \
+                 so the document to patch cannot be read; nothing was written."
+            ),
+        ),
+        ReadNotFormed::Query(e) => error_resp(config, e),
+    }
+}
+
 /// Check `If-Match` / `If-None-Match` against the resource's current state (fetched via
 /// `Source` under the same cap). Returns `Some(resp)` to short-circuit (412, or the read's
 /// own failure status when the state could not be read: 403, 503, …), or `None` if the
@@ -3361,38 +3482,24 @@ async fn check_write_precondition(
 ) -> Option<Resp> {
     let failed = |detail: &str| Some(Resp::text(412, "Precondition Failed", detail));
     // No Source means no current representation. If-None-Match therefore passes,
-    // even for '*'. An empty verb list says nothing, just as at the 405 gate.
-    if described.is_some_and(|d| !d.verbs.is_empty() && !d.verbs.contains(&Verb::Source)) {
-        return if req.header("if-match").is_some() {
-            failed("This resource cannot be read, so its If-Match condition cannot be checked.")
-        } else {
-            None
-        };
-    }
-
-    // Negotiate as GET would. The write's own action may offer different faces.
-    let faces = Faces::declared(described, Verb::Source);
-    let Some(mut read) = faces.request(Verb::Source, iri, explicit, req) else {
-        return if req.header("if-match").is_some() {
-            failed("No readable view matches the request, so its If-Match condition cannot be checked.")
-        } else {
-            None
-        };
-    };
-    // Form the same query as GET, including its Source-specific list rules.
-    let forwarded = match joined_query(req, Verb::Source, described) {
-        Ok(forwarded) => forwarded,
-        Err(_) => {
-            return if req.header("if-match").is_some() {
-                failed("The read could not be formed, so its If-Match condition cannot be checked.")
-            } else {
-                None
-            };
+    // even for '*'. Any other read that cannot be formed leaves If-Match uncheckable.
+    let read = match current_read(iri, req, described, explicit) {
+        Ok(read) => read,
+        Err(_) if req.header("if-match").is_none() => return None,
+        Err(ReadNotFormed::NotReadable) => {
+            return failed(
+                "This resource cannot be read, so its If-Match condition cannot be checked.",
+            )
+        }
+        Err(ReadNotFormed::NoFace) => return failed(
+            "No readable view matches the request, so its If-Match condition cannot be checked.",
+        ),
+        Err(ReadNotFormed::Query(_) | ReadNotFormed::WriteOnly(_)) => {
+            return failed(
+                "The read could not be formed, so its If-Match condition cannot be checked.",
+            )
         }
     };
-    for (k, v) in forwarded {
-        read = read.with_arg(k, ArgRef::Inline(v.into_bytes()));
-    }
     // Current state: `Some(validator)` if it exists and is readable, `None` if absent. The
     // validator is the one a read of it hands out (`None` for a streamed body that has none),
     // so it is read through the body path too and settled the way a read settles it.
