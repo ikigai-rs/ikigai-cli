@@ -57,3 +57,11 @@ repository.workspace = true
 [dependencies]
 ikigai-core = { workspace = true }
 ikigai-resolve = { workspace = true }
+# Wall-clock jobs (`at=`, `cron=`, ledger #4518): a local time is placed in its zone by
+# ikigai-tz's `resolve_local` (RFC 5545's rule for gaps and overlaps), never a second copy of it.
+ikigai-tz = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+# The five standard cron fields. MIT; 5.1.3 is the newest release. No default features: it
+# is asked for wall-clock matches only, on chrono, and builds for wasm32-unknown-unknown.
+croner = { version = "5.1.3", default-features = false, features = ["std", "chrono"] }

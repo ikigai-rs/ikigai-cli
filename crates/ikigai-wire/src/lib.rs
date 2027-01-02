@@ -10,7 +10,7 @@
 use std::io::{self, Read, Write};
 
 use ikigai_core::{
-    Capability, IssueContext, Representation, Request, SpaceEntry, Time, TraceEvent,
+    Capability, IssueContext, Kernel, Representation, Request, SpaceEntry, Time, TraceEvent,
 };
 use ikigai_resolve::{CacheStatus, RunContext};
 use serde::de::DeserializeOwned;
@@ -338,12 +338,28 @@ impl IssueWith {
         self.retries.is_some() || self.time_left_ms.is_some()
     }
 
+    /// Rebuild the server's run on the serving kernel's clock. A carried deadline
+    /// requires that clock; without a deadline no clock is needed. The protocol cannot
+    /// measure transit time, so time spent on the way is not subtracted.
+    pub fn run_on(&self, kernel: &Kernel) -> ikigai_core::Result<IssueContext> {
+        let mut context = IssueContext::new();
+        if let Some(retries) = self.retries {
+            context = context.with_retry_limit(retries);
+        }
+        if let Some(left) = self.time_left_ms {
+            context =
+                context.with_not_after(kernel.deadline_in(std::time::Duration::from_millis(left))?);
+        }
+        Ok(context)
+    }
+
     /// The run context a SERVER rebuilds from what crossed, at its own `now`: the retries
     /// as the pool's limit (the kernel narrows it again to the clamped capability's
     /// entitlement, and drops it on a kernel with no retry budget), the time left added to
     /// `now` as the deadline. Nothing carried is an empty context, today's behavior.
     ///
     /// ```
+    /// #![allow(deprecated)]
     /// use ikigai_core::Time;
     /// use ikigai_wire::IssueWith;
     ///
@@ -355,6 +371,7 @@ impl IssueWith {
     /// assert_eq!(none.not_after(), None);
     /// assert!(none.retry_budget().is_none());
     /// ```
+    #[deprecated(note = "use IssueWith::run_on to use the serving kernel clock")]
     pub fn issue_context(&self, now: Time) -> IssueContext {
         let mut context = IssueContext::new();
         if let Some(retries) = self.retries {

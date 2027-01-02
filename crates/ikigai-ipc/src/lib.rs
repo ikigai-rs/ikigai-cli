@@ -38,9 +38,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ikigai_core::{
-    Capability, Clock, Error, Kernel, Representation, Request, SpaceEntry, SystemClock, Tracer,
-};
+use ikigai_core::{Capability, Error, Kernel, Representation, Request, SpaceEntry, Tracer};
 use ikigai_resolve::{scoped_entries, CacheStatus, Resolver, RunContext, SpanCollector};
 use ikigai_wire::{
     answer_to, decode, decode_call_frame, decode_hello, read_frame, read_message, speaks, streams,
@@ -119,7 +117,8 @@ pub fn serve_shared(kernel: Arc<Kernel>, path: &Path) -> io::Result<()> {
 /// let path = std::path::Path::new("/tmp/ikigai-doc.sock");
 /// let listener = ikigai_ipc::bind(path)?;
 /// eprintln!("serving on {}", path.display()); // true when it prints: the socket is bound
-/// let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
+/// let kernel = Kernel::new(Arc::new(EndpointSpace::new()))
+///     .with_clock(Arc::new(ikigai_core::SystemClock));
 /// ikigai_ipc::serve_on(kernel, listener)?;
 /// # Ok::<(), std::io::Error>(())
 /// ```
@@ -2176,15 +2175,14 @@ fn dispatch(kernel: &Kernel, call: Call, admission: &Admission) -> Reply {
                 Err(error) => Reply::ErrorTyped(WireError::from(&error)),
             }
         }
-        // Wire v9: the caller's run context. The time left is added to THIS door's now
-        // (the system clock the kernel reads by default; the deadline is on the kernel
-        // clock, and a kernel pinned to another clock would need that clock here, which
-        // core does not expose). The kernel narrows the retries to what the capability is
-        // entitled to and drops them on a kernel with no retry budget.
+        // Rebuild the carried run on the serving kernel.
         Call::IssueWith(request, capability, with) => {
             let request = admission.admit_request(request);
             let capability = admission.admit_capability(&capability);
-            let context = with.issue_context(SystemClock.now());
+            let context = match with.run_on(kernel) {
+                Ok(context) => context,
+                Err(error) => return Reply::ErrorTyped(WireError::from(&error)),
+            };
             match with.trace {
                 Some(_ctx) => {
                     let collector = Arc::new(SpanCollector::default());
@@ -3725,7 +3723,7 @@ mod tests {
                 .map(|pool| pool.remaining().to_string())
                 .unwrap_or_else(|| "-".to_string());
             let time_left = inv
-                .time_left()
+                .time_left_checked()?
                 .map(|left| left.as_millis().to_string())
                 .unwrap_or_else(|| "-".to_string());
             Ok(Representation::new(
@@ -3738,7 +3736,7 @@ mod tests {
             EndpointSpace::new().bind(Exact::new("urn:test:left"), left),
         ))
         .with_retry_budget(0, 3)
-        .with_clock(Arc::new(SystemClock))
+        .with_clock(Arc::new(ikigai_core::FixedClock::at(1_000)))
     }
 
     fn left() -> Request {
@@ -3750,6 +3748,124 @@ mod tests {
         let text = String::from_utf8_lossy(bytes);
         let (retries, left) = text.split_once(',').expect("retries,time_left");
         (retries.to_string(), left.parse().ok())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // This fixture routes no user arguments.
+    fn serving_deadlines_and_retry_limits_on_fixed_and_missing_clocks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for clocked in [true, false] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&calls);
+            let endpoint = FnEndpoint::new("clock", move |inv: &ikigai_core::Invocation<'_>| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let retries = inv.retry_budget().unwrap().remaining();
+                let left = inv.time_left_checked()?.map(|d| d.as_millis());
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    format!("{retries},{left:?}").into_bytes(),
+                ))
+            });
+            let kernel = Kernel::new(Arc::new(
+                EndpointSpace::new().bind(Exact::new("urn:test:clock"), endpoint),
+            ))
+            .with_retry_budget(0, 3);
+            let kernel = if clocked {
+                kernel.with_clock(Arc::new(ikigai_core::FixedClock::at(1_000)))
+            } else {
+                kernel
+            };
+            let path = socket_path(if clocked {
+                "clocked-deadline"
+            } else {
+                "clockless-deadline"
+            });
+            let server = serve_one(&path, kernel);
+            let client = connect(&path).unwrap();
+            let request = Request::new(Verb::Source, Iri::parse("urn:test:clock").unwrap());
+            let timed = RunContext {
+                retries: Some(1),
+                time_left: Some(std::time::Duration::from_secs(30)),
+            };
+            let retry = RunContext {
+                retries: Some(1),
+                time_left: None,
+            };
+            for streamed in [false, true] {
+                let resolve = |run: &RunContext| -> Result<Representation, Error> {
+                    if streamed {
+                        client
+                            .issue_streamed(request.clone(), &Capability::root(), run, None)?
+                            .collect(1024)
+                            .map(|(r, _)| r)
+                    } else {
+                        client
+                            .issue_as_in_run(request.clone(), &Capability::root(), run)
+                            .map(|(r, _)| r)
+                    }
+                };
+                let before = calls.load(Ordering::SeqCst);
+                match resolve(&timed) {
+                    Ok(answer) => {
+                        assert!(clocked);
+                        assert_eq!(answer.bytes, b"1,Some(30000)");
+                    }
+                    Err(error) => {
+                        assert!(!clocked);
+                        assert!(
+                            matches!(&error, Error::Unsupported { verb: None, detail } if detail == "a run with 30000 ms left needs a clock to measure it, and the host configured none"),
+                            "{error:?}"
+                        );
+                    }
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), before + usize::from(clocked));
+                assert_eq!(resolve(&retry).unwrap().bytes, b"1,None");
+                assert_eq!(resolve(&RunContext::default()).unwrap().bytes, b"3,None");
+            }
+            client.set_tracer(Arc::new(SpanCollector::default()));
+            let traced = client.issue_as_in_run(request.clone(), &Capability::root(), &timed);
+            let streamed_traced = client
+                .issue_streamed(request.clone(), &Capability::root(), &timed, None)
+                .and_then(|answer| answer.collect(1024));
+            if clocked {
+                assert_eq!(traced.unwrap().0.bytes, b"1,Some(30000)");
+                assert_eq!(streamed_traced.unwrap().0.bytes, b"1,Some(30000)");
+            } else {
+                assert!(matches!(traced, Err(Error::Unsupported { .. })));
+                assert!(matches!(streamed_traced, Err(Error::Unsupported { .. })));
+            }
+            client.clear_tracer();
+            if !clocked {
+                let before = calls.load(Ordering::SeqCst);
+                let data = vec![42u8; 500_000];
+                let mut input = &data[..];
+                let error = client
+                    .issue_streamed(
+                        request.clone(),
+                        &Capability::root(),
+                        &timed,
+                        Some(ikigai_wire::Upload::content(&mut input)),
+                    )
+                    .map(|_| ())
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, Error::Unsupported { verb: None, detail } if detail == "a run with 30000 ms left needs a clock to measure it, and the host configured none"),
+                    "{error:?}"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), before);
+                assert_eq!(
+                    client
+                        .issue_as_in_run(request.clone(), &Capability::root(), &retry)
+                        .unwrap()
+                        .0
+                        .bytes,
+                    b"1,None"
+                );
+            }
+            drop(client);
+            server.join().unwrap();
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     /// A v9 client's run context reaches a v9 server: the peer's endpoint sees the

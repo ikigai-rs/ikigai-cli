@@ -2535,8 +2535,7 @@ pub fn served_kernel_with_mounts(
 /// layer door is exactly its layers. The kernel gets a clock, which a layer needs to stamp a
 /// write.
 ///
-/// With `None` this is exactly the kernel `served_kernel_with_mounts` always built: the general
-/// served surface, no layer, no clock.
+/// With `None` this serves the general surface with the system clock.
 pub fn served_kernel_hosting(
     nature: &'static str,
     surface: ServedSurface,
@@ -2561,7 +2560,7 @@ pub fn served_kernel_hosting(
         .with_aliases(base_alias_table());
     match layers {
         Some(_) => kernel.with_clock(layers::clock()),
-        None => kernel,
+        None => kernel.with_clock(Arc::new(SystemClock)),
     }
 }
 
@@ -2903,9 +2902,12 @@ fn meeting_space() -> EndpointSpace {
     )
 }
 
-/// What the catalog says about one endpoint: its summary, and each non-Meta verb with the
-/// arguments that verb requires (in declaration order).
-type DescribedEndpoint = (String, Vec<(String, Vec<String>)>);
+/// An endpoint's summary, positional inputs by verb, and the group pipe slots among them.
+type DescribedEndpoint = (
+    String,
+    Vec<(String, Vec<String>)>,
+    std::collections::BTreeMap<String, Vec<String>>,
+);
 
 /// One endpoint, as the alias generator needs it: the IRI you resolve, a name, and the
 /// arguments each verb declares.
@@ -2916,8 +2918,10 @@ struct AliasTarget {
     /// not an address; `urn:iki:fn:toUpper` is what you can actually call.
     iri: String,
     summary: String,
-    /// (verb, required inputs in declaration order).
+    /// (verb, positional inputs: required inputs followed by group pipe slots).
     actions: Vec<(String, Vec<String>)>,
+    /// Pipe slots can be omitted to name another member of their group.
+    group_pipes: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Reading the manifold IS inspection, so the alias generator needs the same grant
@@ -2954,8 +2958,8 @@ impl Endpoint for LispAliases {
         request = request.with_arg("as", ArgRef::Inline(b"text/turtle".to_vec()));
         let manifold = inv.issue(request).await?;
         let candidates = parse_action_matches(&String::from_utf8_lossy(&manifold.bytes));
-        // The catalog supplies what the manifold does not: summaries, and which inputs are
-        // REQUIRED (so they become positional parameters rather than riding in `rest`).
+        // The catalog supplies summaries, required inputs, and group pipe slots, which
+        // become positional parameters rather than riding in `rest`.
         let catalog = inv
             .issue(Request::new(
                 Verb::Source,
@@ -3044,11 +3048,11 @@ fn alias_targets(
         // Dropping is how a manifold shape this parser did not know about once emptied the
         // whole prelude with no error.
         let id = ikigai_core::parse_contract_iri(&candidate.contract).map(|(id, _, _)| id);
-        let (summary, actions) = match id.and_then(|id| described.get(&id)) {
+        let (summary, actions, group_pipes) = match id.and_then(|id| described.get(&id)) {
             Some(described) => described.clone(),
             // Described nowhere: still callable, just undocumented and with no declared
             // inputs — emit it argument-less rather than dropping an authorized action.
-            None => (String::new(), Vec::new()),
+            None => (String::new(), Vec::new(), Default::default()),
         };
         let required = actions
             .iter()
@@ -3061,6 +3065,7 @@ fn alias_targets(
                 iri: candidate.endpoint.clone(),
                 summary,
                 actions: Vec::new(),
+                group_pipes,
             });
         entry.actions.push((candidate.verb.clone(), required));
     }
@@ -3075,14 +3080,13 @@ fn alias_targets(
     targets
 }
 
-/// Parse the catalog's Turtle into `endpoint id -> (summary, [(verb, required inputs)])`.
+/// Parse the catalog's Turtle into summaries, positional inputs and group pipe slots by verb.
 ///
 /// Two shapes have to survive here. Inputs may be SKOLEMIZED
 /// (`<…endpoint:toUpper:input:in>`) or BLANK (`ik:input [ ik:inputName "in" ; … ]`), so
 /// subjects are keyed as strings either way rather than filtering to named nodes — doing
 /// the latter silently produced zero arguments for every endpoint. Per-verb `ik:Action`
-/// nodes are used when present; when they are not, the endpoint's own verbs and inputs are
-/// the contract, which is exactly right for the single-verb endpoints that are the 93% case.
+/// nodes are used when present; older catalogs fall back to the endpoint's flat contract.
 fn catalog_descriptions(turtle: &str) -> std::collections::BTreeMap<String, DescribedEndpoint> {
     use std::collections::BTreeMap;
     const IK: &str = "https://ikigai-rs.dev/ns#";
@@ -3093,6 +3097,12 @@ fn catalog_descriptions(turtle: &str) -> std::collections::BTreeMap<String, Desc
     let mut inputs_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut input_name: BTreeMap<String, String> = BTreeMap::new();
     let mut input_required: BTreeMap<String, bool> = BTreeMap::new();
+    let mut input_source: BTreeMap<String, String> = BTreeMap::new();
+    let mut actions_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut groups_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut members_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pipes: BTreeMap<String, String> = BTreeMap::new();
+    let mut kinds: BTreeMap<String, String> = BTreeMap::new();
 
     // Blank and named subjects alike, as a plain key.
     let key = |t: &oxrdf::NamedOrBlankNode| match t {
@@ -3121,6 +3131,12 @@ fn catalog_descriptions(turtle: &str) -> std::collections::BTreeMap<String, Desc
                     summaries.entry(subject).or_insert(value);
                 }
                 Some("verb") => verbs.entry(subject).or_default().push(value),
+                Some("source") => {
+                    input_source.insert(subject, value);
+                }
+                Some("groupKind") => {
+                    kinds.insert(subject, value);
+                }
                 Some("inputName") => {
                     input_name.insert(subject, value);
                 }
@@ -3129,9 +3145,16 @@ fn catalog_descriptions(turtle: &str) -> std::collections::BTreeMap<String, Desc
                 }
                 _ => {}
             }
-        } else if pred.strip_prefix(IK) == Some("input") {
-            if let Some(object) = obj_key(&quad.object) {
-                inputs_of.entry(subject).or_default().push(object);
+        } else if let Some(object) = obj_key(&quad.object) {
+            match pred.strip_prefix(IK) {
+                Some("input") => inputs_of.entry(subject).or_default().push(object),
+                Some("action") => actions_of.entry(subject).or_default().push(object),
+                Some("group") => groups_of.entry(subject).or_default().push(object),
+                Some("member") => members_of.entry(subject).or_default().push(object),
+                Some("pipe") => {
+                    pipes.insert(subject, object);
+                }
+                _ => {}
             }
         }
     }
@@ -3139,42 +3162,82 @@ fn catalog_descriptions(turtle: &str) -> std::collections::BTreeMap<String, Desc
     let mut out = BTreeMap::new();
     for (endpoint, id) in ids {
         let summary = summaries.get(&endpoint).cloned().unwrap_or_default();
-        // Declaration order is preserved by the parser, and it is the order a generated
-        // function's positional parameters must follow.
-        let mut required: Vec<String> = Vec::new();
+        let mut actions = Vec::new();
+        let mut group_pipes = BTreeMap::new();
+        let mut flat_required = Vec::new();
         for input in inputs_of.get(&endpoint).into_iter().flatten() {
-            if !input_required.get(input).copied().unwrap_or(false) {
-                continue;
-            }
-            let Some(name) = input_name.get(input) else {
-                continue;
-            };
-            // DEDUPE BY NAME, keeping declaration order. The catalog concatenates every
-            // space, so a MOUNTED kernel describes the same endpoint again under the same
-            // skolem subject (`urn:ikigai:endpoint:llm-ask`) — and accumulating across both
-            // gave `prompt` twice, which generated
-            //     (defun ikigai-llm-ask (prompt prompt &rest args) …)
-            // an uncallable function. Only visible on a machine that actually has a mount,
-            // which is the machine that needs this most.
-            if !required.iter().any(|existing| existing == name) {
-                required.push(name.clone());
+            if input_required.get(input).copied().unwrap_or(false) {
+                if let Some(name) = input_name.get(input) {
+                    if !flat_required.contains(name) {
+                        flat_required.push(name.clone());
+                    }
+                }
             }
         }
-        // Verbs dedupe for the same reason the inputs do: a mounted kernel describes the
-        // same endpoint again under the same subject, so `ik:verb "Source"` arrives twice
-        // and would emit the same defun twice.
-        let mut seen_verbs: Vec<&String> = Vec::new();
-        let mut actions: Vec<(String, Vec<String>)> = Vec::new();
-        for verb in verbs.get(&endpoint).into_iter().flatten() {
-            // Meta is every endpoint's self-description, not a selectable action.
-            if verb == "Meta" || seen_verbs.contains(&verb) {
-                continue;
+        // Modern catalogs carry normalized per-action contracts. Older catalogs have only
+        // the flat endpoint view; retain that fallback for them.
+        let owners = actions_of
+            .get(&endpoint)
+            .filter(|a| !a.is_empty())
+            .cloned()
+            .unwrap_or_else(|| vec![endpoint.clone()]);
+        for owner in owners {
+            let mut required = Vec::new();
+            for input in inputs_of.get(&owner).into_iter().flatten() {
+                if input_required.get(input).copied().unwrap_or(false)
+                    && input_source
+                        .get(input)
+                        .is_none_or(|source| source == "argument")
+                {
+                    if let Some(name) = input_name.get(input) {
+                        if !required.contains(name) {
+                            required.push(name.clone());
+                        }
+                    }
+                }
             }
-            seen_verbs.push(verb);
-            actions.push((verb.clone(), required.clone()));
+            let mut spec = ActionSpec::new(Verb::Source);
+            for group in groups_of.get(&owner).into_iter().flatten() {
+                let members: Vec<String> = members_of
+                    .get(group)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|node| input_name.get(node).cloned())
+                    .collect();
+                let mut parsed = match kinds.get(group).map(String::as_str) {
+                    Some("exactly-one") => ikigai_core::InputGroup::exactly_one(members),
+                    Some("at-least-one") => ikigai_core::InputGroup::at_least_one(members),
+                    Some("at-most-one") => ikigai_core::InputGroup::at_most_one(members),
+                    _ => continue,
+                };
+                if let Some(pipe) = pipes.get(group).and_then(|node| input_name.get(node)) {
+                    parsed = parsed.pipe(pipe);
+                }
+                spec = spec.group(parsed);
+            }
+            let named: Vec<&str> = required.iter().map(String::as_str).collect();
+            let slots: Vec<String> = spec
+                .pipe_slots(&named)
+                .into_iter()
+                .filter(|slot| !required.iter().any(|r| r == slot))
+                .map(str::to_string)
+                .collect();
+            if slots.is_empty() {
+                // Preserve the pre-group projection for actions with no pipe slot.
+                required = flat_required.clone();
+            } else {
+                required.extend(slots.iter().cloned());
+            }
+            for verb in verbs.get(&owner).into_iter().flatten() {
+                if verb == "Meta" || actions.iter().any(|(v, _)| v == verb) {
+                    continue;
+                }
+                actions.push((verb.clone(), required.clone()));
+                group_pipes.insert(verb.clone(), slots.clone());
+            }
         }
         if !actions.is_empty() {
-            out.insert(id, (summary, actions));
+            out.insert(id, (summary, actions, group_pipes));
         }
     }
     out
@@ -3492,12 +3555,27 @@ fn aliases_scheme(targets: &[AliasTarget], prefix: &str) -> String {
             // than `(apply invoke …)`, and the only version that actually runs.
             let mut args = "rest".to_string();
             for (wire, binder) in required.iter().zip(&binders).rev() {
-                args = format!("(cons \"{}\" (cons {binder} {args}))", lisp_string(wire));
+                let pair = format!("(cons \"{}\" (cons {binder} {args}))", lisp_string(wire));
+                args = if target
+                    .group_pipes
+                    .get(verb)
+                    .is_some_and(|p| p.contains(wire))
+                {
+                    format!("(if {binder} {pair} {args})")
+                } else {
+                    pair
+                };
             }
             if !target.summary.is_empty() {
                 out.push_str(&format!(
                     ";; {}\n",
                     lisp_comment(&first_line(&target.summary))
+                ));
+            }
+            if let Some(pipes) = target.group_pipes.get(verb).filter(|p| !p.is_empty()) {
+                out.push_str(&format!(
+                    ";; Pass #f for {} to omit it and name another group member in rest.\n",
+                    ikigai_fn::escape_markers(&lisp_comment(&pipes.join(", ")))
                 ));
             }
             // The trailing `. rest` keeps OPTIONAL arguments reachable — a generated verb
@@ -3581,23 +3659,46 @@ fn aliases_elisp(targets: &[AliasTarget], prefix: &str) -> String {
             } else {
                 format!("{} &rest args", binders.join(" "))
             };
-            let passed: String = required
-                .iter()
-                .zip(&binders)
-                .map(|(wire, binder)| format!(" \"{}\" {binder}", lisp_string(wire)))
-                .collect();
-            let doc = if target.summary.is_empty() {
+            let pipes = target.group_pipes.get(verb);
+            let mut args_expr = "args".to_string();
+            for (wire, binder) in required.iter().zip(&binders).rev() {
+                let pair = format!(
+                    "(cons \"{}\" (cons {binder} {args_expr}))",
+                    lisp_string(wire)
+                );
+                args_expr = if pipes.is_some_and(|p| p.contains(wire)) {
+                    format!("(if {binder} {pair} {args_expr})")
+                } else {
+                    pair
+                };
+            }
+            let mut doc = if target.summary.is_empty() {
                 format!(
                     "Issue {} on `{}'.",
                     verb.to_lowercase(),
                     lisp_string(&target.iri)
                 )
             } else {
-                // Elisp docstrings are string literals, like every other interpolation here.
                 lisp_string(&first_line(&target.summary))
             };
+            if let Some(pipes) = pipes.filter(|p| !p.is_empty()) {
+                doc.push_str(&format!(
+                    "\nPass nil for {} to omit it and name another group member in args.",
+                    lisp_string(&ikigai_fn::escape_markers(&pipes.join(", ")))
+                ));
+            }
+            let passed = if pipes.is_some_and(|p| !p.is_empty()) {
+                format!(" {args_expr}")
+            } else {
+                let pairs: String = required
+                    .iter()
+                    .zip(&binders)
+                    .map(|(wire, binder)| format!(" \"{}\" {binder}", lisp_string(wire)))
+                    .collect();
+                format!("{pairs} args")
+            };
             out.push_str(&format!(
-                "(defun {name} ({params})\n  \"{doc}\"\n  (apply #'ikigai-invoke '{} \"{}\"{passed} args))\n\n",
+                "(defun {name} ({params})\n  \"{doc}\"\n  (apply #'ikigai-invoke '{} \"{}\"{passed}))\n\n",
                 verb.to_lowercase(),
                 lisp_string(&target.iri),
             ));
@@ -7898,6 +7999,14 @@ mod tests {
     use futures::executor::block_on;
     use ikigai_core::{ArgRef, Capability, Iri, Request};
 
+    #[test]
+    fn served_doors_have_a_clock_for_carried_deadlines() {
+        let quic = served_kernel("Test (QUIC)", ServedSurface::default());
+        let ipc = trusted_kernel_for("Test (IPC)");
+        assert!(quic.deadline_in(std::time::Duration::from_secs(1)).is_ok());
+        assert!(ipc.deadline_in(std::time::Duration::from_secs(1)).is_ok());
+    }
+
     thread_local! {
         static FILE_ROOT: std::cell::OnceCell<PathBuf> = const { std::cell::OnceCell::new() };
     }
@@ -8481,6 +8590,7 @@ mod tests {
     #[test]
     fn a_generated_alias_has_the_shape_steel_actually_accepts() {
         let targets = vec![AliasTarget {
+            group_pipes: Default::default(),
             iri: "urn:iki:fn:toUpper".to_string(),
             summary: "Upper-cases the text.".to_string(),
             actions: vec![("Source".to_string(), vec!["in".to_string()])],
@@ -8503,6 +8613,7 @@ mod tests {
     #[test]
     fn a_reserved_argument_name_is_renamed_only_in_the_binder() {
         let targets = vec![AliasTarget {
+            group_pipes: Default::default(),
             iri: "urn:iki:fn:conditional".to_string(),
             summary: String::new(),
             actions: vec![(
@@ -8607,11 +8718,13 @@ mod tests {
     fn a_name_its_grammar_refuses_is_skipped_with_a_note() {
         let targets = vec![
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:3d:render".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec![])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:iki:fn:toUpper".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec!["in".to_string()])],
@@ -8649,11 +8762,13 @@ mod tests {
     fn two_iris_projecting_to_one_name_do_not_silently_redefine() {
         let targets = vec![
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:demo:a:b".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec![])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:demo:a.b".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec![])],
@@ -8677,26 +8792,31 @@ mod tests {
     fn every_name_in_a_generated_file_reads_back() {
         let targets = vec![
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:iki:fn:toUpper".to_string(),
                 summary: "Upper-cases.".to_string(),
                 actions: vec![("Source".to_string(), vec!["in".to_string()])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:iki:fn:conditional".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec!["if".to_string()])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:demo:ev(il) \"x\";".to_string(),
                 summary: String::new(),
                 actions: vec![("Sink".to_string(), vec!["a b(c)".to_string()])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:3d:render".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec![])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec![])],
@@ -8731,6 +8851,7 @@ mod tests {
     #[test]
     fn an_iri_reaching_a_string_literal_is_escaped_in_both_faces() {
         let targets = vec![AliasTarget {
+            group_pipes: Default::default(),
             iri: "urn:demo:a\"b\\c".to_string(),
             summary: "Says \"hi\".".to_string(),
             actions: vec![("Source".to_string(), vec!["a\"b".to_string()])],
@@ -8758,6 +8879,7 @@ mod tests {
     #[test]
     fn a_verb_the_kernel_does_not_have_is_refused_not_escaped() {
         let targets = vec![AliasTarget {
+            group_pipes: Default::default(),
             iri: "urn:demo:x".to_string(),
             summary: String::new(),
             actions: vec![("Source\") (evil".to_string(), vec![])],
@@ -8803,26 +8925,31 @@ mod tests {
 
         let targets = vec![
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:demo:ev(il) \"x\";".to_string(),
                 summary: "Hostile.".to_string(),
                 actions: vec![("Sink".to_string(), vec!["a b(c)".to_string()])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:iki:fn:conditional".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec!["if".to_string()])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:3d:render".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec![])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:if".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec![])],
             },
             AliasTarget {
+                group_pipes: Default::default(),
                 iri: "urn:source".to_string(),
                 summary: String::new(),
                 actions: vec![("Source".to_string(), vec![])],
@@ -8990,6 +9117,7 @@ mod tests {
     #[test]
     fn the_elisp_face_emits_callable_defuns() {
         let targets = vec![AliasTarget {
+            group_pipes: Default::default(),
             iri: "urn:iki:fn:toUpper".to_string(),
             summary: "Upper-cases the text.".to_string(),
             actions: vec![("Source".to_string(), vec!["in".to_string()])],
@@ -9045,6 +9173,7 @@ mod tests {
     #[test]
     fn elisp_docstrings_escape_quotes() {
         let targets = vec![AliasTarget {
+            group_pipes: Default::default(),
             iri: "urn:x:y".to_string(),
             summary: "says \"hello\" loudly".to_string(),
             actions: vec![("Source".to_string(), vec![])],
@@ -9097,12 +9226,207 @@ mod tests {
              [ ik:inputName "model" ; ik:required false ] .
 "#;
         let described = catalog_descriptions(catalog);
-        let (_summary, actions) = described.get("llm-ask").expect("parsed");
+        let (_summary, actions, _) = described.get("llm-ask").expect("parsed");
         assert_eq!(
             *actions,
             vec![("Source".to_string(), vec!["prompt".to_string()])],
             "one prompt, not two"
         );
+    }
+
+    #[test]
+    fn group_pipe_is_a_positional_alias_argument() {
+        use ikigai_core::InputGroup;
+        let description = Description::new("group-test").verb(Verb::Source).action(
+            ActionSpec::new(Verb::Source)
+                .input(ArgSpec::new("prompt").optional())
+                .input(ArgSpec::new("messages").optional())
+                .group(InputGroup::exactly_one(["prompt", "messages"]).pipe("prompt")),
+        );
+        let catalog = ikigai_vocab::to_turtle(&description);
+        let described = catalog_descriptions(&catalog);
+        let targets = alias_targets(
+            &[candidate("group-test", "urn:llm:ask", "Source")],
+            &described,
+        );
+        let scheme = aliases_scheme(&targets, "");
+        let elisp = aliases_elisp(&targets, "");
+        assert!(
+            scheme.contains("(define (llm-ask prompt . rest)"),
+            "{scheme}"
+        );
+        assert!(
+            elisp.contains("(defun ikigai-llm-ask (prompt &rest args)"),
+            "{elisp}"
+        );
+    }
+
+    /// A mounted kernel describes the same endpoint again under the same subject, so the
+    /// catalog holds its action and its group twice: one parameter, never `(prompt prompt)`.
+    #[test]
+    fn a_group_described_twice_gives_one_positional_argument() {
+        use ikigai_core::InputGroup;
+        let description = Description::new("group-test").verb(Verb::Source).action(
+            ActionSpec::new(Verb::Source)
+                .input(ArgSpec::new("prompt").optional())
+                .input(ArgSpec::new("messages").optional())
+                .group(InputGroup::exactly_one(["prompt", "messages"]).pipe("prompt")),
+        );
+        let once = ikigai_vocab::to_turtle(&description);
+        let described = catalog_descriptions(&format!("{once}\n{once}"));
+        let (_, actions, pipes) = described.get("group-test").expect("parsed");
+        assert_eq!(
+            *actions,
+            vec![("Source".to_string(), vec!["prompt".to_string()])]
+        );
+        assert_eq!(pipes.get("Source"), Some(&vec!["prompt".to_string()]));
+    }
+
+    #[test]
+    fn grouped_aliases_keep_required_order_and_allow_the_other_member() {
+        use ikigai_core::{FnEndpoint, InputGroup};
+        let action = ActionSpec::new(Verb::Source)
+            .input(ArgSpec::new("first"))
+            .input(ArgSpec::new("second"))
+            .input(ArgSpec::new("prompt").optional())
+            .input(ArgSpec::new("messages").optional())
+            .group(InputGroup::exactly_one(["prompt", "messages"]).pipe("prompt"));
+        let description = Description::new("group-test")
+            .verb(Verb::Source)
+            .action(action);
+        let described = catalog_descriptions(&ikigai_vocab::to_turtle(&description));
+        let targets = alias_targets(
+            &[candidate("group-test", "urn:llm:ask", "Source")],
+            &described,
+        );
+        let scheme = aliases_scheme(&targets, "");
+        let elisp = aliases_elisp(&targets, "");
+        assert!(
+            scheme.contains("(define (llm-ask first second prompt . rest)"),
+            "{scheme}"
+        );
+        assert!(
+            elisp.contains("(defun ikigai-llm-ask (first second prompt &rest args)"),
+            "{elisp}"
+        );
+        assert!(
+            elisp.contains("(if prompt (cons \"prompt\" (cons prompt args)) args)"),
+            "{elisp}"
+        );
+        assert!(scheme.contains("Pass #f for prompt"), "{scheme}");
+        assert!(elisp.contains("Pass nil for prompt"), "{elisp}");
+
+        let endpoint = FnEndpoint::new("group-test", |inv| {
+            let answer = format!(
+                "{}:{}:{}:{}",
+                inv.inline_str("first")?,
+                inv.inline_str("second")?,
+                inv.optional_str("prompt")?.unwrap_or("absent"),
+                inv.optional_str("messages")?.unwrap_or("absent")
+            );
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                answer.into_bytes(),
+            ))
+        });
+        #[allow(clippy::disallowed_methods)]
+        let kernel = Kernel::new(Arc::new(
+            EndpointSpace::new()
+                .bind(Exact::new("urn:lisp:eval"), ikigai_lisp::eval())
+                .bind(Exact::new("urn:llm:ask"), endpoint),
+        ));
+        for (call, expected) in [
+            ("(llm-ask \"a\" \"b\" \"hello\")", "a:b:hello:absent"),
+            (
+                "(llm-ask \"a\" \"b\" #f \"messages\" \"chat\")",
+                "a:b:absent:chat",
+            ),
+        ] {
+            let request = Request::new(Verb::Source, Iri::parse("urn:lisp:eval").unwrap())
+                .with_arg(
+                    "in",
+                    ArgRef::Inline(format!("{scheme}\n{call}").into_bytes()),
+                );
+            let result = block_on(kernel.issue(request, &Capability::root())).unwrap();
+            assert!(
+                String::from_utf8_lossy(&result.bytes).contains(expected),
+                "{:?}",
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn groupless_and_pipeless_aliases_are_unchanged() {
+        use ikigai_core::InputGroup;
+        let base = ActionSpec::new(Verb::Source)
+            .input(ArgSpec::new("a"))
+            .input(ArgSpec::new("x").optional())
+            .input(ArgSpec::new("y").optional());
+        let make = |action| {
+            let d = Description::new("same")
+                .verb(Verb::Source)
+                .input(ArgSpec::new("a"))
+                .input(ArgSpec::new("x").optional())
+                .input(ArgSpec::new("y").optional())
+                .action(action);
+            let catalog = catalog_descriptions(&ikigai_vocab::to_turtle(&d));
+            alias_targets(&[candidate("same", "urn:test:same", "Source")], &catalog)
+        };
+        let plain = make(base.clone());
+        let no_pipe = make(base.group(InputGroup::exactly_one(["x", "y"])));
+        assert_eq!(aliases_scheme(&plain, ""), aliases_scheme(&no_pipe, ""));
+        assert_eq!(aliases_elisp(&plain, ""), aliases_elisp(&no_pipe, ""));
+        assert!(aliases_scheme(&plain, "").contains("(define (test-same a . rest)"));
+        assert!(aliases_elisp(&plain, "")
+            .contains("(apply #'ikigai-invoke 'source \"urn:test:same\" \"a\" a args)"));
+        // Before groups, an action-only declaration did not add flat positional inputs.
+        let action_only = Description::new("same")
+            .verb(Verb::Source)
+            .action(ActionSpec::new(Verb::Source).input(ArgSpec::new("a")));
+        let catalog = catalog_descriptions(&ikigai_vocab::to_turtle(&action_only));
+        let targets = alias_targets(&[candidate("same", "urn:test:same", "Source")], &catalog);
+        assert!(aliases_scheme(&targets, "").contains("(define (test-same . rest)"));
+        assert!(aliases_elisp(&targets, "").contains("(defun ikigai-test-same (&rest args)"));
+    }
+
+    #[test]
+    fn group_slots_follow_action_contract_and_core_order() {
+        use ikigai_core::InputGroup;
+        let source = ActionSpec::new(Verb::Source)
+            .input(ArgSpec::new("bound").binding())
+            .input(ArgSpec::new("required"))
+            .input(ArgSpec::new("p").optional())
+            .input(ArgSpec::new("q").optional())
+            .input(ArgSpec::new("r").optional())
+            .input(ArgSpec::new("s").optional())
+            .group(InputGroup::at_least_one(["p", "q"]).pipe("q"))
+            .group(InputGroup::exactly_one(["r", "s"]).pipe("r"));
+        let sink = ActionSpec::new(Verb::Sink).input(ArgSpec::new("other"));
+        let d = Description::new("multi")
+            .verb(Verb::Source)
+            .verb(Verb::Sink)
+            .action(source)
+            .action(sink);
+        let parsed = catalog_descriptions(&ikigai_vocab::to_turtle(&d));
+        let targets = alias_targets(
+            &[
+                candidate("multi", "urn:test:multi", "Source"),
+                candidate("multi", "urn:test:multi", "Sink"),
+            ],
+            &parsed,
+        );
+        let source = targets[0]
+            .actions
+            .iter()
+            .find(|(verb, _)| verb == "Source")
+            .unwrap();
+        assert_eq!(source.1, ["required", "q", "r"]);
+        assert!(!targets[0]
+            .group_pipes
+            .get("Sink")
+            .unwrap()
+            .contains(&"q".to_string()));
     }
 
     /// Inputs may be BLANK nodes in the catalog's Turtle.    /// Inputs may be BLANK nodes in the catalog's Turtle. Filtering to named subjects
@@ -9116,7 +9440,7 @@ mod tests {
              [ ik:inputName "as" ; ik:required false ] .
 "#;
         let described = catalog_descriptions(catalog);
-        let (_summary, actions) = described.get("toUpper").expect("parsed");
+        let (_summary, actions, _) = described.get("toUpper").expect("parsed");
         // Meta is self-description, never a selectable action; `as` is optional so it
         // rides in `rest` rather than becoming a positional parameter.
         assert_eq!(
