@@ -195,6 +195,10 @@ impl Space for Slot {
         self.own.entries()
     }
 
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        self.own.enumerate()
+    }
+
     fn id(&self) -> Option<ikigai_core::Iri> {
         self.own.id()
     }
@@ -546,6 +550,16 @@ impl CachePolicy for NoCache {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_governed_slot_forwards_enumeration() {
+        ikigai_core::assert_enumerate_forwarded(|own| {
+            std::sync::Arc::new(super::Slot {
+                shared: std::sync::Arc::clone(&own),
+                own,
+            })
+        });
+    }
+
     use super::*;
     use std::collections::HashMap;
 

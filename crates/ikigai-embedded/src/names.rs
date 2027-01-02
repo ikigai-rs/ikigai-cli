@@ -282,6 +282,18 @@ impl Space for NamesLayer {
         Some(entries)
     }
 
+    /// The same edit as [`entries`](Space::entries); the gaps pass on whole (ledger #5550).
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        let mut listing = self.spaces.enumerate();
+        if self.shared.served {
+            let status = self.status_iri();
+            listing
+                .entries
+                .retain(|entry| entry.pattern != status.as_str());
+        }
+        listing
+    }
+
     fn topology(&self) -> Topology {
         self.spaces.topology()
     }
@@ -617,11 +629,50 @@ impl Endpoint for Status {
     fn describe(&self) -> Description {
         self.inner.describe()
     }
+
+    fn describe_outcome(&self) -> ikigai_core::DescribeOutcome {
+        self.inner.describe_outcome()
+    }
+
+    fn forwards(&self) -> Option<ikigai_core::Forward> {
+        self.inner.forwards()
+    }
+
+    fn meta_failure(&self) -> Option<ikigai_core::Error> {
+        self.inner.meta_failure()
+    }
+
+    fn checks_arguments_remotely(&self) -> bool {
+        self.inner.checks_arguments_remotely()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_layer_forwards_enumeration() {
+        let path = std::env::temp_dir().join(format!("iki-names-enum-{}", std::process::id()));
+        ikigai_core::assert_enumerate_forwarded(|inner| {
+            let base = NamesLayer::new(path, false);
+            Arc::new(NamesLayer {
+                spaces: Fallback::new(vec![inner]),
+                shared: base.shared,
+                watch: OnceLock::new(),
+            })
+        });
+    }
+
+    #[test]
+    fn the_status_door_stays_unresolved() {
+        let path = std::env::temp_dir().join(format!("iki-names-status-{}", std::process::id()));
+        let status = Status {
+            inner: Arc::new(crate::forwarding_doubles::UnresolvedDoor),
+            shared: NamesLayer::new(path, false).shared,
+        };
+        crate::forwarding_doubles::assert_outcome_forwarded(&status);
+    }
 
     #[test]
     fn the_config_home_names_one_file() {

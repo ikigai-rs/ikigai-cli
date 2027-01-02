@@ -8805,9 +8805,14 @@ mod adapter_gate_tests {
         );
         let denial = &events[before];
         assert_eq!(denial.target, "urn:file:note.txt");
+        // Since ikigai-core 0.5.11 every locally recorded span carries its verb
+        // (`VERB_NOTE`, core's CHANGELOG: "Trace spans record their verb in a `verb` note").
         assert_eq!(
             denial.notes,
-            vec![(DENIED_NOTE.to_string(), "urn:cap:fs:write:*".to_string())],
+            vec![
+                (DENIED_NOTE.to_string(), "urn:cap:fs:write:*".to_string()),
+                (ikigai_core::VERB_NOTE.to_string(), "sink".to_string()),
+            ],
             "refused at the floor, for the scope the action declares"
         );
         assert!(
@@ -8883,6 +8888,7 @@ mod adapter_gate_tests {
             vec![
                 (FAILED_NOTE.to_string(), "denied".to_string()),
                 (DEFAULTED_NOTE.to_string(), "encoding".to_string()),
+                (ikigai_core::VERB_NOTE.to_string(), "sink".to_string()),
             ],
             "the module refused (it ran and failed), not the floor: {refusal:?}"
         );

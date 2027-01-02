@@ -3521,9 +3521,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-core"
-version = "0.5.7"
+version = "0.5.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d3269b51d4c31ec7e8d44af3ce9dee5f0dbc34940080475729c1e1eae01a10f"
+checksum = "a3f5ab2f2fc0cfaba038103caef9128bce284db9b0cb740bb3d44e0de5dd0747"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3532,6 +3532,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "oxiri 0.2.11",
  "oxrdf",
  "oxttl",
@@ -4307,9 +4308,9 @@ dependencies = [
 
 [[package]]
 name = "ikigai-vocab"
-version = "0.5.7"
+version = "0.5.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79551df851b1b697a9789c48118087e9556e2d49bb2d6897c1cfb06f2a3c3275"
+checksum = "212c2c616f9a3c2e1fdfaa2b85c284ed22173ff18979d93d119c57cc5f42e2aa"
 dependencies = [
  "ikigai-core",
  "serde_json",

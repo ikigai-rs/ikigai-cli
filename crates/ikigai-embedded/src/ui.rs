@@ -93,6 +93,13 @@ impl Space for Served {
         )
     }
 
+    /// The same filter as [`entries`](Space::entries); the gaps pass on whole (ledger #5550).
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        let mut listing = self.0.enumerate();
+        listing.entries.retain(|entry| served(&entry.endpoint));
+        listing
+    }
+
     fn id(&self) -> Option<ikigai_core::Iri> {
         self.0.id()
     }
@@ -130,6 +137,10 @@ impl Space for ReadOnlyUi {
         self.inner.entries()
     }
 
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        self.inner.enumerate()
+    }
+
     fn topology(&self) -> ikigai_core::Topology {
         self.inner.topology()
     }
@@ -158,6 +169,22 @@ impl Endpoint for ReadOnlyEndpoint {
     }
     fn describe(&self) -> Description {
         self.0.describe()
+    }
+
+    fn describe_outcome(&self) -> ikigai_core::DescribeOutcome {
+        self.0.describe_outcome()
+    }
+
+    fn forwards(&self) -> Option<ikigai_core::Forward> {
+        self.0.forwards()
+    }
+
+    fn meta_failure(&self) -> Option<Error> {
+        self.0.meta_failure()
+    }
+
+    fn checks_arguments_remotely(&self) -> bool {
+        self.0.checks_arguments_remotely()
     }
 }
 
@@ -197,9 +224,25 @@ impl Endpoint for PublishedDirectory {
     }
 
     fn describe(&self) -> Description {
-        // Retain the file reader's path grammar, output and failure contracts, but expose
-        // only the published read. A root caller cannot reach its Sink or Delete either.
-        let mut description = self.files.describe();
+        self.published(self.files.describe())
+    }
+
+    /// The file reader's own outcome, with [`describe`](Endpoint::describe)'s edits applied
+    /// to a described answer (ledger #5550).
+    fn describe_outcome(&self) -> ikigai_core::DescribeOutcome {
+        match self.files.describe_outcome() {
+            ikigai_core::DescribeOutcome::Described(description) => {
+                ikigai_core::DescribeOutcome::Described(self.published(description))
+            }
+            other => other,
+        }
+    }
+}
+
+impl PublishedDirectory {
+    /// Retain the file reader's path grammar, output and failure contracts, but expose
+    /// only the published read. A root caller cannot reach its Sink or Delete either.
+    fn published(&self, mut description: Description) -> Description {
         description.id = self.name().to_string();
         description.title = "Published UI overrides".to_string();
         description.summary =
@@ -293,6 +336,47 @@ mod watcher_tests {
         assert!(
             threads.contains(&disk_thread(&format!("{}notes.txt", ikigai_ui::DIR))),
             "{threads}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forwarding_doubles::{assert_outcome_forwarded, UnresolvedDoor};
+
+    #[test]
+    fn the_read_only_ui_forwards_enumeration() {
+        ikigai_core::assert_enumerate_forwarded(|inner| {
+            Arc::new(ReadOnlyUi {
+                inner: Fallback::new(vec![inner]),
+                endpoints: Mutex::new(HashMap::new()),
+            })
+        });
+    }
+
+    #[test]
+    fn a_read_only_door_stays_unresolved() {
+        assert_outcome_forwarded(&ReadOnlyEndpoint(Arc::new(UnresolvedDoor)));
+    }
+
+    #[test]
+    fn the_served_ui_lists_what_its_entries_list() {
+        let served = Served(ikigai_ui::space());
+        let listing = served.enumerate();
+        assert_eq!(Some(listing.entries), served.entries());
+        assert!(listing.gaps.is_empty());
+    }
+
+    #[test]
+    fn the_published_directory_describes_its_outcome_as_it_describes() {
+        let published = PublishedDirectory {
+            files: ikigai_fs::FileEndpoint::new(std::env::temp_dir()),
+            read: Capability::root(),
+        };
+        assert_eq!(
+            published.describe_outcome(),
+            ikigai_core::DescribeOutcome::Described(published.describe())
         );
     }
 }
