@@ -746,7 +746,7 @@ capability model:
 ## HTTP conformance suite
 
 Run `cargo test -p ikigai-web --locked --test conformance -- --nocapture` to see
-web-lib's expected failures. The workspace test jobs run the same integration test.
+web-lib's declared deviations. The workspace test jobs run the same integration test.
 [Version 2](tests/conformance/cases.json) follows
 [the serving rules in section 2](https://github.com/ikigai-rs/ikigai-http/blob/main/docs/research/http-consistency.md).
 Replay the array in order against one fresh server. Later requests use earlier
@@ -779,11 +779,35 @@ under `tests/conformance/`. Copy [wire.rs](tests/common/wire.rs) as
 `tests/conformance/common.rs`. Use Serde with derive, serde_json and Tokio with
 networking, I/O utilities, time and test runtime support. In that directory's
 `main.rs`, declare `mod common;` and `mod runner;`. After startup, call
-`runner::run(addr, cors_addr, || (json_writes(), send_calls()), &[]).await`, then
+`runner::run(addr, cors_addr, || (json_writes(), send_calls()),
+include_str!("deviations.json")).await`, then
 `runner::race(addr).await` from a multithreaded Tokio test.
 Both counters are cumulative and start at zero. Stop the server after replay.
-Keep known failures local to the adapter as triples of case ID, observed difference
-and reason. A changed difference or unexpected pass fails the test.
+Keep a `deviations.json` beside the adapter, even when its array is empty. The
+[web-lib declarations](tests/conformance/deviations.json) are an example. This
+file is ASCII JSON with LF line endings and has exactly `version` (the suite
+version) and `deviations` (an array). Each entry has exactly `id` (a unique
+case ID), `rule` (the case's exact `spec` citation), `behavior` (an object), and
+`reason` (a nonempty, one-line explanation). The other strings are nonempty too.
+Unknown fields, duplicate IDs, unknown cases, wrong rule citations and a version
+mismatch fail the run.
+
+The `behavior` object contains only the parts that differ from the case, and at
+least one part. Unknown members are refused.
+
+| Part | Value |
+|---|---|
+| `status` | Actual status number. |
+| `headers` | Object mapping each differing required header name to its ordered array of actual values; an absent header has an empty array. |
+| `forbidden` | Array of forbidden header names that were present, in case order. |
+| `body` | Actual body string. |
+
+For example, `{"headers":{"Content-Type":["text/plain"]},"body":"one"}`
+pins both differences. Object member order does not matter; header value order
+does. All checks not listed must still pass. Counters and ETag capture remain
+mandatory. The runner prints every declaration in its summary, fails an undeclared
+or differently behaving departure, and reports a now-passing or removed case as a
+stale deviation. Remove or update stale entries deliberately when the suite changes.
 
 Other runners can consume the ASCII, LF-only JSON directly. Check `version` first.
 Send each request on a fresh HTTP/1.1 connection with Host, Connection close and
