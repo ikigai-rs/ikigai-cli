@@ -41,6 +41,12 @@ blake3 = "1"
 # `serde_json = "1"` here would only inherit that by accident of feature unification with
 # the rest of the workspace (and not at all under `cargo test -p ikigai-web`).
 serde_json = { workspace = true }
+# The second PATCH strategy: RFC 6902 JSON Patch with RFC 6901 pointers (ledger #4229). A
+# maintained library applies the operations; the door only bounds them (operation count, the
+# document's size and depth while the patch runs). MIT/Apache-2.0, idubrov/json-patch; 6.0.0
+# (2026-12-13) is the release this was written against. `diff` (the default) is left off: the
+# door applies patches, it never computes them.
+json-patch = { version = "6.0.0", default-features = false }
 # The clock behind a write's `received` provenance, formatted RFC 3339. `clock` only —
 # no zone database needed here (the edge always stamps UTC).
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

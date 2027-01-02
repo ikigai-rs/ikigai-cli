@@ -2502,20 +2502,61 @@ fn has_precondition(req: &HttpRequest) -> bool {
 }
 
 /// A patch strategy: transform the current representation's bytes with the patch body →
-/// the new bytes (or a reason it couldn't).
-type PatchStrategy = fn(&[u8], &[u8]) -> Result<Vec<u8>, String>;
+/// the new bytes (or why it couldn't, with the status that says so).
+type PatchStrategy = fn(&[u8], &[u8], &PatchBounds) -> Result<Vec<u8>, PatchRefusal>;
+
+/// Why a patch was not applied: the status (`409` for a failed RFC 6902 `test`, `422` for a
+/// patch that cannot be applied or passes a bound) and the plain-text reason.
+#[derive(Debug, PartialEq)]
+struct PatchRefusal {
+    status: u16,
+    detail: String,
+}
+
+impl PatchRefusal {
+    fn unprocessable(detail: impl Into<String>) -> Self {
+        Self {
+            status: 422,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// The bounds a patch runs under. A JSON Patch `copy` doubles what it copies, so a few dozen
+/// short operations could otherwise build a document past any memory; a `move` or `add` could
+/// nest it deeper than any parser (or our own serializer's stack) allows.
+#[derive(Debug, Clone, Copy)]
+struct PatchBounds {
+    /// The largest document (serialized JSON bytes) a patch may build at ANY point while it
+    /// runs: [`EdgeConfig::max_body_bytes`], or the current document's size when that is
+    /// larger, so a patch never needs more room than a `PUT` of the result would.
+    max_document_bytes: usize,
+}
+
+/// The most operations one JSON Patch may carry.
+const MAX_JSON_PATCH_OPERATIONS: usize = 1024;
+
+/// The deepest nesting (objects and arrays) a patched document may have: the limit every
+/// JSON request body already has, serde_json's parser recursion limit (it refuses the 128th
+/// nested container). A document the door builds is one it, and the next reader, can parse
+/// again.
+const MAX_JSON_DEPTH: usize = 127;
 
 const MERGE_PATCH_JSON: &str = "application/merge-patch+json";
+const JSON_PATCH_JSON: &str = "application/json-patch+json";
+
+/// `Accept-Patch`: every patch type the registry takes, in one field value.
+const ACCEPT_PATCH: &str = "application/merge-patch+json, application/json-patch+json";
 
 /// RFC 5789 §§2.2 and 3.1: advertise supported formats on PATCH-capable OPTIONS
 /// responses and when rejecting an unsupported patch format.
 fn advertise_patch(resp: &mut Resp) {
     resp.headers
-        .push(("Accept-Patch".into(), MERGE_PATCH_JSON.into()));
+        .push(("Accept-Patch".into(), ACCEPT_PATCH.into()));
 }
 
 /// The PATCH content-type registry: request `Content-Type` → a patch strategy, extensible
-/// per media type. Today RFC 7396 JSON Merge Patch; json-patch (RFC 6902), SPARQL Update,
+/// per media type. Today RFC 7396 JSON Merge Patch and RFC 6902 JSON Patch; SPARQL Update,
 /// LDP, and Solid PATCH are future registry entries (some routed through kernel resources).
 fn patch_strategy(req: &HttpRequest) -> Option<PatchStrategy> {
     let ct = req
@@ -2527,6 +2568,7 @@ fn patch_strategy(req: &HttpRequest) -> Option<PatchStrategy> {
         .trim();
     match ct {
         MERGE_PATCH_JSON => Some(merge_patch_json),
+        JSON_PATCH_JSON => Some(json_patch_json),
         _ => None,
     }
 }
@@ -2558,9 +2600,17 @@ async fn apply_patch(
         Ok(repr) => served_content(repr),
         Err(e) => return error_resp(config, &e), // NotFound → 404, Denied → 403
     };
-    let patched = match strategy(&current.bytes, body) {
+    let bounds = PatchBounds {
+        max_document_bytes: config.max_body_bytes.max(current.bytes.len()),
+    };
+    // All or nothing: the strategy works on its own copy, and nothing is written unless
+    // every operation applied.
+    let patched = match strategy(&current.bytes, body, &bounds) {
         Ok(bytes) => bytes,
-        Err(detail) => return Resp::text(422, "Unprocessable Content", &detail),
+        Err(refused) if refused.status == 409 => {
+            return Resp::text(409, "Conflict", &refused.detail)
+        }
+        Err(refused) => return Resp::text(422, "Unprocessable Content", &refused.detail),
     };
     let sink = sink.with_arg("content", ArgRef::Inline(patched)).with_arg(
         "content-type",
@@ -2585,16 +2635,158 @@ async fn apply_patch(
 
 /// RFC 7396 JSON Merge Patch: recursively merge the patch object into the current value;
 /// a `null` value deletes that key; a non-object patch replaces the target wholesale.
-fn merge_patch_json(current: &[u8], patch: &[u8]) -> Result<Vec<u8>, String> {
+fn merge_patch_json(
+    current: &[u8],
+    patch: &[u8],
+    _: &PatchBounds,
+) -> Result<Vec<u8>, PatchRefusal> {
     let mut target: serde_json::Value = if current.is_empty() {
         serde_json::Value::Null
     } else {
-        serde_json::from_slice(current).map_err(|e| format!("current is not JSON: {e}"))?
+        serde_json::from_slice(current)
+            .map_err(|e| PatchRefusal::unprocessable(format!("current is not JSON: {e}")))?
     };
-    let patch: serde_json::Value =
-        serde_json::from_slice(patch).map_err(|e| format!("patch is not JSON: {e}"))?;
+    let patch: serde_json::Value = serde_json::from_slice(patch)
+        .map_err(|e| PatchRefusal::unprocessable(format!("patch is not JSON: {e}")))?;
     merge_json(&mut target, &patch);
-    serde_json::to_vec(&target).map_err(|e| e.to_string())
+    serde_json::to_vec(&target).map_err(|e| PatchRefusal::unprocessable(e.to_string()))
+}
+
+/// RFC 6902 JSON Patch, applied by the `json-patch` library one operation at a time so the
+/// door can hold its bounds BEFORE each operation runs: at most
+/// [`MAX_JSON_PATCH_OPERATIONS`] operations, a document never larger than
+/// [`PatchBounds::max_document_bytes`] and never deeper than [`MAX_JSON_DEPTH`]. A failed
+/// `test` is `409`; anything else that stops the patch is `422`, naming the operation (from
+/// 0) and, for a bound, which bound. The patch runs on a copy: a failure at the last
+/// operation leaves nothing changed.
+fn json_patch_json(
+    current: &[u8],
+    patch: &[u8],
+    bounds: &PatchBounds,
+) -> Result<Vec<u8>, PatchRefusal> {
+    use json_patch::{PatchErrorKind, PatchOperation};
+    let mut doc: serde_json::Value = if current.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(current)
+            .map_err(|e| PatchRefusal::unprocessable(format!("current is not JSON: {e}")))?
+    };
+    let ops: json_patch::Patch = serde_json::from_slice(patch)
+        .map_err(|e| PatchRefusal::unprocessable(format!("not a JSON Patch document: {e}")))?;
+    if ops.0.len() > MAX_JSON_PATCH_OPERATIONS {
+        return Err(PatchRefusal::unprocessable(format!(
+            "operation bound: a patch may carry at most {MAX_JSON_PATCH_OPERATIONS} operations, this one carries {}",
+            ops.0.len()
+        )));
+    }
+    let limit = bounds.max_document_bytes;
+    // An upper bound on the document's serialized size, exact at the start. Each operation
+    // that inserts a value adds at most that value's size and the key it goes under; only
+    // when that could pass the bound is the document measured again.
+    let mut size = json_size(&doc, usize::MAX);
+    if size > limit {
+        return Err(size_refusal(None, limit));
+    }
+    for (i, op) in ops.0.iter().enumerate() {
+        let (inserted, at) = match op {
+            PatchOperation::Add(o) => (Some(&o.value), &o.path),
+            PatchOperation::Replace(o) => (Some(&o.value), &o.path),
+            PatchOperation::Copy(o) => (doc.pointer(o.from.as_str()), &o.path),
+            PatchOperation::Move(o) => (doc.pointer(o.from.as_str()), &o.path),
+            PatchOperation::Remove(o) => (None, &o.path),
+            PatchOperation::Test(o) => (None, &o.path),
+        };
+        if let Some(value) = inserted {
+            // Depth: the value lands under `at`'s tokens, one container each.
+            let depth = at.count() + json_depth(value);
+            if depth > MAX_JSON_DEPTH {
+                return Err(PatchRefusal::unprocessable(format!(
+                    "depth bound: operation {i} would nest the document {depth} deep, past {MAX_JSON_DEPTH}"
+                )));
+            }
+            // Size: a `move` relocates what is already counted; the rest may add it all.
+            if !matches!(op, PatchOperation::Move(_)) {
+                let room = limit.saturating_sub(size);
+                let key = at.as_str().len();
+                let grows = json_size(value, room.saturating_add(1)).saturating_add(key + 2);
+                if grows > room {
+                    size = json_size(&doc, usize::MAX);
+                    let room = limit.saturating_sub(size);
+                    if grows > room {
+                        return Err(size_refusal(Some(i), limit));
+                    }
+                }
+                size = size.saturating_add(grows);
+            }
+        }
+        if let Err(e) = json_patch::patch_unsafe(&mut doc, std::slice::from_ref(op)) {
+            let status = if matches!(e.kind, PatchErrorKind::TestFailed) {
+                409
+            } else {
+                422
+            };
+            return Err(PatchRefusal {
+                status,
+                detail: format!("operation {i} ({}) failed: {}", op_name(op), e.kind),
+            });
+        }
+    }
+    serde_json::to_vec(&doc).map_err(|e| PatchRefusal::unprocessable(e.to_string()))
+}
+
+fn size_refusal(op: Option<usize>, limit: usize) -> PatchRefusal {
+    let who = match op {
+        Some(i) => format!("operation {i} would grow the document"),
+        None => "the document is".to_string(),
+    };
+    PatchRefusal::unprocessable(format!("size bound: {who} past {limit} bytes of JSON"))
+}
+
+fn op_name(op: &json_patch::PatchOperation) -> &'static str {
+    use json_patch::PatchOperation::*;
+    match op {
+        Add(_) => "add",
+        Remove(_) => "remove",
+        Replace(_) => "replace",
+        Move(_) => "move",
+        Copy(_) => "copy",
+        Test(_) => "test",
+    }
+}
+
+/// How many containers (objects and arrays) deep `value` nests: `0` for a scalar. Recursive,
+/// which is safe because every value it meets was parsed (or built) within [`MAX_JSON_DEPTH`].
+fn json_depth(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    match value {
+        Value::Array(a) => 1 + a.iter().map(json_depth).max().unwrap_or(0),
+        Value::Object(o) => 1 + o.values().map(json_depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The serialized size of `value` in bytes, counting no further than `stop`: past it the
+/// answer is only "more than `stop`", and no more of the value is walked.
+fn json_size(value: &serde_json::Value, stop: usize) -> usize {
+    struct Count {
+        n: usize,
+        stop: usize,
+    }
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.n = self.n.saturating_add(buf.len());
+            if self.n > self.stop {
+                return Err(std::io::Error::other("past the bound"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count { n: 0, stop };
+    let _ = serde_json::to_writer(&mut count, value);
+    count.n
 }
 
 /// The recursive core of RFC 7396.
@@ -4240,12 +4432,14 @@ fn openapi_of(
             op.insert("summary".to_string(), json!(summary));
             op.insert("operationId".to_string(), json!(operation_id(method, path)));
             if method == "patch" {
-                // A PATCH body is a merge patch of the current representation (RFC 7396),
-                // the one type `patch_strategy` takes, never the action's inputs.
+                // A PATCH body is a patch of the current representation, a merge patch
+                // (RFC 7396) or a JSON Patch (RFC 6902), the types `patch_strategy` takes,
+                // never the action's inputs.
                 op.insert(
                     "requestBody".to_string(),
                     json!({ "required": true, "content": {
-                        MERGE_PATCH_JSON: { "schema": { "type": "object" } }
+                        MERGE_PATCH_JSON: { "schema": { "type": "object" } },
+                        JSON_PATCH_JSON: { "schema": { "type": "array", "items": { "type": "object" } } }
                     } }),
                 );
             } else if action.verb == Verb::Sink {
@@ -6132,7 +6326,9 @@ mod tests {
             "got: {resp}"
         );
         assert!(
-            resp.contains("\r\nAccept-Patch: application/merge-patch+json\r\n"),
+            resp.contains(
+                "\r\nAccept-Patch: application/merge-patch+json, application/json-patch+json\r\n"
+            ),
             "got: {resp}"
         );
     }
@@ -6989,7 +7185,7 @@ mod tests {
                 "got: {resp}"
             );
             assert!(
-                resp.contains("\r\nAccept-Patch: application/merge-patch+json\r\n"),
+                resp.contains("\r\nAccept-Patch: application/merge-patch+json, application/json-patch+json\r\n"),
                 "got: {resp}"
             );
         }
@@ -7011,7 +7207,7 @@ mod tests {
                 "{conditional}"
             );
             assert!(
-                conditional.contains("\r\nAccept-Patch: application/merge-patch+json\r\n"),
+                conditional.contains("\r\nAccept-Patch: application/merge-patch+json, application/json-patch+json\r\n"),
                 "{conditional}"
             );
             assert_eq!(conditional, unconditional);
@@ -9762,5 +9958,127 @@ mod tests {
             assert_eq!(vary_of(&head), vary_of(&got));
             assert_eq!(body(&head), "");
         }
+    }
+
+    /// A `move`, `add` or `copy` can nest a document deeper than any parser allows, and a
+    /// document that deep overflows the stack of whatever serializes or drops it. Each patch
+    /// below would build one thousands of levels deep; the depth bound refuses it at its
+    /// first step past [`MAX_JSON_DEPTH`]. Run in a child process on a 2 MiB thread (Rust's
+    /// default), so a regression aborts the child, which this test reports, not the test run.
+    #[test]
+    fn json_patch_depth_bound_holds_on_a_2_mib_thread() {
+        use std::process::Command;
+        const CHILD: &str = "IKIGAI_WEB_JSON_PATCH_DEPTH_CHILD";
+        const SURVIVED: &str = "json patch depth bound: survived";
+        if std::env::var_os(CHILD).is_some() {
+            let run = std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(|| {
+                    let bounds = PatchBounds {
+                        max_document_bytes: DEFAULT_MAX_BODY_BYTES,
+                    };
+                    // `{"a":{"a":...{}}}`, `depth` objects deep.
+                    let chain = |depth: usize| {
+                        (1..depth).fold(serde_json::json!({}), |v, _| serde_json::json!({"a": v}))
+                    };
+                    let path = |tokens: usize| "/a".repeat(tokens);
+                    // Adds, each 100 levels below the last: 100 of them, 10 000 deep.
+                    let adds: Vec<_> = (0..100)
+                        .map(|k| serde_json::json!({"op": "add", "path": path(k * 100 + 1), "value": chain(100)}))
+                        .collect();
+                    // Copies of `/a` into its own innermost object: each doubles the depth.
+                    let start = serde_json::json!({ "a": chain(100) });
+                    let copies: Vec<_> = (0..20)
+                        .map(|_| serde_json::json!({"op": "copy", "from": "/a", "path": path(101)}))
+                        .collect();
+                    // Moves of a 100-deep `/b` under the 100-deep `/a`, again and again.
+                    let pair = serde_json::json!({ "a": chain(100), "b": chain(100) });
+                    let moves: Vec<_> = (0..50)
+                        .flat_map(|k| {
+                            [
+                                serde_json::json!({"op": "move", "from": "/b", "path": path(k * 100 + 100)}),
+                                serde_json::json!({"op": "add", "path": "/b", "value": chain(100)}),
+                            ]
+                        })
+                        .collect();
+                    for (doc, ops) in [
+                        (serde_json::json!({}), adds),
+                        (start, copies),
+                        (pair, moves),
+                    ] {
+                        let current = serde_json::to_vec(&doc).unwrap();
+                        let patch = serde_json::to_vec(&ops).unwrap();
+                        let refused = json_patch_json(&current, &patch, &bounds).unwrap_err();
+                        assert_eq!(refused.status, 422);
+                        assert!(
+                            refused.detail.starts_with("depth bound: "),
+                            "{}",
+                            refused.detail
+                        );
+                    }
+                })
+                .expect("spawn the 2 MiB thread");
+            run.join().expect("the depth bound holds");
+            println!("{SURVIVED}");
+            return;
+        }
+        let out = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "tests::json_patch_depth_bound_holds_on_a_2_mib_thread",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the test binary as a child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(SURVIVED),
+            "a deep JSON Patch must be refused, not overflow the stack: {}\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The JSON Patch strategy refuses with the status the task names: `409` for a failed
+    /// `test`, `422` for the rest, and names the bound it hit.
+    #[test]
+    fn json_patch_refusals_name_their_status_and_bound() {
+        let bounds = PatchBounds {
+            max_document_bytes: 64,
+        };
+        let refused = |doc: &str, patch: &str| {
+            json_patch_json(doc.as_bytes(), patch.as_bytes(), &bounds).unwrap_err()
+        };
+        let test = refused(r#"{"a":1}"#, r#"[{"op":"test","path":"/a","value":2}]"#);
+        assert_eq!(test.status, 409, "{}", test.detail);
+        let missing = refused(r#"{"a":1}"#, r#"[{"op":"remove","path":"/b"}]"#);
+        assert_eq!(missing.status, 422, "{}", missing.detail);
+        let big = format!(
+            r#"[{{"op":"add","path":"/b","value":"{}"}}]"#,
+            "x".repeat(64)
+        );
+        let size = refused(r#"{"a":1}"#, &big);
+        assert_eq!(size.status, 422);
+        assert!(
+            size.detail.starts_with("size bound: operation 0 "),
+            "{}",
+            size.detail
+        );
+        // Replacing a value many times over stays within the bound: the estimate is
+        // measured again before it refuses.
+        let replaces: Vec<_> = (0..100)
+            .map(|i| serde_json::json!({"op": "replace", "path": "/a", "value": i}))
+            .collect();
+        let patch = serde_json::to_vec(&replaces).unwrap();
+        assert_eq!(
+            json_patch_json(br#"{"a":1}"#, &patch, &bounds).unwrap(),
+            br#"{"a":99}"#
+        );
+        // Merge Patch ignores the bounds, as before.
+        assert!(
+            merge_patch_json(br#"{"a":1}"#, &big.as_bytes()[1..big.len() - 1], &bounds).is_ok()
+        );
     }
 }

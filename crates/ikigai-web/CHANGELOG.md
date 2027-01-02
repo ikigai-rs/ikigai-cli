@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **JSON Patch beside Merge Patch** (ledger #4229). `PATCH` takes `application/json-patch+json`
+  (RFC 6902, with RFC 6901 pointers), applied by the maintained `json-patch` crate (6.0.0,
+  MIT/Apache-2.0). A failed `test` answers `409`; a patch that is not JSON Patch or cannot be
+  applied answers `422`; `If-Match` is checked first, as for any write; the patch runs on a
+  copy, so any failure writes nothing. Three bounds are held before each operation, each a `422`
+  naming it: 1024 operations, a document no larger than `max_body_bytes` (or its current size)
+  while the patch runs, and no deeper than the 127 levels a request body may have.
+  `Accept-Patch` (on `OPTIONS` and on a `415`) is now
+  `application/merge-patch+json, application/json-patch+json`, and `?description` lists both
+  bodies for `patch`. The conformance suite's three JSON Patch cases hold and their declared
+  deviations are gone; `tests/vectors/json_patch_vectors.json` carries every example of RFC 6902
+  appendix A and every pointer of RFC 6901 section 5. Merge Patch is unchanged. Additive, a
+  patch.
+
 - **A refusal as JSON to a program and as words to a page** (ledger #5417). `EdgeConfig::error_body`
   picked one form for the whole door. Under `Json`, a browser without an error page and htmx were
   shown raw JSON. Under `Text`, a program asking for JSON got a sentence. The new

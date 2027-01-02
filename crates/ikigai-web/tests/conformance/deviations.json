@@ -28,74 +28,12 @@
       "reason": "the door negotiates plain text and HTML errors only"
     },
     {
-      "id": "json-options",
-      "rule": "RFC 5789 3.1",
-      "behavior": {
-        "headers": {
-          "Accept-Patch": [
-            "application/merge-patch+json"
-          ]
-        }
-      },
-      "reason": "the door supports Merge Patch only, not JSON Patch"
-    },
-    {
-      "id": "unknown-patch",
-      "rule": "RFC 5789 2.2",
-      "behavior": {
-        "headers": {
-          "Accept-Patch": [
-            "application/merge-patch+json"
-          ]
-        }
-      },
-      "reason": "the door supports Merge Patch only, not JSON Patch"
-    },
-    {
-      "id": "failed-test",
-      "rule": "RFC 6902 4.6",
-      "behavior": {
-        "status": 415
-      },
-      "reason": "the door supports Merge Patch only, not JSON Patch"
-    },
-    {
-      "id": "missing-path",
-      "rule": "RFC 6902 4.2",
-      "behavior": {
-        "status": 415
-      },
-      "reason": "the door supports Merge Patch only, not JSON Patch"
-    },
-    {
-      "id": "replace",
-      "rule": "RFC 6902 4.3",
-      "behavior": {
-        "status": 415,
-        "headers": {
-          "Content-Type": [
-            "text/plain; charset=utf-8"
-          ]
-        },
-        "body": "no patch strategy for this Content-Type"
-      },
-      "reason": "the door supports Merge Patch only, not JSON Patch"
-    },
-    {
-      "id": "after-replace",
-      "rule": "RFC 6902 4.3",
-      "behavior": {
-        "body": "{\"value\":\"two\"}"
-      },
-      "reason": "the door supports Merge Patch only, not JSON Patch"
-    },
-    {
       "id": "graph-options",
       "rule": "RFC 5789 3.1",
       "behavior": {
         "headers": {
           "Accept-Patch": [
-            "application/merge-patch+json"
+            "application/merge-patch+json, application/json-patch+json"
           ]
         }
       },
