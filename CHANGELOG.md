@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**Grouped inputs in generated Lisp aliases** (ledger #5737). Scheme and Emacs Lisp aliases
+now take a group's piped member after its required inputs. Pass `#f` in Scheme or `nil` in
+Emacs Lisp for that slot, followed by another group member's name and value, to choose the
+other member. The generated comments and docstrings explain this calling form.
+
 **A PATCH with a query patched another document** (ledger #5749). In `ikigai-web`, a `PATCH`
 with a query (`PATCH /doc?item=5`) replaced the item it named with a patched copy of another
 document, the one read without the query, and answered `200`. It now reads and writes the same
