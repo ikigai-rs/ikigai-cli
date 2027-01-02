@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**Grouped inputs in generated Lisp aliases** (ledger #5737). Scheme and Emacs Lisp aliases
+now take a group's piped member after its required inputs. Pass `#f` in Scheme or `nil` in
+Emacs Lisp for that slot, followed by another group member's name and value, to choose the
+other member. The generated comments and docstrings explain this calling form.
+
 **A PATCH with a query patched another document** (ledger #5749). In `ikigai-web`, a `PATCH`
 with a query (`PATCH /doc?item=5`) replaced the item it named with a patched copy of another
 document, the one read without the query, and answered `200`. It now reads and writes the same
@@ -9,6 +14,48 @@ item; an absent item is a `404`. An argument that the read and the write do not 
 (one declares it and the other does not, or the write replaces it with its own, as `client`)
 is refused by name, and nothing is written. Conditional writes are checked as before. See
 `crates/ikigai-web/CHANGELOG.md`.
+
+**`urn:time:schedule` runs at a wall-clock time, and by cron** (ledger #4518). Beside
+`every=` and `after=`, a job can run once with `at=2027-02-01T09:00 zone=America/New_York` (an
+`at=` with its own offset or `Z` needs no zone) or by the five standard cron fields with
+`cron=0 9 * * 1-5 zone=America/New_York`, read by the `croner` crate (MIT, 5.1.3). Exactly one
+of the four is allowed; none or two is refused by name (before, `every=` with `after=`
+silently ran `every=`). Each run is a local time placed in its
+zone by ikigai-tz's `resolve_local`: a time the clock skips runs at the instant after the gap,
+and a time that happens twice runs once, the first time. The next run is worked out from the
+wall clock each time, never by adding a day, and a clock set back or forward while a job waits
+still runs it at its local time, once. `missed=run` runs a run missed while the machine slept
+once on waking, however many were missed; `missed=skip` waits for the next (the default for
+`cron=`; `run` is the default for `at=`). An `at=` already past is refused with the time the
+host believes it is, and a rule that never runs (`0 0 31 2 *`) is refused when it is
+registered. `urn:time:jobs` shows a wall-clock job's rule, zone and next run with its offset,
+as text and as Turtle (`ik:at` or `ik:cron`, `ik:zone`, `ik:missed`, `ik:nextRunAt`); existing
+lines and triples do not change. A wall-clock job runs under the permissions of whoever
+scheduled it, as every job does. Jobs still live in memory only: a host that restarts has lost
+them. `every=` and `after=` behave exactly as before. Every match of a rule is placed and the
+earliest placed instant runs, so no run is lost where the clock skips (`*/15 2 * * *` runs four
+times on New York's spring change). A time outside 1970 to 9999 is refused. A clock set back
+by three hours or more is taken to have been wrong, and a run may then happen again.
+`missed=skip` judges the latest due run, and a skip is said beside the last output. The cron
+rule is the five standard fields (croner's `L`, `W`, `#`, `?` and `+` are refused), at most
+256 bytes. `urn:host:health` no longer calls a weekday cron job stale at night. The API is
+additive: `Schedule` is unchanged, and a wall-clock job is registered with
+`JobRegistry::schedule_wall_clock`.
+
+**`ikigai-quic`: a byte limit for one streamed answer** (ledger #5272).
+`QuicResolver::issue_streamed_within` takes the most bytes of answer a caller expects. Past it
+the call, or the read of its body, ends with `OverBudget` and a message that names the limit:
+"the streamed answer is larger than the N-byte limit the caller set; the stream was canceled".
+The call's stream is canceled, so the producer stops. The answer is never held whole to find
+out. A first frame longer than the limit plus 64 KiB for its head is refused from its length
+prefix, before anything is allocated; a traced call's gets 8 MiB more, for the spans beside
+the answer. Before, a collected reply frame of up to 64 MiB was
+allocated and read whole. A streamed body is counted one chunk (at most 256 KiB) at a time.
+Against a peer older than wire v10 the collected message is still read under that peer's
+64 MiB bound, then refused. `issue_streamed` is unchanged. The same report said `connect_with`
+panics inside an async runtime. It does not: the dial already runs on the resolver's own
+runtime. A new test dials, resolves and drops inside a current-thread runtime, beside the
+multi-thread tests. Additive, a patch.
 
 **Design note: what crosses a mount next** (ledger #5570). `docs/design/mount-crossing.md`
 proposes three additions to what crosses a mount. The first is the path a request has taken: a
