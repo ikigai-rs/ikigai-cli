@@ -2528,8 +2528,9 @@ impl PatchRefusal {
 #[derive(Debug, Clone, Copy)]
 struct PatchBounds {
     /// The largest document (serialized JSON bytes) a patch may build at ANY point while it
-    /// runs: [`EdgeConfig::max_body_bytes`], or the current document's size when that is
-    /// larger, so a patch never needs more room than a `PUT` of the result would.
+    /// runs: [`EdgeConfig::max_body_bytes`], so a patch never needs more room than a `PUT`
+    /// of the result would. When the current document already serializes larger, the
+    /// strategy takes that size instead, so a patch can always make it smaller.
     max_document_bytes: usize,
 }
 
@@ -2601,7 +2602,7 @@ async fn apply_patch(
         Err(e) => return error_resp(config, &e), // NotFound → 404, Denied → 403
     };
     let bounds = PatchBounds {
-        max_document_bytes: config.max_body_bytes.max(current.bytes.len()),
+        max_document_bytes: config.max_body_bytes,
     };
     // All or nothing: the strategy works on its own copy, and nothing is written unless
     // every operation applied.
@@ -2652,94 +2653,639 @@ fn merge_patch_json(
     serde_json::to_vec(&target).map_err(|e| PatchRefusal::unprocessable(e.to_string()))
 }
 
-/// RFC 6902 JSON Patch, applied by the `json-patch` library one operation at a time so the
-/// door can hold its bounds BEFORE each operation runs: at most
-/// [`MAX_JSON_PATCH_OPERATIONS`] operations, a document never larger than
-/// [`PatchBounds::max_document_bytes`] and never deeper than [`MAX_JSON_DEPTH`]. A failed
-/// `test` is `409`; anything else that stops the patch is `422`, naming the operation (from
-/// 0) and, for a bound, which bound. The patch runs on a copy: a failure at the last
-/// operation leaves nothing changed.
+/// RFC 6902 JSON Patch, with RFC 6901 pointers. The `json-patch` library reads the patch
+/// (its typed operations refuse a repeated member or a missing field) and applies `add`,
+/// `replace`, `copy` and `test`; the door applies `remove` and `move` itself, so that the
+/// members a patch does not name keep their order (the library's object removal swaps the
+/// last member into the gap) and a moved value is never cloned.
+///
+/// Before each operation runs, the door works out what it touches and holds three bounds:
+/// at most [`MAX_JSON_PATCH_OPERATIONS`] operations; a document never larger than its limit
+/// (the size is an exact running total, adding and subtracting only what an operation
+/// touches) and never deeper than [`MAX_JSON_DEPTH`]; and a work budget, to which every
+/// measure, depth walk, clone, pointer and array or object shift is charged, so a short
+/// patch cannot hold a worker for long. A failed `test` is `409`; anything else that stops
+/// the patch is `422`, naming the operation (from 0) and, for a bound, which bound. The
+/// patch runs on a copy: a failure at the last operation leaves nothing changed.
 fn json_patch_json(
     current: &[u8],
     patch: &[u8],
     bounds: &PatchBounds,
 ) -> Result<Vec<u8>, PatchRefusal> {
-    use json_patch::{PatchErrorKind, PatchOperation};
-    let mut doc: serde_json::Value = if current.is_empty() {
+    let run = json_patch_run(current, patch, bounds.max_document_bytes)?;
+    serde_json::to_vec(&run.doc).map_err(|e| PatchRefusal::unprocessable(e.to_string()))
+}
+
+/// The work one JSON Patch may do, per byte of its document limit: each unit is about one
+/// byte measured or cloned, one array element or object member shifted, or one byte of a
+/// pointer looked up. Chosen by measurement (ikigai-web `json_patch_timings`): with the
+/// default 1 MiB limit the costliest shapes take about 50 ms in a release build.
+const JSON_PATCH_WORK_PER_BYTE: usize = 16;
+
+/// The work units one array element or object member costs to shift: moving it in memory
+/// (and, for an object, its index entry) costs about four bytes measured.
+const JSON_PATCH_SHIFT_UNITS: usize = 4;
+
+/// A JSON Patch part way through: the document, its exact serialized size, and the bounds.
+struct JsonPatchRun {
+    doc: serde_json::Value,
+    /// Exactly `serde_json::to_vec(&doc).len()`, kept by arithmetic, never by serializing.
+    size: usize,
+    /// The size the document may reach: the configured limit, or the document's own
+    /// serialized size when that is larger (so a patch can always make it smaller).
+    limit: usize,
+    /// Work units left.
+    work: usize,
+    budget: usize,
+}
+
+/// Why an operation stopped, before it is turned into a refusal naming the operation.
+enum JsonPatchStop {
+    Work,
+    Size(usize),
+    Depth(usize),
+    /// The operation does not apply; the reason is the library's wording.
+    Failed(json_patch::PatchErrorKind),
+}
+
+/// The size and nesting depth of a value, as serde_json writes it.
+#[derive(Clone, Copy)]
+struct JsonMeasure {
+    bytes: usize,
+    depth: usize,
+}
+
+/// Where a pointer lands in the document, looked up without changing it.
+enum JsonSlot {
+    /// `""`: the whole document.
+    Root,
+    /// An object member: its key's escaped size, the object's member count, and whether
+    /// the key is already there.
+    Member {
+        key_bytes: usize,
+        len: usize,
+        present: bool,
+    },
+    /// An array position: the index, and the array's length.
+    Element { index: usize, len: usize },
+}
+
+fn json_patch_run(
+    current: &[u8],
+    patch: &[u8],
+    max_document_bytes: usize,
+) -> Result<JsonPatchRun, PatchRefusal> {
+    use json_patch::PatchOperation as Op;
+    let doc: serde_json::Value = if current.is_empty() {
         serde_json::Value::Null
     } else {
         serde_json::from_slice(current)
             .map_err(|e| PatchRefusal::unprocessable(format!("current is not JSON: {e}")))?
     };
-    let ops: json_patch::Patch = serde_json::from_slice(patch)
-        .map_err(|e| PatchRefusal::unprocessable(format!("not a JSON Patch document: {e}")))?;
-    if ops.0.len() > MAX_JSON_PATCH_OPERATIONS {
-        return Err(PatchRefusal::unprocessable(format!(
-            "operation bound: a patch may carry at most {MAX_JSON_PATCH_OPERATIONS} operations, this one carries {}",
-            ops.0.len()
-        )));
-    }
-    let limit = bounds.max_document_bytes;
-    // An upper bound on the document's serialized size, exact at the start. Each operation
-    // that inserts a value adds at most that value's size and the key it goes under; only
-    // when that could pass the bound is the document measured again.
-    let mut size = json_size(&doc, usize::MAX);
-    if size > limit {
-        return Err(size_refusal(None, limit));
-    }
-    for (i, op) in ops.0.iter().enumerate() {
-        let (inserted, at) = match op {
-            PatchOperation::Add(o) => (Some(&o.value), &o.path),
-            PatchOperation::Replace(o) => (Some(&o.value), &o.path),
-            PatchOperation::Copy(o) => (doc.pointer(o.from.as_str()), &o.path),
-            PatchOperation::Move(o) => (doc.pointer(o.from.as_str()), &o.path),
-            PatchOperation::Remove(o) => (None, &o.path),
-            PatchOperation::Test(o) => (None, &o.path),
+    let ops = read_json_patch(patch)?;
+    // The document as it is: measured once, uncharged (like parsing and writing it).
+    let start = measure_json(&doc, &mut { usize::MAX }).unwrap_or(JsonMeasure {
+        bytes: usize::MAX,
+        depth: usize::MAX,
+    });
+    let limit = max_document_bytes.max(start.bytes);
+    let budget = limit.saturating_mul(JSON_PATCH_WORK_PER_BYTE);
+    let mut run = JsonPatchRun {
+        doc,
+        size: start.bytes,
+        limit,
+        work: budget,
+        budget,
+    };
+    for (i, op) in ops.iter().enumerate() {
+        let done = match op {
+            Op::Add(o) => run.add(op, &o.path, &o.value),
+            Op::Replace(o) => run.replace(op, &o.path, &o.value),
+            Op::Copy(o) => run.copy(op, &o.from, &o.path),
+            Op::Remove(o) => run.remove(&o.path),
+            Op::Move(o) => run.move_(&o.from, &o.path),
+            Op::Test(o) => run.test(op, &o.path, &o.value),
         };
-        if let Some(value) = inserted {
-            // Depth: the value lands under `at`'s tokens, one container each.
-            let depth = at.count() + json_depth(value);
-            if depth > MAX_JSON_DEPTH {
-                return Err(PatchRefusal::unprocessable(format!(
-                    "depth bound: operation {i} would nest the document {depth} deep, past {MAX_JSON_DEPTH}"
-                )));
-            }
-            // Size: a `move` relocates what is already counted; the rest may add it all.
-            if !matches!(op, PatchOperation::Move(_)) {
-                let room = limit.saturating_sub(size);
-                let key = at.as_str().len();
-                let grows = json_size(value, room.saturating_add(1)).saturating_add(key + 2);
-                if grows > room {
-                    size = json_size(&doc, usize::MAX);
-                    let room = limit.saturating_sub(size);
-                    if grows > room {
-                        return Err(size_refusal(Some(i), limit));
-                    }
-                }
-                size = size.saturating_add(grows);
-            }
-        }
-        if let Err(e) = json_patch::patch_unsafe(&mut doc, std::slice::from_ref(op)) {
-            let status = if matches!(e.kind, PatchErrorKind::TestFailed) {
-                409
-            } else {
-                422
-            };
-            return Err(PatchRefusal {
-                status,
-                detail: format!("operation {i} ({}) failed: {}", op_name(op), e.kind),
-            });
+        if let Err(stop) = done {
+            return Err(run.refusal(i, op, stop));
         }
     }
-    serde_json::to_vec(&doc).map_err(|e| PatchRefusal::unprocessable(e.to_string()))
+    Ok(run)
 }
 
-fn size_refusal(op: Option<usize>, limit: usize) -> PatchRefusal {
-    let who = match op {
-        Some(i) => format!("operation {i} would grow the document"),
-        None => "the document is".to_string(),
+impl JsonPatchRun {
+    fn spend(&mut self, units: usize) -> Result<(), JsonPatchStop> {
+        self.work = self.work.checked_sub(units).ok_or(JsonPatchStop::Work)?;
+        Ok(())
+    }
+
+    fn measure(&mut self, value: &serde_json::Value) -> Result<JsonMeasure, JsonPatchStop> {
+        measure_json(value, &mut self.work).ok_or(JsonPatchStop::Work)
+    }
+
+    /// Measure the value at `pointer` (which is known to resolve), charged.
+    fn measure_at(&mut self, pointer: &str) -> Result<JsonMeasure, JsonPatchStop> {
+        let mut work = self.work;
+        let measured = self
+            .doc
+            .pointer(pointer)
+            .map(|v| measure_json(v, &mut work));
+        self.work = work;
+        match measured {
+            Some(Some(m)) => Ok(m),
+            Some(None) => Err(JsonPatchStop::Work),
+            None => Err(JsonPatchStop::Failed(
+                json_patch::PatchErrorKind::InvalidPointer,
+            )),
+        }
+    }
+
+    /// Where `path` lands (`insert`: as an `add` reads it, where an array index may be its
+    /// length or `-`), or `None` when it does not, which the operation then reports.
+    fn slot(
+        &mut self,
+        path: &json_patch::jsonptr::Pointer,
+        insert: bool,
+    ) -> Result<Option<JsonSlot>, JsonPatchStop> {
+        self.spend(path.as_str().len() + 1)?;
+        let Some((parent, last)) = path.split_back() else {
+            return Ok(Some(JsonSlot::Root));
+        };
+        Ok(match self.doc.pointer(parent.as_str()) {
+            Some(serde_json::Value::Object(map)) => {
+                let key = last.decoded();
+                Some(JsonSlot::Member {
+                    key_bytes: json_string_bytes(&key),
+                    len: map.len(),
+                    present: map.contains_key(key.as_ref()),
+                })
+            }
+            Some(serde_json::Value::Array(items)) => {
+                let index = last.to_index().ok().and_then(|i| {
+                    if insert {
+                        i.for_len_incl(items.len()).ok()
+                    } else {
+                        i.for_len(items.len()).ok()
+                    }
+                });
+                index.map(|index| JsonSlot::Element {
+                    index,
+                    len: items.len(),
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// Charge and check putting a value of `bytes` at `slot` (an `add` there), and return the
+    /// size the document will have.
+    fn put(
+        &mut self,
+        path: &json_patch::jsonptr::Pointer,
+        slot: &JsonSlot,
+        bytes: usize,
+    ) -> Result<usize, JsonPatchStop> {
+        let size = match *slot {
+            JsonSlot::Root => {
+                // The whole document is dropped: that is work too.
+                self.spend(self.size)?;
+                bytes
+            }
+            JsonSlot::Member { present: true, .. } => {
+                let old = self.measure_at(path.as_str())?.bytes;
+                self.size - old + bytes
+            }
+            JsonSlot::Member {
+                key_bytes,
+                len,
+                present: false,
+            } => self.size + usize::from(len > 0) + key_bytes + 1 + bytes,
+            JsonSlot::Element { index, len } => {
+                self.spend((len - index) * JSON_PATCH_SHIFT_UNITS)?;
+                self.size + usize::from(len > 0) + bytes
+            }
+        };
+        self.check_size(size)
+    }
+
+    fn check_size(&self, size: usize) -> Result<usize, JsonPatchStop> {
+        if size > self.limit {
+            return Err(JsonPatchStop::Size(size));
+        }
+        Ok(size)
+    }
+
+    fn check_depth(
+        &self,
+        path: &json_patch::jsonptr::Pointer,
+        depth: usize,
+    ) -> Result<(), JsonPatchStop> {
+        let depth = path.count() + depth;
+        if depth > MAX_JSON_DEPTH {
+            return Err(JsonPatchStop::Depth(depth));
+        }
+        Ok(())
+    }
+
+    /// Apply one operation with the library; it reports what does not apply.
+    fn apply(&mut self, op: &json_patch::PatchOperation) -> Result<(), JsonPatchStop> {
+        json_patch::patch_unsafe(&mut self.doc, std::slice::from_ref(op))
+            .map_err(|e| JsonPatchStop::Failed(e.kind))
+    }
+
+    fn add(
+        &mut self,
+        op: &json_patch::PatchOperation,
+        path: &json_patch::jsonptr::PointerBuf,
+        value: &serde_json::Value,
+    ) -> Result<(), JsonPatchStop> {
+        let value_m = self.measure(value)?;
+        let Some(slot) = self.slot(path, true)? else {
+            return self.apply(op);
+        };
+        self.check_depth(path, value_m.depth)?;
+        let size = self.put(path, &slot, value_m.bytes)?;
+        // The library clones the value: charged as its size.
+        self.spend(value_m.bytes)?;
+        self.apply(op)?;
+        self.size = size;
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        op: &json_patch::PatchOperation,
+        path: &json_patch::jsonptr::PointerBuf,
+        value: &serde_json::Value,
+    ) -> Result<(), JsonPatchStop> {
+        let value_m = self.measure(value)?;
+        self.spend(path.as_str().len() + 1)?;
+        let old = if path.is_root() {
+            // The whole document is dropped: that is work too.
+            self.spend(self.size)?;
+            self.size
+        } else {
+            self.measure_at(path.as_str())?.bytes
+        };
+        self.check_depth(path, value_m.depth)?;
+        let size = self.check_size(self.size - old + value_m.bytes)?;
+        self.spend(value_m.bytes)?;
+        self.apply(op)?;
+        self.size = size;
+        Ok(())
+    }
+
+    fn copy(
+        &mut self,
+        op: &json_patch::PatchOperation,
+        from: &json_patch::jsonptr::PointerBuf,
+        path: &json_patch::jsonptr::PointerBuf,
+    ) -> Result<(), JsonPatchStop> {
+        self.spend(from.as_str().len() + 1)?;
+        let source = match self.measure_at(from.as_str()) {
+            Err(JsonPatchStop::Failed(_)) => {
+                return Err(JsonPatchStop::Failed(
+                    json_patch::PatchErrorKind::InvalidFromPointer,
+                ))
+            }
+            other => other?,
+        };
+        let Some(slot) = self.slot(path, true)? else {
+            return self.apply(op);
+        };
+        self.check_depth(path, source.depth)?;
+        let size = self.put(path, &slot, source.bytes)?;
+        // The library clones the source: charged as its size.
+        self.spend(source.bytes)?;
+        self.apply(op)?;
+        self.size = size;
+        Ok(())
+    }
+
+    fn test(
+        &mut self,
+        op: &json_patch::PatchOperation,
+        path: &json_patch::jsonptr::PointerBuf,
+        value: &serde_json::Value,
+    ) -> Result<(), JsonPatchStop> {
+        // The comparison walks at most the expected value.
+        self.measure(value)?;
+        self.spend(path.as_str().len() + 1)?;
+        self.apply(op)
+    }
+
+    /// Take the value at `path` out of the document, keeping the order of the members
+    /// around it, and return it with the bytes its removal saves besides its own.
+    fn take(
+        &mut self,
+        path: &json_patch::jsonptr::Pointer,
+        missing: fn() -> json_patch::PatchErrorKind,
+    ) -> Result<(serde_json::Value, usize), JsonPatchStop> {
+        let Some(slot) = self.slot(path, false)? else {
+            return Err(JsonPatchStop::Failed(missing()));
+        };
+        let (parent, last) = match (path.split_back(), &slot) {
+            (Some(split), JsonSlot::Member { present: true, .. } | JsonSlot::Element { .. }) => {
+                split
+            }
+            _ => return Err(JsonPatchStop::Failed(missing())),
+        };
+        match slot {
+            JsonSlot::Member { len, .. } => self.spend(len * JSON_PATCH_SHIFT_UNITS)?,
+            JsonSlot::Element { index, len } => {
+                self.spend((len - index) * JSON_PATCH_SHIFT_UNITS)?
+            }
+            JsonSlot::Root => unreachable!("matched above"),
+        }
+        let taken = match self.doc.pointer_mut(parent.as_str()) {
+            Some(serde_json::Value::Object(map)) => map.shift_remove(last.decoded().as_ref()),
+            Some(serde_json::Value::Array(items)) => match slot {
+                JsonSlot::Element { index, .. } => Some(items.remove(index)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let taken = taken.ok_or_else(|| JsonPatchStop::Failed(missing()))?;
+        let besides = match slot {
+            JsonSlot::Member { key_bytes, len, .. } => usize::from(len > 1) + key_bytes + 1,
+            JsonSlot::Element { len, .. } => usize::from(len > 1),
+            JsonSlot::Root => 0,
+        };
+        Ok((taken, besides))
+    }
+
+    fn remove(&mut self, path: &json_patch::jsonptr::PointerBuf) -> Result<(), JsonPatchStop> {
+        let (taken, besides) = self.take(path, || json_patch::PatchErrorKind::InvalidPointer)?;
+        // Dropping the value is work as large as the value.
+        let bytes = self.measure(&taken)?.bytes;
+        self.size = self.size - bytes - besides;
+        Ok(())
+    }
+
+    /// RFC 6902 section 4.4, as the library reads it: a value cannot move inside itself,
+    /// and moving a value to where it is changes nothing.
+    fn move_(
+        &mut self,
+        from: &json_patch::jsonptr::PointerBuf,
+        path: &json_patch::jsonptr::PointerBuf,
+    ) -> Result<(), JsonPatchStop> {
+        use json_patch::PatchErrorKind as Kind;
+        self.spend(from.as_str().len() + path.as_str().len() + 2)?;
+        if path.starts_with(from) && path.len() != from.len() {
+            return Err(JsonPatchStop::Failed(Kind::CannotMoveInsideItself));
+        }
+        if from == path {
+            return match self.doc.pointer(from.as_str()) {
+                Some(_) => Ok(()),
+                None => Err(JsonPatchStop::Failed(Kind::InvalidFromPointer)),
+            };
+        }
+        let (value, besides) = self.take(from, || Kind::InvalidFromPointer)?;
+        // The document stays within the depth bound after every operation, so a value moved
+        // no deeper than it was cannot pass it: only a deeper move walks the value.
+        if path.count() > from.count() {
+            let depth = self.measure(&value)?.depth;
+            self.check_depth(path, depth)?;
+        }
+        let slot = self
+            .slot(path, true)?
+            .ok_or(JsonPatchStop::Failed(Kind::InvalidPointer))?;
+        // The value's own bytes leave one place and arrive at the other: only what is
+        // around it changes, and what it replaces.
+        let size = match slot {
+            JsonSlot::Root => {
+                let bytes = self.measure(&value)?.bytes;
+                self.spend(self.size)?;
+                bytes
+            }
+            JsonSlot::Member { present: true, .. } => {
+                let old = self.measure_at(path.as_str())?.bytes;
+                self.size - besides - old
+            }
+            JsonSlot::Member { key_bytes, len, .. } => {
+                self.size - besides + usize::from(len > 0) + key_bytes + 1
+            }
+            JsonSlot::Element { index, len } => {
+                self.spend((len - index) * JSON_PATCH_SHIFT_UNITS)?;
+                self.size - besides + usize::from(len > 0)
+            }
+        };
+        let size = self.check_size(size)?;
+        let (parent, last) = match path.split_back() {
+            None => {
+                self.doc = value;
+                self.size = size;
+                return Ok(());
+            }
+            Some(split) => split,
+        };
+        match (self.doc.pointer_mut(parent.as_str()), slot) {
+            (Some(serde_json::Value::Object(map)), _) => {
+                map.insert(last.decoded().into_owned(), value);
+            }
+            (Some(serde_json::Value::Array(items)), JsonSlot::Element { index, .. }) => {
+                items.insert(index, value);
+            }
+            _ => return Err(JsonPatchStop::Failed(Kind::InvalidPointer)),
+        }
+        self.size = size;
+        Ok(())
+    }
+
+    fn refusal(
+        &self,
+        i: usize,
+        op: &json_patch::PatchOperation,
+        stop: JsonPatchStop,
+    ) -> PatchRefusal {
+        let name = op_name(op);
+        match stop {
+            JsonPatchStop::Work => PatchRefusal::unprocessable(format!(
+                "work bound: operation {i} ({name}) would take the patch past the work one patch may do on this document ({} units)",
+                self.budget
+            )),
+            JsonPatchStop::Size(size) => PatchRefusal::unprocessable(format!(
+                "size bound: operation {i} ({name}) would grow the document to {size} bytes of JSON, past {}",
+                self.limit
+            )),
+            JsonPatchStop::Depth(depth) => PatchRefusal::unprocessable(format!(
+                "depth bound: operation {i} ({name}) would nest the document {depth} deep, past {MAX_JSON_DEPTH}"
+            )),
+            JsonPatchStop::Failed(kind) => PatchRefusal {
+                status: if matches!(kind, json_patch::PatchErrorKind::TestFailed) {
+                    409
+                } else {
+                    422
+                },
+                detail: format!("operation {i} ({name}) failed: {kind}"),
+            },
+        }
+    }
+}
+
+/// Read a JSON Patch document: an array of at most [`MAX_JSON_PATCH_OPERATIONS`]
+/// operations, each an object (RFC 6902 section 3), read by the library's typed operations,
+/// which refuse a repeated member, a missing one or an unknown `op`. A refusal names the
+/// operation and quotes at most [`QUOTE_CHARS`] characters of what the sender wrote.
+fn read_json_patch(patch: &[u8]) -> Result<Vec<json_patch::PatchOperation>, PatchRefusal> {
+    let refuse = |what: String| PatchRefusal::unprocessable(what);
+    let items: Vec<serde_json::Value> = serde_json::from_slice(patch).map_err(|e| {
+        refuse(format!(
+            "not a JSON Patch document (an array of operations): {}",
+            quote(&e.to_string())
+        ))
+    })?;
+    if items.len() > MAX_JSON_PATCH_OPERATIONS {
+        return Err(refuse(format!(
+            "operation bound: a patch may carry at most {MAX_JSON_PATCH_OPERATIONS} operations, this one carries {}",
+            items.len()
+        )));
+    }
+    for (i, item) in items.iter().enumerate() {
+        if !item.is_object() {
+            return Err(refuse(format!(
+                "operation {i} is not a JSON object (RFC 6902 section 3)"
+            )));
+        }
+    }
+    match serde_json::from_slice::<json_patch::Patch>(patch) {
+        Ok(ops) => Ok(ops.0),
+        Err(whole) => {
+            // Which operation, and what is wrong with it.
+            for (i, item) in items.into_iter().enumerate() {
+                if let Some(op) = item.get("op").and_then(|op| op.as_str()) {
+                    if !["add", "remove", "replace", "move", "copy", "test"].contains(&op) {
+                        return Err(refuse(format!(
+                            "operation {i} has an unknown \"op\": {}",
+                            quote(op)
+                        )));
+                    }
+                }
+                if let Err(e) = serde_json::from_value::<json_patch::PatchOperation>(item) {
+                    return Err(refuse(format!("operation {i}: {}", quote(&e.to_string()))));
+                }
+            }
+            // Each operation reads alone: what is wrong is only seen in the text, such as
+            // a member written twice.
+            Err(refuse(format!(
+                "not a JSON Patch document: {}",
+                quote(&whole.to_string())
+            )))
+        }
+    }
+}
+
+/// How many characters of the sender's text a refusal repeats.
+const QUOTE_CHARS: usize = 200;
+
+/// The sender's text as a refusal may repeat it: at most [`QUOTE_CHARS`] characters, each
+/// control character written escaped, and a mark where it was cut.
+fn quote(text: &str) -> String {
+    let mut out = String::new();
+    for (n, c) in text.chars().enumerate() {
+        if n == QUOTE_CHARS {
+            out.push_str("[…]");
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The size and depth of `value` as serde_json writes it, charging each byte to `work`;
+/// `None` once `work` runs out, with no more of the value walked. Recursive, which is safe
+/// because every value it meets was parsed (or built) within [`MAX_JSON_DEPTH`].
+fn measure_json(value: &serde_json::Value, work: &mut usize) -> Option<JsonMeasure> {
+    use serde_json::Value;
+    let mut spend = |n: usize| -> Option<()> {
+        *work = work.checked_sub(n)?;
+        Some(())
     };
-    PatchRefusal::unprocessable(format!("size bound: {who} past {limit} bytes of JSON"))
+    let leaf = |bytes| JsonMeasure { bytes, depth: 0 };
+    Some(match value {
+        Value::Null | Value::Bool(true) => leaf(4),
+        Value::Bool(false) => leaf(5),
+        Value::Number(n) => {
+            let bytes = json_number_bytes(n);
+            spend(bytes)?;
+            leaf(bytes)
+        }
+        Value::String(s) => {
+            spend(s.len() + 2)?;
+            leaf(json_string_bytes(s))
+        }
+        Value::Array(items) => {
+            spend(items.len() + 2)?;
+            let mut m = JsonMeasure {
+                bytes: 2 + items.len().saturating_sub(1),
+                depth: 0,
+            };
+            for item in items {
+                let inner = measure_json(item, work)?;
+                m.bytes += inner.bytes;
+                m.depth = m.depth.max(inner.depth);
+            }
+            m.depth += 1;
+            m
+        }
+        Value::Object(map) => {
+            spend(map.len() + 2)?;
+            let mut m = JsonMeasure {
+                bytes: 2 + map.len().saturating_sub(1),
+                depth: 0,
+            };
+            for (key, item) in map {
+                *work = work.checked_sub(key.len() + 3)?;
+                let inner = measure_json(item, work)?;
+                m.bytes += json_string_bytes(key) + 1 + inner.bytes;
+                m.depth = m.depth.max(inner.depth);
+            }
+            m.depth += 1;
+            m
+        }
+    })
+}
+
+/// The bytes serde_json writes for a string: its quotes, and each byte escaped as it
+/// escapes them (`\"`, `\\`, the five short escapes, `\u00XX` for other control bytes).
+fn json_string_bytes(s: &str) -> usize {
+    2 + s
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+/// The bytes serde_json writes for a number (`1e15` is written `1000000000000000.0`).
+fn json_number_bytes(n: &serde_json::Number) -> usize {
+    // Integers, the common case, by their digits; the rest as serde_json writes them.
+    let digits = |u: u64| u.checked_ilog10().map_or(1, |d| d as usize + 1);
+    if let Some(u) = n.as_u64() {
+        return digits(u);
+    }
+    if let Some(i) = n.as_i64() {
+        return 1 + digits(i.unsigned_abs());
+    }
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, n);
+    count.0
 }
 
 fn op_name(op: &json_patch::PatchOperation) -> &'static str {
@@ -2752,41 +3298,6 @@ fn op_name(op: &json_patch::PatchOperation) -> &'static str {
         Copy(_) => "copy",
         Test(_) => "test",
     }
-}
-
-/// How many containers (objects and arrays) deep `value` nests: `0` for a scalar. Recursive,
-/// which is safe because every value it meets was parsed (or built) within [`MAX_JSON_DEPTH`].
-fn json_depth(value: &serde_json::Value) -> usize {
-    use serde_json::Value;
-    match value {
-        Value::Array(a) => 1 + a.iter().map(json_depth).max().unwrap_or(0),
-        Value::Object(o) => 1 + o.values().map(json_depth).max().unwrap_or(0),
-        _ => 0,
-    }
-}
-
-/// The serialized size of `value` in bytes, counting no further than `stop`: past it the
-/// answer is only "more than `stop`", and no more of the value is walked.
-fn json_size(value: &serde_json::Value, stop: usize) -> usize {
-    struct Count {
-        n: usize,
-        stop: usize,
-    }
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.n = self.n.saturating_add(buf.len());
-            if self.n > self.stop {
-                return Err(std::io::Error::other("past the bound"));
-            }
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count { n: 0, stop };
-    let _ = serde_json::to_writer(&mut count, value);
-    count.n
 }
 
 /// The recursive core of RFC 7396.
@@ -10079,6 +10590,387 @@ mod tests {
         // Merge Patch ignores the bounds, as before.
         assert!(
             merge_patch_json(br#"{"a":1}"#, &big.as_bytes()[1..big.len() - 1], &bounds).is_ok()
+        );
+    }
+
+    /// Second round (ledger #4229): apply a JSON Patch to `doc` with `limit` as the
+    /// configured body limit, and hand back the bytes as text.
+    fn json_patch_with(
+        doc: &str,
+        patch: &serde_json::Value,
+        limit: usize,
+    ) -> Result<String, PatchRefusal> {
+        let bounds = PatchBounds {
+            max_document_bytes: limit,
+        };
+        let patch = serde_json::to_vec(patch).unwrap();
+        json_patch_json(doc.as_bytes(), &patch, &bounds).map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// The size bound is exact: what an operation replaces or removes is subtracted, a key
+    /// counts by its escaped length, a `move` counts the key it adds, and a patch may build a
+    /// document of exactly the limit, not one byte more.
+    #[test]
+    fn json_patch_size_bound_is_exact() {
+        use serde_json::json;
+        // A document at its limit may still replace a value by one of the same size.
+        let at_limit = format!(r#"{{"a":"{}","b":1}}"#, "x".repeat(64 - 14));
+        assert_eq!(at_limit.len(), 64);
+        let out = json_patch_with(
+            &at_limit,
+            &json!([{"op":"replace","path":"/b","value":2}]),
+            64,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 64);
+        // `{"a":1}` plus `,"b":"…"` is 14 + n bytes: n = 50 lands exactly on 64.
+        let add = |n: usize| json!([{"op":"add","path":"/b","value":"y".repeat(n)}]);
+        assert_eq!(
+            json_patch_with(r#"{"a":1}"#, &add(50), 64).unwrap().len(),
+            64
+        );
+        let past = json_patch_with(r#"{"a":1}"#, &add(51), 64).unwrap_err();
+        assert_eq!(past.status, 422);
+        assert!(
+            past.detail.starts_with("size bound: operation 0 "),
+            "{}",
+            past.detail
+        );
+        assert!(past.detail.contains("65 bytes"), "{}", past.detail);
+        // A key counts as it is written: five U+0001 are 30 bytes escaped, 5 raw.
+        let key = "\u{1}".repeat(5);
+        let add_key =
+            |n: usize| json!([{"op":"add","path":format!("/{key}"),"value":"y".repeat(n)}]);
+        assert_eq!(
+            json_patch_with(r#"{"a":1}"#, &add_key(21), 64)
+                .unwrap()
+                .len(),
+            64
+        );
+        assert!(json_patch_with(r#"{"a":1}"#, &add_key(22), 64)
+            .unwrap_err()
+            .detail
+            .starts_with("size bound: "));
+        // A `move` from an array into an object adds the key: counted, and refused past it.
+        let doc = r#"{"a":[0,0,0],"o":{}}"#;
+        let mv = |key: &str| json!([{"op":"move","from":"/a/0","path":format!("/o/{key}")}]);
+        // Moving the first 0 under a key of k bytes: loses `0,` (2), gains `"k":0` (k + 4).
+        let room = 64 - doc.len();
+        let fits = "k".repeat(room - 2);
+        assert_eq!(json_patch_with(doc, &mv(&fits), 64).unwrap().len(), 64);
+        let over = "k".repeat(room - 1);
+        assert!(json_patch_with(doc, &mv(&over), 64)
+            .unwrap_err()
+            .detail
+            .starts_with("size bound: "));
+        // A stored document that serializes longer than it is stored (`1e15` is written
+        // `1000000000000000.0`) may still be made smaller: the bound starts at its own size.
+        let stored = format!("[{}]", ["1e15"; 8].join(","));
+        let out =
+            json_patch_with(&stored, &json!([{"op":"remove","path":"/0"}]), stored.len()).unwrap();
+        assert_eq!(out, format!("[{}]", ["1000000000000000.0"; 7].join(",")));
+        // The running total matches the bytes written, across every kind of operation.
+        let doc = r#"{"a":[1,"t\n",{"x":null}],"b":{"c":true,"d":[]},"e":"\u0001\"\\"}"#;
+        let ops = json!([
+            {"op":"add","path":"/a/1","value":{"q\"":[1.5,-2,"\u{7f}"]}},
+            {"op":"copy","from":"/b","path":"/a/-"},
+            {"op":"move","from":"/a/0","path":"/b/d/0"},
+            {"op":"replace","path":"/e","value":"\u{2}"},
+            {"op":"remove","path":"/b/c"},
+            {"op":"move","from":"/b","path":"/z~1y"},
+            {"op":"copy","from":"/z~1y","path":""},
+            {"op":"add","path":"/n","value":1e15},
+        ]);
+        let mut run =
+            json_patch_run(doc.as_bytes(), &serde_json::to_vec(&ops).unwrap(), 1 << 20).unwrap();
+        let written = serde_json::to_vec(&run.doc).unwrap();
+        assert_eq!(
+            run.size,
+            written.len(),
+            "{}",
+            String::from_utf8_lossy(&written)
+        );
+        run.doc = serde_json::Value::Null;
+    }
+
+    /// `remove` and `move` leave every member the patch did not name where it was, as
+    /// Merge Patch does, at the top and nested.
+    #[test]
+    fn json_patch_keeps_the_order_of_members() {
+        use serde_json::json;
+        let doc = r#"{"a":1,"b":2,"c":3,"d":4,"x":{"a":1,"b":2,"c":3,"d":4}}"#;
+        let run = |ops: serde_json::Value| json_patch_with(doc, &ops, 1 << 20).unwrap();
+        assert_eq!(
+            run(json!([{"op":"remove","path":"/a"}])),
+            r#"{"b":2,"c":3,"d":4,"x":{"a":1,"b":2,"c":3,"d":4}}"#
+        );
+        assert_eq!(
+            run(json!([{"op":"remove","path":"/x/a"}])),
+            r#"{"a":1,"b":2,"c":3,"d":4,"x":{"b":2,"c":3,"d":4}}"#
+        );
+        assert_eq!(
+            run(json!([{"op":"move","from":"/a","path":"/e"}])),
+            r#"{"b":2,"c":3,"d":4,"x":{"a":1,"b":2,"c":3,"d":4},"e":1}"#
+        );
+        assert_eq!(
+            run(json!([{"op":"move","from":"/x/b","path":"/x/e"}])),
+            r#"{"a":1,"b":2,"c":3,"d":4,"x":{"a":1,"c":3,"d":4,"e":2}}"#
+        );
+        assert_eq!(
+            run(json!([{"op":"move","from":"/x/a","path":"/b"}])),
+            r#"{"a":1,"b":1,"c":3,"d":4,"x":{"b":2,"c":3,"d":4}}"#
+        );
+    }
+
+    /// A refusal never repeats the sender's text at length: it names the operation and what
+    /// is wrong, and quotes at most 200 characters, control characters escaped.
+    #[test]
+    fn json_patch_refusals_quote_at_most_200_characters() {
+        use serde_json::json;
+        let op = format!("\u{1b}[31m{}", "x".repeat(500_000));
+        for ops in [
+            json!([{"op":"test","path":"/a","value":1},{"op":op,"path":"/a"}]),
+            json!([{"op":"test","path":"/a","value":1},{"op":"add","path":op,"value":1}]),
+            json!(op),
+        ] {
+            let refused = json_patch_with(r#"{"a":1}"#, &ops, 1 << 20).unwrap_err();
+            assert_eq!(refused.status, 422);
+            assert!(refused.detail.len() < 400, "{} bytes", refused.detail.len());
+            assert!(
+                !refused.detail.chars().any(char::is_control),
+                "{:?}",
+                refused.detail
+            );
+        }
+        let refused = json_patch_with(
+            r#"{"a":1}"#,
+            &json!([{"op":"test","path":"/a","value":1},{"op":op,"path":"/a"}]),
+            1 << 20,
+        )
+        .unwrap_err();
+        assert!(
+            refused.detail.starts_with("operation 1 "),
+            "{}",
+            refused.detail
+        );
+        assert!(
+            refused.detail.contains(r"\u{1b}[31mxxx"),
+            "{}",
+            refused.detail
+        );
+    }
+
+    /// RFC 6902 section 3: an operation is an object. One written as an array is refused,
+    /// and so is an object that repeats a member.
+    #[test]
+    fn json_patch_operations_are_objects() {
+        let refuse = |patch: &str| {
+            json_patch_json(
+                br#"{"a":1}"#,
+                patch.as_bytes(),
+                &PatchBounds {
+                    max_document_bytes: 1 << 20,
+                },
+            )
+            .unwrap_err()
+        };
+        let array = refuse(r#"[["add","/b",2]]"#);
+        assert_eq!(array.status, 422);
+        assert!(
+            array.detail.starts_with("operation 0 is not a JSON object"),
+            "{}",
+            array.detail
+        );
+        let repeated = refuse(r#"[{"op":"add","path":"/b","path":"/c","value":1}]"#);
+        assert_eq!(repeated.status, 422);
+        assert!(
+            repeated.detail.contains("duplicate field"),
+            "{}",
+            repeated.detail
+        );
+    }
+
+    /// Work is bounded as well as memory: every measure, depth walk, clone and array shift
+    /// is charged to one budget, and a patch that spends it is refused with its own name.
+    /// Cheap patches of the same length are not.
+    #[test]
+    fn json_patch_work_is_bounded() {
+        use serde_json::json;
+        let limit = 64 * 1024;
+        let many =
+            |op: serde_json::Value| serde_json::Value::Array(vec![op; MAX_JSON_PATCH_OPERATIONS]);
+        let pair = |a: serde_json::Value, b: serde_json::Value| {
+            serde_json::Value::Array(
+                (0..MAX_JSON_PATCH_OPERATIONS / 2)
+                    .flat_map(|_| [a.clone(), b.clone()])
+                    .collect(),
+            )
+        };
+        let half = "x".repeat(limit / 2 - 100);
+        let long_array = serde_json::to_string(&json!({"a": vec![0; limit / 4]})).unwrap();
+        let big = serde_json::to_string(&json!({"a": half, "b": 1})).unwrap();
+        // Spent: a half-size value copied over itself, and shifts along a long array.
+        for (doc, ops) in [
+            (&big, many(json!({"op":"copy","from":"/a","path":"/a"}))),
+            (
+                &long_array,
+                many(json!({"op":"move","from":"/a/1","path":"/a/0"})),
+            ),
+            (
+                &long_array,
+                many(json!({"op":"add","path":"/a/0","value":0})),
+            ),
+        ] {
+            let refused = json_patch_with(doc, &ops, limit).unwrap_err();
+            assert_eq!(refused.status, 422);
+            assert!(
+                refused.detail.starts_with("work bound: "),
+                "{}",
+                refused.detail
+            );
+        }
+        // Not spent: small replaces on a document at its limit, and a large value moved
+        // back and forth at the same depth.
+        json_patch_with(
+            &big,
+            &many(json!({"op":"replace","path":"/b","value":2})),
+            limit,
+        )
+        .unwrap();
+        json_patch_with(
+            &big,
+            &pair(
+                json!({"op":"move","from":"/a","path":"/c"}),
+                json!({"op":"move","from":"/c","path":"/a"}),
+            ),
+            limit,
+        )
+        .unwrap();
+    }
+
+    /// Release-build timings for the shapes the second review measured, on a 1 MiB
+    /// document. Not a pass/fail gate (timings vary by machine): run with
+    /// `cargo test --release -p ikigai-web --lib json_patch_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[allow(clippy::disallowed_methods)] // native-only timing probe, ignored by default.
+    fn json_patch_timings() {
+        use serde_json::json;
+        let limit = DEFAULT_MAX_BODY_BYTES;
+        let many =
+            |op: serde_json::Value| serde_json::Value::Array(vec![op; MAX_JSON_PATCH_OPERATIONS]);
+        let pair = |a: serde_json::Value, b: serde_json::Value| {
+            serde_json::Value::Array(
+                (0..MAX_JSON_PATCH_OPERATIONS / 2)
+                    .flat_map(|_| [a.clone(), b.clone()])
+                    .collect(),
+            )
+        };
+        let text = serde_json::to_string(&json!({"a": "x".repeat(limit - 20), "b": 1})).unwrap();
+        let half =
+            serde_json::to_string(&json!({"a": "x".repeat(limit / 2 - 100), "b": 1})).unwrap();
+        let array = serde_json::to_string(&json!({"a": vec![0; limit / 2 - 10]})).unwrap();
+        let quarter = serde_json::to_string(&json!({"a": vec![0; limit / 4], "o": {}})).unwrap();
+        // 20 values of 100 nested arrays around 1 000 zeros: 40 KB, walked on a deeper move.
+        let nested: serde_json::Value = (0..100).fold(json!(vec![0; 1000]), |v, _| json!([v]));
+        let deep = serde_json::to_string(&json!({"a": vec![nested; 24], "b": {"c": {}}})).unwrap();
+        let wide = serde_json::to_string(&json!({"a": "x".repeat(limit / 2), "o": (0..limit / 24).map(|i| (format!("k{i}"), json!(0))).collect::<serde_json::Map<_, _>>()})).unwrap();
+        let shapes: Vec<(&str, &String, serde_json::Value)> = vec![
+            (
+                "replace /b on a 1 MiB document",
+                &text,
+                many(json!({"op":"replace","path":"/b","value":2})),
+            ),
+            (
+                "copy of a half-size value over itself",
+                &half,
+                many(json!({"op":"copy","from":"/a","path":"/a"})),
+            ),
+            (
+                "move /a/1 to /a/0 on a long array",
+                &array,
+                many(json!({"op":"move","from":"/a/1","path":"/a/0"})),
+            ),
+            (
+                "add /a/0 on a long array",
+                &quarter,
+                many(json!({"op":"add","path":"/a/0","value":0})),
+            ),
+            (
+                "remove /a/0 on a long array",
+                &array,
+                many(json!({"op":"remove","path":"/a/0"})),
+            ),
+            (
+                "move /a to /b and back",
+                &half,
+                pair(
+                    json!({"op":"move","from":"/a","path":"/c"}),
+                    json!({"op":"move","from":"/c","path":"/a"}),
+                ),
+            ),
+            (
+                "move /a deeper (/b/c/d) and back",
+                &deep,
+                pair(
+                    json!({"op":"move","from":"/a","path":"/b/c/d"}),
+                    json!({"op":"move","from":"/b/c/d","path":"/a"}),
+                ),
+            ),
+            (
+                "move array elements into an object under 900-byte keys",
+                &quarter,
+                serde_json::Value::Array(
+                    (0..MAX_JSON_PATCH_OPERATIONS)
+                        .map(|i| json!({"op":"move","from":"/a/0","path":format!("/o/{i:0900}")}))
+                        .collect(),
+                ),
+            ),
+            (
+                "remove the first member of a wide object, in turn",
+                &wide,
+                serde_json::Value::Array(
+                    (0..MAX_JSON_PATCH_OPERATIONS)
+                        .map(|i| json!({"op":"remove","path":format!("/o/k{i}")}))
+                        .collect(),
+                ),
+            ),
+            (
+                "test /b on a 1 MiB document",
+                &text,
+                many(json!({"op":"test","path":"/b","value":1})),
+            ),
+        ];
+        for (name, doc, ops) in shapes {
+            let patch = serde_json::to_vec(&ops).unwrap();
+            let bounds = PatchBounds {
+                max_document_bytes: limit,
+            };
+            let start = std::time::Instant::now();
+            let out = json_patch_json(doc.as_bytes(), &patch, &bounds);
+            let took = start.elapsed();
+            let what = match &out {
+                Ok(_) => "200".to_string(),
+                Err(e) => format!("{} {}", e.status, e.detail.split(':').next().unwrap()),
+            };
+            println!(
+                "{took:>12.1?}  {what:<16}  {name} (patch {} bytes)",
+                patch.len()
+            );
+        }
+        let merge = serde_json::to_vec(&json!({"b": 2})).unwrap();
+        let start = std::time::Instant::now();
+        merge_patch_json(
+            text.as_bytes(),
+            &merge,
+            &PatchBounds {
+                max_document_bytes: limit,
+            },
+        )
+        .unwrap();
+        println!(
+            "{:>12.1?}  merge patch of the same 1 MiB document",
+            start.elapsed()
         );
     }
 }

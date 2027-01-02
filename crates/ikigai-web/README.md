@@ -437,21 +437,38 @@ lists `PATCH` in `Allow`, it also sends
 `Accept-Patch: application/merge-patch+json, application/json-patch+json` (RFC 5789 §3.1).
 An unknown or missing patch type returns `415` with the same header (RFC 5789 §2.2).
 
-A JSON Patch is applied by the maintained [`json-patch`](https://crates.io/crates/json-patch)
-library (MIT/Apache-2.0), one operation at a time on a copy of the document, and written only
-when every operation applied: a failure at the last operation leaves the resource as it was and
-sends no write. A failed `test` answers `409 Conflict`; a patch that is not a JSON Patch or
-cannot be applied (a missing path, a bad index) answers `422 Unprocessable Content`, naming
-the operation by its position from 0. `If-Match` is checked before the patch runs, as for any
-write. Three bounds are held **before** each operation runs, each refused with `422` and a
-sentence naming it:
+A JSON Patch is read by the maintained [`json-patch`](https://crates.io/crates/json-patch)
+library (MIT/Apache-2.0), which also applies `add`, `replace`, `copy` and `test`; the door
+applies `remove` and `move` itself, so that every member the patch did not name keeps its place
+(`{"a":1,"b":2,"c":3}` without `/a` is `{"b":2,"c":3}`, and its bytes and `ETag` change no more
+than was asked), as a Merge Patch does. Each operation must be a JSON object (RFC 6902 section
+3): one written as an array is refused, and so is one that repeats a member. The patch runs one
+operation at a time on a copy of the document, which is written only when every operation
+applied: a failure at the last operation leaves the resource as it was and sends no write. A
+failed `test` answers `409 Conflict`; a `test` (or any operation) on a path that is not there,
+a bad index, or a patch that is not a JSON Patch answers `422 Unprocessable Content`, naming the
+operation by its position from 0 and what is wrong. A refusal quotes at most 200 characters of
+what the sender wrote, with control characters written escaped (`\u{1b}`). `If-Match` is
+checked before the patch runs, as for any write. Four bounds are held **before** each operation
+runs, each refused with `422` and a sentence that opens with its name:
 
 - **operation bound**: at most 1024 operations in one patch;
-- **size bound**: the document may never grow past `EdgeConfig::max_body_bytes` of JSON (or
-  its current size, when that is larger), so a run of `copy` operations that each double the
-  document stops at the first one that would pass it;
+- **size bound**: the document may never grow past `EdgeConfig::max_body_bytes` of JSON, or
+  its own serialized size when that is larger (so a patch can always make it smaller). The size
+  is an exact running total: an operation adds and subtracts only what it touches (what it
+  replaces or removes, a key by its escaped length, the key a `move` adds), so a run of `copy`
+  operations that each double the document stops at the first one that would pass the bound,
+  and a document at its limit may still replace a value with one of the same size;
 - **depth bound**: the document may never nest more than 127 objects and arrays, the most a
-  request body may (serde_json's parser limit), whether by `add`, `replace`, `copy` or `move`.
+  request body may (serde_json's parser limit), whether by `add`, `replace`, `copy` or `move`;
+- **work bound**: every measure of a value, depth walk, clone, pointer lookup and shift of an
+  array element or object member is charged to one budget, 16 units per byte of the size bound
+  (a shift costs 4), so a short patch cannot hold a worker thread for long. With the default
+  1 MiB bound the costliest patches measured stop within about 50 ms in a release build.
+
+The patched document is written again by serde_json, as a Merge Patch is: every number in it
+takes serde_json's form (`1E2` becomes `100.0`, `1e15` becomes `1000000000000000.0`), and
+strings take its escapes.
 
 A Merge Patch answers exactly as before.
 The Sink a `PATCH` issues is stamped like every other write: it carries `received`,

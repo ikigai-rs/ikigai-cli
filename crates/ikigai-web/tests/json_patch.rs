@@ -254,9 +254,48 @@ async fn a_patch_that_is_not_json_patch_is_422() {
         "not json",
         r#"{"op":"add","path":"/b","value":1}"#,
         r#"[{"op":"add"}]"#,
+        // RFC 6902 section 3: an operation is an object, never an array.
+        r#"[["add","/b",2]]"#,
     ] {
         let resp = door.patch(body, "").await;
         assert_eq!(status(&resp), 422, "{body}: {resp}");
     }
+    assert_eq!(door.writes.load(SeqCst), 0);
+}
+
+/// Second round (ledger #4229): `remove` and `move` leave the members the patch did not name
+/// in their place, so the bytes served change no more than was asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_keep_their_order() {
+    let door = Doc::start().await;
+    for (patch, expected) in [
+        (
+            r#"[{"op":"remove","path":"/a"}]"#,
+            r#"{"b":2,"c":3,"d":4,"x":{"a":1,"b":2}}"#,
+        ),
+        (
+            r#"[{"op":"move","from":"/x/a","path":"/x/c"}]"#,
+            r#"{"a":1,"b":2,"c":3,"d":4,"x":{"b":2,"c":1}}"#,
+        ),
+    ] {
+        door.set(serde_json::from_str(r#"{"a":1,"b":2,"c":3,"d":4,"x":{"a":1,"b":2}}"#).unwrap());
+        let resp = door.patch(patch, "").await;
+        assert_eq!(status(&resp), 200, "{resp}");
+        assert_eq!(split(&resp).1, expected, "{patch}");
+    }
+}
+
+/// Second round (ledger #4229): a short patch that would shift a long array a thousand
+/// times is refused by the work bound, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_patch_cannot_hold_a_worker() {
+    let door = Doc::start().await;
+    let start = json!({ "a": vec![0; 200_000] });
+    door.set(start.clone());
+    let ops = Value::Array(vec![json!({"op":"move","from":"/a/1","path":"/a/0"}); 1024]);
+    let resp = door.patch(&ops.to_string(), "").await;
+    assert_eq!(status(&resp), 422, "{resp}");
+    assert!(split(&resp).1.starts_with("work bound: "), "{resp}");
+    assert_eq!(door.get(), start);
     assert_eq!(door.writes.load(SeqCst), 0);
 }
